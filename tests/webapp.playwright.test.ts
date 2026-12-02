@@ -1,12 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { chromium, Browser } from 'playwright';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
-import { startWebAppServer, WebAppServerInstance } from '../src/webapp/server.js';
+import { createWebAppRequestHandler } from '../src/webapp/server.js';
 import { InvoiceData } from '../src/types/index.js';
+import { webAppFetch } from './helpers/webapp-request.js';
+
+const webAppOrigin = 'http://webapp.test';
+
+async function launchBrowser(): Promise<Browser> {
+  try {
+    return await chromium.launch({ headless: true, channel: 'msedge' });
+  } catch {
+    try {
+      return await chromium.launch({ headless: true, channel: 'chrome' });
+    } catch {
+      return chromium.launch({ headless: true });
+    }
+  }
+}
+
+async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow) {
+  const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow));
+  const page = await browser.newPage();
+  await page.route('**/*', async route => {
+    const request = route.request();
+    if (new URL(request.url()).origin !== webAppOrigin) return route.abort();
+    const response = await requestWebApp(request.url(), {
+      method: request.method(),
+      headers: await request.allHeaders(),
+      body: request.postDataBuffer()
+    });
+    await route.fulfill({
+      status: response.status,
+      headers: Object.fromEntries(response.headers),
+      body: Buffer.from(await response.arrayBuffer())
+    });
+  });
+  return page;
+}
 
 test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, and saves changes', async () => {
   // 1. Setup isolated database and workflow
@@ -36,23 +70,12 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
   const { invoiceId } = repo.saveInvoice(initialInvoice);
   assert.ok(invoiceId > 0, 'Seed invoice created');
 
-  // 3. Start local WebApp server on dedicated test port
-  const testPort = 3847;
-  const webAppInstance: WebAppServerInstance = startWebAppServer(workflow, testPort);
-
-  // 4. Launch headless browser via Playwright
-  let browser: Browser;
-  try {
-    browser = await chromium.launch({ headless: true, channel: 'msedge' });
-  } catch {
-    browser = await chromium.launch({ headless: true });
-  }
-
-  const page = await browser.newPage();
+  const browser = await launchBrowser();
 
   try {
+    const page = await openLocalPage(browser, workflow);
     // 5. Navigate to WebApp editor for the invoice
-    const targetUrl = `http://127.0.0.1:${testPort}/?invoiceId=${invoiceId}`;
+    const targetUrl = `${webAppOrigin}/?invoiceId=${invoiceId}`;
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
 
     // Wait for the invoice title and items to appear
@@ -83,7 +106,8 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
 
     // b) Change item 1 price
     const priceInput0 = (await page.$$('.item-card .price-input'))[0];
-    await priceInput0.fill('650');
+    await priceInput0.fill('650.25');
+    assert.match(await page.locator('#item-sum-0').innerText(), /6\s502,5\s*₽/);
 
     // c) Increment item 1 quantity via stepper '+'
     const stepperBtnPlus = (await page.$$('.item-card .stepper-btn'))[1]; // second button is '+' of card 0
@@ -93,6 +117,16 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     await page.click('#item-wh-btn-0');
     const updatedBadge0 = await page.$eval('#item-wh-btn-0', (el: any) => el.innerText.trim());
     assert.match(updatedBadge0, /Хоз/, 'Item 1 warehouse badge must switch to Household');
+
+    // e) Choosing a different warehouse for the invoice moves every line.
+    await page.click('#wh-household');
+    await page.click('#wh-kitchen');
+    const warehouses = await page.locator('.item-wh-badge').allTextContents();
+    assert.equal(warehouses.length, 2);
+    assert.ok(warehouses.every(label => label.includes('Кухня')));
+    await page.click('#wh-household');
+    assert.match(await page.locator('#item-sum-0').innerText(), /7\s152,75\s*₽/);
+    assert.match(await page.locator('#total-val').innerText(), /7\s752,75\s*₽/);
 
     // 8. Save invoice via save button
     await page.click('.btn-save-main');
@@ -107,12 +141,13 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     assert.ok(updatedDomain, 'Updated invoice must exist in database');
     assert.strictEqual(updatedDomain.data.supplier, 'ООО АгроАльянс Юг');
     assert.strictEqual(updatedDomain.data.items[0].qty, 11, 'Quantity incremented by stepper');
-    assert.strictEqual(updatedDomain.data.items[0].price, 650, 'Price updated to 650');
-    assert.strictEqual(updatedDomain.data.items[0].sum, 7150, 'Sum recalculated (11 * 650)');
+    assert.strictEqual(updatedDomain.data.items[0].price, 650.25);
+    assert.strictEqual(updatedDomain.data.items[0].sum, 7152.75);
     assert.strictEqual(updatedDomain.data.items[0].warehouse, 'household', 'Item 1 warehouse changed to household');
+    assert.strictEqual(updatedDomain.data.warehouse, 'household');
+    assert.strictEqual(updatedDomain.data.items[1].warehouse, 'household');
   } finally {
     await browser.close();
-    await webAppInstance.stop();
   }
 });
 
@@ -168,6 +203,7 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     date: '15.11.2026',
     supplier: 'ГлавСнаб Ресторан',
     warehouse: 'kitchen',
+    total_written: null,
     items: [
       { name: 'Сыр', qty: 2, price: 500, sum: 1000, unit: 'кг', warehouse: 'kitchen' }
     ]
@@ -177,23 +213,13 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
   assert.strictEqual(ambBlockedSync.success, false, 'Sync must be blocked for ambiguous items requiring selection');
   assert.ok(ambBlockedSync.unmatched?.includes('Сыр'), 'Ambiguous "Сыр" must be flagged as unmatched');
 
-  // Start webapp server on port 3849 (distinct from test 1 to prevent TIME_WAIT collision)
-  const testPort = 3849;
-  const webAppInstance: WebAppServerInstance = startWebAppServer(workflow, testPort);
-
-  let browser: Browser;
-  try {
-    browser = await chromium.launch({ headless: true, channel: 'msedge' });
-  } catch {
-    browser = await chromium.launch({ headless: true });
-  }
-
-  const page = await browser.newPage();
-  const pageErrors: Error[] = [];
-  page.on('pageerror', err => pageErrors.push(err));
+  const browser = await launchBrowser();
 
   try {
-    const targetUrl = `http://127.0.0.1:${testPort}/?invoiceId=${invoiceId}`;
+    const page = await openLocalPage(browser, workflow);
+    const pageErrors: Error[] = [];
+    page.on('pageerror', err => pageErrors.push(err));
+    const targetUrl = `${webAppOrigin}/?invoiceId=${invoiceId}`;
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
 
     await page.waitForSelector('#items-list .item-card');
@@ -301,6 +327,5 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     assert.strictEqual(pageErrors.length, 0, `Browser encountered runtime errors: ${pageErrors.map(e => e.message).join('; ')}`);
   } finally {
     await browser.close();
-    await webAppInstance.stop();
   }
 });

@@ -156,14 +156,13 @@ export interface WebAppServerOptions {
   allowedUserIds?: number[];
 }
 
-export function startWebAppServer(
+export function createWebAppRequestHandler(
   workflow: InvoiceWorkflow,
-  port = 3000,
   options?: WebAppServerOptions
-): WebAppServerInstance {
+) {
   const htmlPath = resolveHtmlPath();
 
-  const server = http.createServer(async (req, res) => {
+  return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     // Enable CORS
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -435,8 +434,15 @@ export function startWebAppServer(
     // 404 Fallback
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Endpoint not found' }));
-  });
+  };
+}
 
+export function startWebAppServer(
+  workflow: InvoiceWorkflow,
+  port = 3000,
+  options?: WebAppServerOptions
+): WebAppServerInstance {
+  const server = http.createServer(createWebAppRequestHandler(workflow, options));
   const host = process.env.HOST || '0.0.0.0';
   if (port === 0) {
     server.listen(0, () => {

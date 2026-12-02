@@ -191,9 +191,10 @@ test('ProductCatalogMatcher analyzeItem correctly classifies matched, needs_sele
   assert.strictEqual(analysisManual.match?.product.name, 'Сыр Сулугуни весовой');
 });
 
-test('IikoClient getProducts caches products in memory and supports clearing cache', async () => {
+test('IikoClient getProducts caches products in memory and supports clearing cache', async t => {
   const { IikoClient } = await import('../src/iiko/client.js');
   const client = new IikoClient();
+  t.mock.method(client, 'isConfigured', () => true);
 
   let requestCount = 0;
   (client as any).request = async () => {
