@@ -341,6 +341,7 @@ test('IikoClient.createDraft names the leftover draft by number when the cleanup
   });
   assert.equal(res.success, false);
   assert.match(res.message || '', /остался незавершённый черновик №0009/);
+  assert.doesNotMatch(res.message || '', /\.\.|draft-9/);
 });
 
 test('IikoClient.createDraft does not try a cleanup when nothing was created', async (t) => {
