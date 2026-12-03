@@ -290,3 +290,98 @@ test('a stand-in id does not erase a real id remembered for the same product', (
   repo.saveProductMapping('Лучок', 'Лук зелёный', 'map-9');
   assert.equal(repo.findProductMapping('Лучок')?.iikoProductId, undefined, 'another product: the old id must not stick');
 });
+
+function mockIiko(t: any, overrides: Record<string, (body: any) => Response> = {}) {
+  const writes: { path: string; body: any }[] = [];
+  const replies = new Map<string, unknown>([
+    ['GET /api/documents/suppliers/list', { data: { farm: { id: 'farm', name: 'Овощи' } } }],
+    ['GET /api/documents/storage/list', { data: [{ id: 'kitchen-storage', name: 'Склад Кухня' }] }],
+    ['GET /api/documents/conception/list', { data: {} }],
+    ['POST /api/documents/product/ids', [{ id: 'p1', product: 'p1' }]],
+    ['GET /api/stores/list', { stores: [{ id: 'store' }] }],
+    ['POST /api/documents/create', { data: { id: 'draft-9', documentNumber: '0009' } }],
+    ['POST /api/documents/save/draft-9', { error: false }],
+    ['POST /api/documents/update_status/draft-9', { error: false }]
+  ]);
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    const key = `${init?.method ?? 'GET'} ${url.pathname}`;
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (init?.method === 'POST') writes.push({ path: url.pathname, body });
+    if (key === 'POST /api/auth/login') return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+    if (overrides[key]) return overrides[key](body);
+    assert.ok(replies.has(key), `unexpected ${key}`);
+    return Response.json(replies.get(key));
+  });
+  return writes;
+}
+
+async function draftWithMock(t: any, overrides: Record<string, (body: any) => Response>) {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const writes = mockIiko(t, overrides);
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const res = await client.createDraft({ data: tomatoes(), lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }] });
+  return { res, paths: writes.map(w => w.path), writes };
+}
+
+const networkDown = () => { throw new TypeError('fetch failed'); };
+
+test('IikoClient.createDraft deletes the unfinished draft when saving the lines fails', async (t) => {
+  const { res, paths, writes } = await draftWithMock(t, { 'POST /api/documents/save/draft-9': networkDown });
+  assert.equal(res.success, false);
+  assert.deepEqual(paths, ['/api/auth/login', '/api/documents/product/ids', '/api/documents/create', '/api/documents/save/draft-9', '/api/documents/update_status/draft-9']);
+  assert.deepEqual(writes.at(-1)!.body, { status: 'DELETED', type: 'INCOMING_INVOICE' });
+  assert.equal(res.message, 'fetch failed. Незавершённый черновик №0009 в iiko удалён');
+});
+
+test('IikoClient.createDraft names the leftover draft by number when the cleanup also fails', async (t) => {
+  const { res } = await draftWithMock(t, {
+    'POST /api/documents/save/draft-9': networkDown,
+    'POST /api/documents/update_status/draft-9': networkDown
+  });
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /остался незавершённый черновик №0009/);
+  assert.doesNotMatch(res.message || '', /\.\.|draft-9/);
+});
+
+test('IikoClient.createDraft does not try a cleanup when nothing was created', async (t) => {
+  const { res, paths } = await draftWithMock(t, { 'POST /api/documents/product/ids': networkDown });
+  assert.equal(res.success, false);
+  assert.ok(!paths.includes('/api/documents/create'));
+  assert.ok(!paths.some(p => p.includes('update_status')));
+});
+
+test('split sync: a failed household save reports partial success without promising a retry', async (t) => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const writes: string[] = [];
+  let created = 0;
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    const key = `${init?.method ?? 'GET'} ${url.pathname}`;
+    if (init?.method === 'POST') writes.push(url.pathname);
+    switch (key) {
+      case 'POST /api/auth/login': return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+      case 'GET /api/documents/suppliers/list': return Response.json({ data: { s: { id: 's', name: 'Смешанный' } } });
+      case 'GET /api/documents/storage/list': return Response.json({ data: [{ id: 'k', name: 'Склад Кухня' }, { id: 'h', name: 'Хоз склад' }] });
+      case 'GET /api/documents/product/short_list': return Response.json([{ id: 'p1', name: 'Сыр', unit: 'кг' }, { id: 'p2', name: 'Перчатки латексные', unit: 'уп' }]);
+      case 'GET /api/documents/conception/list': return Response.json({ data: {} });
+      case 'POST /api/documents/product/ids': return Response.json([{ id: 'p1', product: 'p1' }, { id: 'p2', product: 'p2' }]);
+      case 'GET /api/stores/list': return Response.json({ stores: [{ id: 'store' }] });
+      case 'POST /api/documents/create': created++; return Response.json({ data: { id: `d${created}`, documentNumber: `000${created}` } });
+      case 'POST /api/documents/save/d1': return Response.json({ error: false });
+      case 'POST /api/documents/save/d2': throw new TypeError('fetch failed');
+      case 'POST /api/documents/update_status/d2': return Response.json({ error: false });
+    }
+    throw new Error(`unexpected ${key}`);
+  });
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const sync = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const { invoiceId } = repo.saveInvoice({ ...mixed, supplier: 'Смешанный' });
+
+  const res = await sync.sync(invoiceId);
+
+  assert.equal(res.partial, true);
+  assert.ok(writes.includes('/api/documents/update_status/d2'), 'unfinished household draft removed');
+  assert.doesNotMatch(res.message || '', /можно повторить|\.\./);
+  assert.match(res.message || '', /Незавершённый черновик №0002 в iiko удалён/);
+});

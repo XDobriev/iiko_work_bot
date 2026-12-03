@@ -256,6 +256,8 @@ export class IikoClient implements IikoTransport {
       };
     }
 
+    let createdId: string | null = null;
+    let createdNumber: string | null = null;
     try {
       const [suppliers, storages, conceptionId] = await Promise.all([
         this.getSuppliers(),
@@ -309,6 +311,8 @@ export class IikoClient implements IikoTransport {
         body: header
       });
       const { id: documentId, documentNumber } = created.data;
+      createdId = documentId;
+      createdNumber = documentNumber;
 
       const items = lines.map(l => ({
         ...templateById.get(l.productId),
@@ -331,7 +335,27 @@ export class IikoClient implements IikoTransport {
 
       return { success: true, documentId, documentNumber };
     } catch (err: any) {
-      return { success: false, message: err.message || 'Ошибка отправки в iiko' };
+      const message = String(err.message || 'Ошибка отправки в iiko').trim().replace(/\.+$/, '');
+      if (createdId) {
+        // The document was created but saving its lines failed (or its answer was lost, in which case the draft
+        // may even be complete). It is deleted so iiko never holds a half-saved or duplicate document:
+        // - single invoice: it stays pending in the bot, a later send creates exactly one document;
+        // - household part of a split: the invoice is marked synced (the kitchen draft exists), the partial
+        //   message tells the user to enter the household lines in iikoWeb, so nothing is sent twice.
+        try {
+          await this.request(`/api/documents/update_status/${createdId}`, {
+            method: 'POST',
+            body: { status: 'DELETED', type: 'INCOMING_INVOICE' }
+          });
+          return { success: false, message: `${message}. Незавершённый черновик №${createdNumber || '—'} в iiko удалён` };
+        } catch {
+          return {
+            success: false,
+            message: `${message}. В iiko остался незавершённый черновик №${createdNumber || '—'}: удалите его в iikoWeb («Документы»), чтобы не было дубля`
+          };
+        }
+      }
+      return { success: false, message };
     }
   }
 }
