@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
-import { IikoClient, IikoCreateInvoiceResult } from '../src/iiko/client.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 import { createInvoiceKeyboard, updateTelegramInvoiceCard } from '../src/bot/bot.js';
 import {
   partitionItemsByWarehouse,
@@ -51,26 +51,20 @@ test('createInvoiceKeyboard: adds row 3 when canUndo is true or url is present',
 test('confirmAndSync: executes sequentially and records partial sync if household fails', async () => {
   const repo = setupRepo();
 
+  const iiko = new InMemoryIikoTransport({
+    failDraft: draft =>
+      draft.data.warehouse === 'household' ? 'iiko 500: Server session error on household storage' : undefined
+  });
   const callOrder: string[] = [];
-  const mockIiko = {
-    isConfigured: () => true,
-    createInvoice: async (data: InvoiceData): Promise<IikoCreateInvoiceResult> => {
-      callOrder.push(data.warehouse || 'unknown');
-      if (data.warehouse === 'household') {
-        return {
-          success: false,
-          message: 'iiko 500: Server session error on household storage'
-        };
-      }
-      return {
-        success: true,
-        documentNumber: 'DOC-KIT-777',
-        documentId: 'guid-777'
-      };
+  const recordingIiko = {
+    getProducts: () => iiko.getProducts(),
+    createDraft: async (draft: Parameters<typeof iiko.createDraft>[0]) => {
+      callOrder.push(draft.data.warehouse || 'unknown');
+      return iiko.createDraft(draft);
     }
-  } as unknown as IikoClient;
+  };
 
-  const workflow = new InvoiceWorkflow({ repo, iikoClient: mockIiko });
+  const workflow = new InvoiceWorkflow({ repo, iiko: recordingIiko });
 
   const mixedInvoice: InvoiceData = {
     date: '15.11.2026',
@@ -92,13 +86,13 @@ test('confirmAndSync: executes sequentially and records partial sync if househol
   // Must fail overall because household failed
   assert.strictEqual(syncResult.success, false);
   assert.match(syncResult.message || '', /Кухня.*успешно создана/);
-  assert.match(syncResult.message || '', /DOC-KIT-777/);
+  assert.match(syncResult.message || '', /DOC-0001/);
   assert.match(syncResult.message || '', /Хоз склад.*завершилась ошибкой/);
 
   // Status in DB must be recorded as 'synced' to prevent duplicate kitchen creation on retry!
   const saved = repo.getInvoice(invoiceId);
   assert.strictEqual(saved?.invoice.status, 'synced');
-  assert.match(saved?.invoice.iiko_document_id || '', /DOC-KIT-777/);
+  assert.match(saved?.invoice.iiko_document_id || '', /DOC-0001/);
 
   // Subsequent call must report already synced
   const retrySync = await workflow.confirmAndSync(invoiceId);

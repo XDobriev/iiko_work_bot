@@ -6,6 +6,7 @@ import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { InvoiceData } from '../src/types/index.js';
 import { createBot } from '../src/bot/bot.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 import { config } from '../src/config.js';
 
 function setupTestEnvironment() {
@@ -17,24 +18,13 @@ function setupTestEnvironment() {
 test('confirmAndSync blocks concurrent calls (double-submit mutex)', async () => {
   const { repo } = setupTestEnvironment();
 
-  let createInvoiceCalls = 0;
-  const mockIikoClient: any = {
-    isConfigured: () => true,
-    getProducts: async () => [
-      { id: 'beef-1', name: 'Говядина шея', unit: 'кг' }
-    ],
-    createInvoice: async () => {
-      createInvoiceCalls++;
-      // Simulate real network delay (50ms)
-      await new Promise(r => setTimeout(r, 50));
-      return {
-        success: true,
-        documentNumber: 'IIKO-LOCK-001'
-      };
-    }
-  };
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'beef-1', name: 'Говядина шея', unit: 'кг' }],
+    // Simulate real network delay (50ms)
+    beforeDraft: () => new Promise(r => setTimeout(r, 50))
+  });
 
-  const workflow = new InvoiceWorkflow({ repo, iikoClient: mockIikoClient });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
 
   const invoiceData: InvoiceData = {
     date: '16.11.2026',
@@ -62,10 +52,10 @@ test('confirmAndSync blocks concurrent calls (double-submit mutex)', async () =>
   // Wait for Call 1 to finish
   const call1Result = await call1Promise;
   assert.equal(call1Result.success, true, 'First call must succeed');
-  assert.equal(call1Result.documentNumber, 'IIKO-LOCK-001');
+  assert.equal(call1Result.documentNumber, 'DOC-0001');
 
-  // Verify createInvoice was called strictly once
-  assert.equal(createInvoiceCalls, 1, 'iikoClient.createInvoice must be called exactly once');
+  // Verify exactly one draft was created
+  assert.equal(iiko.drafts.length, 1, 'exactly one iiko draft must be created');
 
   // After completion, lock is cleared
   assert.equal(workflow.isSyncInProgress(invoiceId), false, 'Lock must be released after completion');
@@ -75,20 +65,13 @@ test('mutations are blocked while sync is in progress', async () => {
   const { repo } = setupTestEnvironment();
 
   let releaseSync: () => void = () => {};
-  const mockIikoClient: any = {
-    isConfigured: () => true,
-    getProducts: async () => [
-      { id: 'beef-1', name: 'Говядина шея', unit: 'кг' }
-    ],
-    createInvoice: async () => {
-      await new Promise<void>(resolve => {
-        releaseSync = resolve;
-      });
-      return { success: true, documentNumber: 'IIKO-LOCK-002' };
-    }
-  };
+  const gate = new Promise<void>(resolve => { releaseSync = resolve; });
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'beef-1', name: 'Говядина шея', unit: 'кг' }],
+    beforeDraft: () => gate
+  });
 
-  const workflow = new InvoiceWorkflow({ repo, iikoClient: mockIikoClient });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
 
   const invoiceData: InvoiceData = {
     date: '16.11.2026',
@@ -183,16 +166,13 @@ test('bot callback dispatcher answers busy callback without errors', async () =>
 test('bot callback dispatcher debounces rapid duplicate callback clicks', async () => {
   const { repo } = setupTestEnvironment();
   let syncResolve: () => void = () => {};
-  const mockIikoClient: any = {
-    isConfigured: () => true,
-    getProducts: async () => [{ id: 'beef-1', name: 'Говядина шея', unit: 'кг' }],
-    createInvoice: async () => {
-      await new Promise<void>(resolve => { syncResolve = resolve; });
-      return { success: true, documentNumber: 'IIKO-LOCK-003' };
-    }
-  };
+  const gate = new Promise<void>(resolve => { syncResolve = resolve; });
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'beef-1', name: 'Говядина шея', unit: 'кг' }],
+    beforeDraft: () => gate
+  });
 
-  const workflow = new InvoiceWorkflow({ repo, iikoClient: mockIikoClient });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
   const invoiceData: InvoiceData = {
     date: '16.11.2026',
     supplier: 'Ферма',

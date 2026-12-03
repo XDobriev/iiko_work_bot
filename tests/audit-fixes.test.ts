@@ -14,7 +14,7 @@ import {
   extractTelegramInitData
 } from '../src/webapp/server.js';
 import { escapeHtml, clampTelegramHtml, formatInvoiceMessage } from '../src/bot/formatter.js';
-import { evaluateMath } from '../src/bot/parser.js';
+import { evaluateMath } from '../src/workflow/edit-commands.js';
 import { InvoiceData } from '../src/types/index.js';
 import { config } from '../src/config.js';
 
@@ -118,24 +118,28 @@ test('P1.1: InvoicesRepository updateInvoiceData rolls back on failure without c
 // -------------------------------------------------------------
 // 2. P1.2: Session Protection & Mutex in IikoClient
 // -------------------------------------------------------------
-test('P1.2: IikoClient does not call destructive logout in createInvoice', async () => {
-  const client = new IikoClient();
-  (client as any).password = undefined; // Force mock/dry-run mode
+test('P1.2: IikoClient does not call destructive logout in createDraft', async () => {
+  const client = new IikoClient({ url: 'https://mock.iiko.local', login: 'test', password: undefined });
   let logoutCalled = false;
   client.logout = async () => {
     logoutCalled = true;
   };
 
-  // Mock mode execution
-  const res = await client.createInvoice({
-    date: '16.11.2026',
-    supplier: 'Тест',
-    warehouse: 'kitchen',
-    items: [{ name: 'Тест', qty: 1, price: 100, sum: 100, unit: 'шт' }]
+  // Unconfigured client refuses without touching the session
+  const res = await client.createDraft({
+    data: {
+      date: '16.11.2026',
+      supplier: 'Тест',
+      warehouse: 'kitchen',
+      total_written: null,
+      items: [{ name: 'Тест', qty: 1, price: 100, sum: 100, unit: 'шт' }]
+    },
+    lines: [{ productId: 'p1', name: 'Тест', qty: 1, price: 100, sum: 100 }]
   });
 
-  assert.equal(res.success, true);
-  assert.equal(logoutCalled, false, 'createInvoice must NOT call logout in finally block');
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /не настроен/);
+  assert.equal(logoutCalled, false, 'createDraft must NOT call logout');
 });
 
 test('P1.2: IikoClient authenticate deduplicates concurrent login requests', async () => {

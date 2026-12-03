@@ -1,46 +1,35 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
-import { InvoicesRepository } from '../db/invoices.repo.js';
-import { GeminiInvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
+import { InvoicesRepository, ProductMappingInput } from '../db/invoices.repo.js';
+import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
-import {
-  CatalogProduct,
-  ProductCatalogMatcher,
-  MatchStatus,
-  ProductSuggestion
-} from '../iiko/matcher.js';
+import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
+import { IikoInvoiceSync, NomenclatureItemAnalysis, SyncInvoiceResult } from '../iiko/invoice-sync.js';
+import { CatalogProduct, ItemMatchAnalysis, ProductCatalogMatcher } from '../iiko/matcher.js';
 import {
   InvoiceData,
+  InvoiceDataSchema,
   HistoricalComparison,
-  WarehouseType,
   InvoiceDomainRecord,
-  ProductMappingRecord
+  InvoiceStatus
 } from '../types/index.js';
-import { normalizeClassifierText } from './warehouse-classifier.js';
-import {
-  IIkoAccountingGateway,
-  LiveIikoAccountingGateway,
-  GatewaySyncResult
-} from '../iiko/accounting-gateway.js';
 import { InvoiceMutationEngine } from './mutation-engine.js';
-import type {
-  EditInvoiceResult,
-  DeleteItemResult,
-  ToggleWarehouseResult
-} from './mutation-engine.js';
+import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
+import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
+import { HOUSEHOLD_KEYWORD_ROOTS } from './warehouse-classifier.js';
 import {
   InvoicePresentationAdapter,
   TelegramPresentationAdapter
 } from '../presentation/telegram-adapter.js';
 
-export type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult };
+export type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult, SyncInvoiceResult };
 
 export interface InvoiceWorkflowDeps {
   repo?: InvoicesRepository;
-  recognizer?: GeminiInvoiceRecognizer;
-  iikoClient?: IikoClient;
-  iikoGateway?: IIkoAccountingGateway;
+  recognizer?: InvoiceRecognizer;
+  /** iiko adapter. Defaults to IikoClient when credentials are set, otherwise a demo in-memory transport. */
+  iiko?: IikoTransport;
   presenter?: InvoicePresentationAdapter;
   photosDir?: string;
 }
@@ -54,46 +43,72 @@ export interface ProcessInvoiceResult {
   hasPhoto: boolean;
 }
 
-export type SyncInvoiceResult = GatewaySyncResult;
+export interface InvoiceCard {
+  domain: InvoiceDomainRecord;
+  comparison: HistoricalComparison;
+  cardText: string;
+  editableText: string;
+  hasPhoto: boolean;
+}
+
+/** Reference data the Mini App editor needs for autocomplete and matching. */
+export interface EditorReferences {
+  catalogProducts: CatalogProduct[];
+  knownItems: string[];
+  suppliers: string[];
+  mappings: ReturnType<InvoicesRepository['getAllProductMappings']>;
+  /** The server's household keyword roots, so the editor classifies renamed lines by the same rule. */
+  householdRoots: readonly string[];
+}
+
+/** Everything the Mini App editor shows for one invoice. */
+export interface EditorView extends EditorReferences {
+  invoiceId: number;
+  data: InvoiceData;
+  comparison: HistoricalComparison;
+  recentInvoices: ReturnType<InvoicesRepository['getRecentInvoicesWithData']>;
+  matcherAnalysis: { items: NomenclatureItemAnalysis[]; hasUnmatched: boolean };
+}
+
+export type EditorSaveResult =
+  | (EditInvoiceResult & { success: true })
+  | { success: false; message: string; errors?: unknown };
+
+/** Read-only reporting the bot shows (/stats, /export, model usage). */
+export type InvoiceReports = Pick<
+  InvoicesRepository,
+  'getDailyStats' | 'getRecentInvoices' | 'exportCsv' | 'getModelStats'
+>;
 
 /**
- * Headless coordinator for invoice lifecycle:
- * - Ingestion & OCR (photo, voice)
- * - Mutation pipelines (delegated to InvoiceMutationEngine)
- * - Synchronization & nomenclature resolution (delegated to IIkoAccountingGateway)
- * - Persistence & sessions (InvoicesRepository)
- * - Presentation (InvoicePresentationAdapter)
+ * Invoice lifecycle, organized by scenario:
+ *  - intake: processPhotoInvoice / processVoiceInvoice
+ *  - edits: all go through InvoiceMutationEngine (one atomic commit path)
+ *  - Mini App: editorView / editorReferences / saveFromEditor / matchItem
+ *  - iiko: confirmAndSync (IikoInvoiceSync behind an IikoTransport seam)
+ *  - cards and reports for the bot
  */
 export class InvoiceWorkflow {
   private repo: InvoicesRepository;
-  private recognizer: GeminiInvoiceRecognizer;
-  private iikoGateway: IIkoAccountingGateway;
+  private recognizer: InvoiceRecognizer;
+  private iikoSync: IikoInvoiceSync;
   private mutationEngine: InvoiceMutationEngine;
   private presenter: InvoicePresentationAdapter;
   private photosDir: string;
-  private inFlightSyncs = new Set<number>();
 
   constructor(deps: InvoiceWorkflowDeps = {}) {
     this.repo = deps.repo || new InvoicesRepository();
     this.recognizer = deps.recognizer || new GeminiInvoiceRecognizer();
     this.photosDir = deps.photosDir || path.resolve(path.dirname(config.db.path), 'photos');
     this.presenter = deps.presenter || new TelegramPresentationAdapter();
-
-    if (deps.iikoGateway) {
-      this.iikoGateway = deps.iikoGateway;
-    } else if (deps.iikoClient) {
-      this.iikoGateway = new LiveIikoAccountingGateway({ client: deps.iikoClient, repo: this.repo });
-    } else {
-      this.iikoGateway = new LiveIikoAccountingGateway({ repo: this.repo });
-    }
+    this.iikoSync = new IikoInvoiceSync(deps.iiko || defaultIikoTransport(), this.repo);
 
     this.mutationEngine = new InvoiceMutationEngine({
       repo: this.repo,
       recognizer: this.recognizer,
       presenter: this.presenter,
-      photosDir: this.photosDir,
       isSyncInProgress: (id: number) => this.isSyncInProgress(id),
-      getPhotoPath: (id: number) => this.getPhotoPath(id) || undefined
+      hasPhoto: domain => this.hasPhoto(domain)
     });
 
     if (!fs.existsSync(this.photosDir)) {
@@ -105,75 +120,15 @@ export class InvoiceWorkflow {
     }
   }
 
-  getRepo(): InvoicesRepository {
+  get reports(): InvoiceReports {
     return this.repo;
   }
 
-  getPresenter(): InvoicePresentationAdapter {
-    return this.presenter;
-  }
-
-  getGateway(): IIkoAccountingGateway {
-    return this.iikoGateway;
-  }
-
-  get iikoClient(): IikoClient | undefined {
-    if (this.iikoGateway instanceof LiveIikoAccountingGateway) {
-      return this.iikoGateway.getClient();
-    }
-    return undefined;
-  }
-
   isSyncInProgress(invoiceId: number): boolean {
-    return this.inFlightSyncs.has(invoiceId);
+    return this.iikoSync.isInFlight(invoiceId);
   }
 
-  async getCatalogProducts(): Promise<CatalogProduct[]> {
-    return this.iikoGateway.getProducts();
-  }
-
-  async enrichItemsWithCatalogMatch(data: InvoiceData): Promise<void> {
-    try {
-      const products = await this.getCatalogProducts();
-      if (products.length > 0) {
-        const matcher = new ProductCatalogMatcher(products, this.repo);
-        for (const item of data.items) {
-          if (!item.iiko_product_name) {
-            const analysis = matcher.analyzeItem(item.name, item.unit);
-            if (analysis.status === 'matched' && analysis.match) {
-              item.iiko_product_name = analysis.match.product.name;
-              item.iiko_product_id = analysis.match.product.id;
-            }
-          }
-        }
-      }
-    } catch {
-      // Non-blocking
-    }
-  }
-
-  async getInvoiceMatcherAnalysis(invoiceId: number): Promise<{
-    items: Array<{
-      index: number;
-      name: string;
-      status: MatchStatus;
-      matchedName?: string;
-      matchedId?: string;
-      suggestions: ProductSuggestion[];
-    }>;
-    hasUnmatched: boolean;
-  }> {
-    const domain = this.repo.getInvoice(invoiceId);
-    if (!domain) {
-      return { items: [], hasUnmatched: false };
-    }
-
-    const analysis = await this.iikoGateway.analyzeNomenclature(domain.data.items);
-    return {
-      items: analysis.items,
-      hasUnmatched: analysis.hasUnmatched
-    };
-  }
+  // --- Intake ----------------------------------------------------------------
 
   async processPhotoInvoice(input: {
     photoBuffer: Buffer;
@@ -183,50 +138,18 @@ export class InvoiceWorkflow {
     caption?: string;
     onProgress?: (progress: RecognizerProgress) => void;
   }): Promise<ProcessInvoiceResult> {
-    const knownItemsWithUnits = this.repo.getKnownItemsWithUnits(60);
-    const knownSuppliers = this.repo.getKnownSuppliers(30);
-
     const data = await this.recognizer.recognize(input.photoBuffer, {
-      knownItemsWithUnits,
-      knownSuppliers,
+      knownItemsWithUnits: this.repo.getKnownItemsWithUnits(60),
+      knownSuppliers: this.repo.getKnownSuppliers(30),
       userHint: input.caption?.trim(),
       onProgress: input.onProgress
     });
+    applyCaptionOverrides(data, parseCaptionOverrides(input.caption));
 
-    if (input.caption) {
-      const trimmedCaption = input.caption.trim();
-      const normalizedCaption = normalizeClassifierText(trimmedCaption);
-      const isExplicitHousehold = /(?:^|\s)(хоз\s*склад|склад\s*хоз|хозтовары|хоз|household)(?:$|\s)/i.test(normalizedCaption);
-      const isExplicitKitchen = /(?:^|\s)(склад\s*кухня|кухня|kitchen)(?:$|\s)/i.test(normalizedCaption) && !normalizedCaption.includes('хоз');
-
-      // Explicit warehouse override from caption
-      if (isExplicitHousehold) {
-        data.warehouse = 'household';
-        for (const item of data.items) {
-          if (!item.warehouse || item.warehouse === 'kitchen') {
-            item.warehouse = 'household';
-          }
-        }
-      } else if (isExplicitKitchen) {
-        data.warehouse = 'kitchen';
-      }
-
-      // Explicit supplier override from caption (e.g. "Поставщик: Овощи" or "Поставщик: ИП Иванов")
-      const suppMatch = trimmedCaption.match(/^поставщик\s*[:\-–]?\s*(.+)$/im);
-      if (suppMatch && suppMatch[1].trim()) {
-        data.supplier = suppMatch[1].trim();
-      }
-    }
-
-    await this.enrichItemsWithCatalogMatch(data);
-
-    const comparison = this.repo.compareWithHistory(data);
-
-    const { invoiceId } = this.repo.saveInvoice(data, {
+    const { invoiceId, comparison } = await this.ingest(data, {
       userId: input.userId,
       messageId: input.messageId,
-      photoFileId: input.photoFileId,
-      modelUsed: data.model_used
+      photoFileId: input.photoFileId
     });
 
     let localPhotoPath: string | undefined;
@@ -239,13 +162,11 @@ export class InvoiceWorkflow {
       localPhotoPath = undefined;
     }
 
-    const cardText = this.presenter.formatCard(invoiceId, data, comparison);
-
     return {
       invoiceId,
       data,
       comparison,
-      cardText,
+      cardText: this.presenter.formatCard(invoiceId, data, comparison),
       localPhotoPath,
       hasPhoto: true
     };
@@ -259,38 +180,54 @@ export class InvoiceWorkflow {
     userHint?: string;
     onProgress?: (progress: RecognizerProgress) => void;
   }): Promise<ProcessInvoiceResult> {
-    const knownItemsWithUnits = this.repo.getKnownItemsWithUnits(60);
-    const knownSuppliers = this.repo.getKnownSuppliers(30);
-
     const data = await this.recognizer.recognizeVoice(input.audioBuffer, input.mimeType || 'audio/ogg', {
-      knownItemsWithUnits,
-      knownSuppliers,
+      knownItemsWithUnits: this.repo.getKnownItemsWithUnits(60),
+      knownSuppliers: this.repo.getKnownSuppliers(30),
       userHint: input.userHint?.trim(),
       onProgress: input.onProgress
     });
 
-    await this.enrichItemsWithCatalogMatch(data);
-
-    const comparison = this.repo.compareWithHistory(data);
-
-    const { invoiceId } = this.repo.saveInvoice(data, {
-      userId: input.userId,
-      messageId: input.messageId,
-      modelUsed: data.model_used
-    });
-
-    const cardText = this.presenter.formatVoiceCard
-      ? this.presenter.formatVoiceCard(invoiceId, data, comparison)
-      : this.presenter.formatCard(invoiceId, data, comparison);
+    const { invoiceId, comparison } = await this.ingest(data, { userId: input.userId, messageId: input.messageId });
 
     return {
       invoiceId,
       data,
       comparison,
-      cardText,
+      cardText: this.presenter.formatVoiceCard(invoiceId, data, comparison),
       hasPhoto: false
     };
   }
+
+  /** Pre-fills confident catalog matches, compares with history and stores a new pending invoice. */
+  private async ingest(
+    data: InvoiceData,
+    meta: { userId?: number; messageId?: number; photoFileId?: string }
+  ): Promise<{ invoiceId: number; comparison: HistoricalComparison }> {
+    await this.prefillCatalogMatches(data);
+    const comparison = this.repo.compareWithHistory(data);
+    const { invoiceId } = this.repo.saveInvoice(data, { ...meta, modelUsed: data.model_used });
+    return { invoiceId, comparison };
+  }
+
+  private async prefillCatalogMatches(data: InvoiceData): Promise<void> {
+    try {
+      const products = await this.iikoSync.getProducts();
+      if (products.length === 0) return;
+      const matcher = new ProductCatalogMatcher(products, this.repo);
+      for (const item of data.items) {
+        if (item.iiko_product_name) continue;
+        const analysis = matcher.analyzeItem(item.name, item.unit);
+        if (analysis.status === 'matched' && analysis.match) {
+          item.iiko_product_name = analysis.match.product.name;
+          item.iiko_product_id = analysis.match.product.id;
+        }
+      }
+    } catch {
+      // Non-blocking: the invoice is still saved without pre-filled matches
+    }
+  }
+
+  // --- Edits -----------------------------------------------------------------
 
   toggleWarehouse(invoiceId: number): ToggleWarehouseResult {
     return this.mutationEngine.toggleWarehouse(invoiceId);
@@ -300,8 +237,8 @@ export class InvoiceWorkflow {
     return this.mutationEngine.applyText(invoiceId, text);
   }
 
-  applyDataEdit(invoiceId: number, data: InvoiceData): EditInvoiceResult {
-    return this.mutationEngine.applyData(invoiceId, data);
+  applyDataEdit(invoiceId: number, data: InvoiceData, mappings?: ProductMappingInput[]): EditInvoiceResult {
+    return this.mutationEngine.applyData(invoiceId, data, mappings);
   }
 
   async applyHybridEdit(invoiceId: number, text: string): Promise<EditInvoiceResult> {
@@ -312,6 +249,10 @@ export class InvoiceWorkflow {
     return this.mutationEngine.applyVoice(invoiceId, audioBuffer, mimeType);
   }
 
+  deleteItem(invoiceId: number, itemIndex: number): DeleteItemResult {
+    return this.mutationEngine.deleteItem(invoiceId, itemIndex);
+  }
+
   undoEdit(invoiceId: number): EditInvoiceResult {
     return this.mutationEngine.undo(invoiceId);
   }
@@ -320,97 +261,105 @@ export class InvoiceWorkflow {
     return this.repo.hasSnapshot(invoiceId);
   }
 
+  // --- Mini App --------------------------------------------------------------
+
+  /**
+   * Saves what the Mini App editor sent: `{ data, mappings? }` (or bare InvoiceData).
+   * Validates, then writes data + mappings in one transaction. When no explicit
+   * mappings are sent, every line's chosen iiko product is remembered.
+   */
+  saveFromEditor(invoiceId: number, payload: unknown): EditorSaveResult {
+    const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+    const parsed = InvoiceDataSchema.safeParse(body.data ?? body);
+    if (!parsed.success) {
+      return { success: false, message: 'Ошибка валидации полей накладной', errors: parsed.error.format() };
+    }
+
+    const mappings: ProductMappingInput[] = Array.isArray(body.mappings)
+      ? body.mappings
+          .filter((m: any) => m && m.rawName && m.iikoProductName)
+          .map((m: any) => ({ rawName: String(m.rawName), iikoProductName: String(m.iikoProductName), iikoProductId: m.iikoProductId ? String(m.iikoProductId) : undefined }))
+      : parsed.data.items
+          .filter(it => it.name && it.iiko_product_name)
+          .map(it => ({ rawName: it.name, iikoProductName: it.iiko_product_name!, iikoProductId: it.iiko_product_id }));
+
+    const res = this.mutationEngine.applyData(invoiceId, parsed.data, mappings);
+    return res.success ? (res as EditInvoiceResult & { success: true }) : { success: false, message: res.message };
+  }
+
+  async editorReferences(limits = { knownItems: 80, suppliers: 40 }): Promise<EditorReferences> {
+    return {
+      catalogProducts: await this.iikoSync.getProducts(),
+      knownItems: this.repo.getKnownItems(limits.knownItems),
+      suppliers: this.repo.getKnownSuppliers(limits.suppliers),
+      mappings: this.repo.getAllProductMappings(),
+      householdRoots: HOUSEHOLD_KEYWORD_ROOTS
+    };
+  }
+
+  /** Editor view of one invoice, or of the latest pending (else latest) one when `invoiceId` is 'latest'. */
+  async editorView(invoiceId: number | 'latest'): Promise<EditorView | null> {
+    const id = invoiceId === 'latest'
+      ? (this.repo.getLatestInvoice('pending') || this.repo.getLatestInvoice())?.invoice.id
+      : invoiceId;
+    if (!id) return null;
+    const domain = this.repo.getInvoice(id);
+    if (!domain) return null;
+
+    const analysis = await this.iikoSync.analyzeNomenclature(domain.data.items);
+    return {
+      invoiceId: id,
+      data: domain.data,
+      comparison: this.repo.compareWithHistory(domain.data, 'beyni', id),
+      ...(await this.editorReferences()),
+      recentInvoices: this.repo.getRecentInvoicesWithData(15),
+      matcherAnalysis: { items: analysis.items, hasUnmatched: analysis.hasUnmatched }
+    };
+  }
+
+  async matchItem(name: string, unit?: string, explicit?: string): Promise<ItemMatchAnalysis> {
+    const matcher = new ProductCatalogMatcher(await this.iikoSync.getProducts(), this.repo);
+    return matcher.analyzeItem(name, unit, explicit);
+  }
+
   saveProductMapping(rawName: string, iikoProductName: string, iikoProductId?: string): void {
     this.repo.saveProductMapping(rawName, iikoProductName, iikoProductId);
   }
 
-  getProductMappings(): ProductMappingRecord[] {
-    return this.repo.getAllProductMappings();
+  getRecentInvoicesWithData(limit = 10) {
+    return this.repo.getRecentInvoicesWithData(limit);
   }
 
-  deleteItem(invoiceId: number, itemIndex: number): DeleteItemResult {
-    return this.mutationEngine.deleteItem(invoiceId, itemIndex);
-  }
+  // --- iiko ------------------------------------------------------------------
 
-  async confirmAndSync(invoiceId: number): Promise<SyncInvoiceResult> {
-    if (this.inFlightSyncs.has(invoiceId)) {
-      return {
-        success: false,
-        alreadySynced: false,
-        inProgress: true,
-        message: 'Накладная уже отправляется в iikoWeb. Пожалуйста, дождитесь завершения запроса.'
-      };
-    }
-
-    this.inFlightSyncs.add(invoiceId);
-    try {
-      const domain = this.repo.getInvoice(invoiceId);
-      if (!domain) {
-        return { success: false, message: 'Накладная не найдена в базе' };
-      }
-
-      if (domain.invoice.status === 'synced') {
-        return {
-          success: false,
-          alreadySynced: true,
-          message: 'Накладная уже была создана в iiko!'
-        };
-      }
-
-      const result = await this.iikoGateway.syncInvoice(domain);
-      if (result.success) {
-        this.repo.updateInvoiceStatus(invoiceId, 'synced', result.documentNumber);
-      } else if (result.isSplit && result.documentNumber) {
-        // Kitchen succeeded, household failed. Record partial sync to avoid duplicate creation on retry.
-        const partialDocNum = `🍽 Кухня: ${result.documentNumber} (Хоз склад: ошибка)`;
-        this.repo.updateInvoiceStatus(invoiceId, 'synced', partialDocNum);
-      }
-
-      return result;
-    } finally {
-      this.inFlightSyncs.delete(invoiceId);
-    }
+  confirmAndSync(invoiceId: number): Promise<SyncInvoiceResult> {
+    return this.iikoSync.sync(invoiceId);
   }
 
   rejectInvoice(invoiceId: number): { success: boolean; error?: string } {
     if (this.isSyncInProgress(invoiceId)) {
       return { success: false, error: 'Накладная сейчас отправляется в iiko. Отклонение заблокировано.' };
     }
-
     const domain = this.repo.getInvoice(invoiceId);
-    if (!domain) {
-      return { success: false, error: 'Накладная не найдена' };
-    }
-
+    if (!domain) return { success: false, error: 'Накладная не найдена' };
     if (domain.invoice.status === 'synced') {
       return { success: false, error: 'Накладная уже была создана в iiko и не может быть отклонена.' };
     }
-
-    const ok = this.repo.updateInvoiceStatus(invoiceId, 'rejected');
-    return { success: ok };
+    return { success: this.repo.updateInvoiceStatus(invoiceId, 'rejected') };
   }
 
-  getInvoiceCard(invoiceId: number): {
-    domain: InvoiceDomainRecord;
-    comparison: HistoricalComparison;
-    cardText: string;
-    editableText: string;
-    hasPhoto: boolean;
-  } | null {
+  // --- Cards, photos, sessions -----------------------------------------------
+
+  getInvoiceCard(invoiceId: number): InvoiceCard | null {
     const domain = this.repo.getInvoice(invoiceId);
     if (!domain) return null;
-
     const comparison = this.repo.compareWithHistory(domain.data, 'beyni', invoiceId);
-    const cardText = this.presenter.formatCard(invoiceId, domain.data, comparison);
-    const editableText = this.presenter.formatEditable(domain.data);
-    const hasPhoto = Boolean(domain.invoice.photo_file_id || domain.invoice.local_photo_path || this.getPhotoPath(invoiceId));
-
     return {
       domain,
       comparison,
-      cardText,
-      editableText,
-      hasPhoto
+      cardText: this.presenter.formatCard(invoiceId, domain.data, comparison),
+      editableText: this.presenter.formatEditable(domain.data),
+      hasPhoto: this.hasPhoto(domain)
     };
   }
 
@@ -420,10 +369,11 @@ export class InvoiceWorkflow {
       return domain.invoice.local_photo_path;
     }
     const p = path.resolve(this.photosDir, `${invoiceId}.jpg`);
-    if (fs.existsSync(p)) {
-      return p;
-    }
-    return null;
+    return fs.existsSync(p) ? p : null;
+  }
+
+  private hasPhoto(domain: InvoiceDomainRecord): boolean {
+    return Boolean(domain.invoice.photo_file_id || domain.invoice.local_photo_path || this.getPhotoPath(domain.invoice.id));
   }
 
   saveEditSession(userId: number, session: {
@@ -435,12 +385,7 @@ export class InvoiceWorkflow {
     this.repo.saveEditSession(userId, session);
   }
 
-  getEditSession(userId: number): {
-    invoiceId: number;
-    cardMessageId: number;
-    chatId: number;
-    editPromptMessageId?: number;
-  } | null {
+  getEditSession(userId: number) {
     return this.repo.getEditSession(userId);
   }
 
@@ -448,15 +393,38 @@ export class InvoiceWorkflow {
     return this.repo.deleteEditSession(userId);
   }
 
+  /**
+   * Which invoice a chat message edits: the user's active edit session first, then the
+   * card being replied to (looked up by its stored message id), then — for replies to
+   * older messages such as edit prompts — the "#N" in the replied text.
+   */
+  resolveEditTarget(input: {
+    userId: number;
+    chatId: number;
+    replyTo?: { messageId: number; text?: string };
+  }): number | null {
+    const session = this.repo.getEditSession(input.userId);
+    if (session) return session.invoiceId;
+    if (!input.replyTo) return null;
+
+    const byCard = this.repo.findInvoiceIdByCardMessage(input.chatId, input.replyTo.messageId);
+    if (byCard) return byCard;
+
+    const match = (input.replyTo.text || '').match(/накладн(?:ая|ой) #(\d+)/i);
+    const id = match ? parseInt(match[1], 10) : NaN;
+    return Number.isInteger(id) && this.repo.getInvoice(id) ? id : null;
+  }
+
   updateInvoiceTelegramMessage(invoiceId: number, chatId: number, cardMessageId: number): boolean {
     return this.repo.updateInvoiceTelegramMessage(invoiceId, chatId, cardMessageId);
   }
 
-  getLatestInvoice(status?: 'pending' | 'confirmed' | 'rejected' | 'synced'): InvoiceDomainRecord | null {
+  getLatestInvoice(status?: InvoiceStatus): InvoiceDomainRecord | null {
     return this.repo.getLatestInvoice(status);
   }
+}
 
-  getRecentInvoicesWithData(limit = 10) {
-    return this.repo.getRecentInvoicesWithData(limit);
-  }
+function defaultIikoTransport(): IikoTransport {
+  const client = new IikoClient();
+  return client.isConfigured() ? client : new InMemoryIikoTransport({ demo: true });
 }

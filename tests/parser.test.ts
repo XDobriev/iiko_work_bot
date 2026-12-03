@@ -5,7 +5,7 @@ import {
   parseQuantityAndUnit,
   parseInvoiceEditText,
   formatEditableInvoice
-} from '../src/bot/parser.js';
+} from '../src/workflow/edit-commands.js';
 import { InvoiceData } from '../src/types/index.js';
 
 test('evaluateMath evaluates valid expressions safely', () => {

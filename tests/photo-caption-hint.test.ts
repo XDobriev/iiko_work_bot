@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { GeminiInvoiceRecognizer, RecognizerOptions } from '../src/gemini/recognizer.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
-import { IikoClient } from '../src/iiko/client.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 import { InvoiceData } from '../src/types/index.js';
 import { InvoiceQueue } from '../src/bot/invoice-queue.js';
 import { getDatabase } from '../src/db/database.js';
@@ -43,14 +43,11 @@ test('processPhotoInvoice passes caption as userHint and applies explicit wareho
     }
   } as unknown as GeminiInvoiceRecognizer;
 
-  const mockIiko = {
-    getProducts: async () => [],
-    clearCache: () => {}
-  } as unknown as IikoClient;
+  const iiko = new InMemoryIikoTransport();
 
   const workflow = new InvoiceWorkflow({
     repo,
-    iikoClient: mockIiko,
+    iiko,
     recognizer: mockRecognizer
   });
 

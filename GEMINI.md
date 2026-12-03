@@ -18,16 +18,21 @@ Telegram-бот ресторана **«Бейни»**. Принимает фот
 | :--- | :--- |
 | `src/index.ts` | запуск: БД, проверка конфига, старт бота |
 | `src/config.ts` | чтение `.env` |
-| `src/bot/bot.ts` | все обработчики Telegram: команды, фото, голос, кнопки, режим редактирования |
+| `src/bot/bot.ts` | обработчики Telegram: команды, фото, голос, кнопки, режим редактирования |
+| `src/bot/invoice-card.ts` | карточка накладной в чате: клавиатуры, тексты правки и результата синхронизации, загрузка файлов Telegram |
 | `src/bot/formatter.ts` | текст карточки накладной, `escapeHtml` |
-| `src/bot/parser.ts` | разбор текстовых правок накладной («1: 15 * 580», «удалить 2», «+ Кинза 2 * 150») |
-| `src/gemini/recognizer.ts` | вызовы Gemini для фото и голоса, промпт, повторы |
+| `src/workflow/invoice-workflow.ts` | сценарии накладной: приём фото/голоса, правки, Mini App (`editorView`, `saveFromEditor`), синхронизация |
+| `src/workflow/mutation-engine.ts` | единый путь любой правки: проверка → стратегия → нормализация → атомарная запись |
+| `src/workflow/invoice-rules.ts` | чистые правила: сумма строки, итог, нормализация, удаление строки, смена склада |
+| `src/workflow/edit-commands.ts` | разбор текстовых правок («1: 15 * 580», «удалить 2», «+ Кинза 2 * 150») и подписи к фото |
+| `src/gemini/recognizer.ts` | seam `InvoiceRecognizer` и его Gemini-adapter: фото, голос, правки |
 | `src/db/database.ts` | схема SQLite и миграции |
-| `src/db/invoices.repo.ts` | сохранение накладных, история цен, дубликаты, статистика, CSV |
-| `src/iiko/client.ts` | клиент iikoWeb API (вход, справочники, создание черновика) |
+| `src/db/invoices.repo.ts` | сохранение накладных (`commitEdit` — правка + snapshot + mappings в одной транзакции), история цен, дубликаты, статистика, CSV |
+| `src/iiko/invoice-sync.ts` | синхронизация с iiko: matching, разбивка по складам, частичный успех, блокировка, статус `synced` |
+| `src/iiko/transport.ts` | seam `IikoTransport` и in-memory adapter (тесты и демо-режим) |
+| `src/iiko/client.ts` | HTTP-adapter iikoWeb API (вход, справочники, `createDraft`) |
 | `src/types/index.ts` | zod-схемы и типы `InvoiceData`, `InvoiceItem` и др. |
 | `src/scripts/test-pipeline.ts` | ручной прогон компонентов (`npm run test:pipeline`) |
-| `bot.py`, `requirements.txt` | **устаревшая Python-версия бота. Не трогай и не удаляй без прямого указания пользователя** |
 
 ---
 
@@ -132,7 +137,6 @@ npm run test:pipeline  # ручной прогон БД, парсера, фор�
 * **P3.** В `.env` есть дубль `IIKO_PASSWORD` и устаревший комментарий «iiko Cloud API» — почисти (без вывода значений).
 * **P3.** Положи в репозиторий `.env.example` с именами переменных и пустыми значениями.
 * **P3.** Добавь `.gitattributes` (`* text=auto`), чтобы убрать предупреждения про CRLF.
-* **P3.** Устаревшие `bot.py` и `requirements.txt` — предложи пользователю убрать из репозитория. Не удаляй сам.
 
 ---
 

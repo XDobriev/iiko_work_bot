@@ -1,23 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { InvoiceData } from '../src/types/index.js';
-import { GeminiInvoiceRecognizer } from '../src/gemini/recognizer.js';
+import type { InvoiceRecognizer } from '../src/gemini/recognizer.js';
 import { IikoClient } from '../src/iiko/client.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
 const TEST_DB_PATH = './data/test_workflow.db';
 const TEST_PHOTOS_DIR = './data/test_workflow_photos';
 
-class MockRecognizer extends GeminiInvoiceRecognizer {
-  private mockData: InvoiceData;
+class MockRecognizer implements InvoiceRecognizer {
+  constructor(private mockData: InvoiceData) {}
 
-  constructor(mockData: InvoiceData) {
-    super('mock-key', 'mock-model');
-    this.mockData = mockData;
+  async recognizeEdit(): Promise<{ data: InvoiceData; summary: string }> {
+    throw new Error('not used');
+  }
+
+  async recognizeVoiceEdit(): Promise<{ data: InvoiceData; summary: string }> {
+    throw new Error('not used');
   }
 
   async recognize(): Promise<InvoiceData> {
@@ -26,16 +31,6 @@ class MockRecognizer extends GeminiInvoiceRecognizer {
 
   async recognizeVoice(): Promise<InvoiceData> {
     return JSON.parse(JSON.stringify(this.mockData));
-  }
-}
-
-class MockIikoClient extends IikoClient {
-  constructor(repo?: InvoicesRepository) {
-    super(repo);
-  }
-
-  isConfigured(): boolean {
-    return false; // Triggers safe mock mode
   }
 }
 
@@ -50,12 +45,10 @@ function setupWorkflow(mockData: InvoiceData): { workflow: InvoiceWorkflow; repo
   const db = getDatabase(TEST_DB_PATH);
   const repo = new InvoicesRepository(db);
   const recognizer = new MockRecognizer(mockData);
-  const iikoClient = new MockIikoClient(repo);
-
   const workflow = new InvoiceWorkflow({
     repo,
     recognizer,
-    iikoClient,
+    iiko: new InMemoryIikoTransport({ demo: true }),
     photosDir: TEST_PHOTOS_DIR
   });
 
@@ -149,11 +142,98 @@ test('InvoiceWorkflow full lifecycle: photo -> edit -> toggle warehouse -> delet
   assert.strictEqual(resync.alreadySynced, true);
 });
 
+test('recognized and corrected invoice creates one iiko draft in the selected warehouse', async t => {
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'iiko-test-draft-'));
+  const db = getDatabase(':memory:');
+  t.after(() => {
+    db.close();
+    fs.rmSync(photosDir, { recursive: true, force: true });
+  });
+  const repo = new InvoicesRepository(db);
+  const iikoUrl = 'http://iiko.test';
+  const iikoClient = new IikoClient({ url: iikoUrl, login: 'test', password: 'test' });
+
+  const iikoRequests: Array<{ method: string; pathname: string; body: unknown }> = [];
+  const replies = new Map<string, unknown>([
+    ['GET /api/documents/suppliers/list', { data: { farm: { id: 'farm', name: 'Ферма' } } }],
+    ['GET /api/documents/storage/list', { data: [
+      { id: 'kitchen-storage', name: 'Склад Кухня' },
+      { id: 'household-storage', name: 'Хоз склад' }
+    ] }],
+    ['GET /api/documents/product/short_list', [{ id: 'onion', name: 'Лук', unit: 'кг' }]],
+    ['GET /api/documents/conception/list', { data: {} }],
+    ['POST /api/documents/product/ids', [{ id: 'onion', product: 'onion' }]],
+    ['GET /api/stores/list', { stores: [{ id: 'store' }] }],
+    ['POST /api/documents/create', { data: { id: 'draft-1', documentNumber: '0001' } }],
+    ['POST /api/documents/save/draft-1', { success: true }]
+  ]);
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    assert.equal(url.origin, iikoUrl);
+    const method = init?.method ?? 'GET';
+    const pathname = url.pathname;
+    iikoRequests.push({ method, pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    const key = `${method} ${pathname}`;
+    if (key === 'POST /api/auth/login') {
+      return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=test-session' } });
+    }
+    assert.equal(new Headers(init?.headers).get('Cookie'), 'PHPSESSID=test-session');
+    assert.ok(replies.has(key), `Unexpected iiko request: ${key}`);
+    return Response.json(replies.get(key));
+  });
+
+  const workflow = new InvoiceWorkflow({
+    repo, photosDir, iiko: iikoClient,
+    recognizer: new MockRecognizer({
+      date: '20.11.2026', supplier: 'Ферма', warehouse: 'kitchen',
+      total_written: null,
+      items: [{ name: 'Лук', qty: 2, price: 50, sum: 100, unit: 'кг' }]
+    })
+  });
+  const photo = Buffer.from('synthetic invoice image');
+  const { invoiceId, localPhotoPath } = await workflow.processPhotoInvoice({ photoBuffer: photo });
+  assert.ok(localPhotoPath);
+  assert.deepEqual(fs.readFileSync(localPhotoPath), photo);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'pending');
+  assert.equal(repo.getInvoice(invoiceId)?.data.items[0].iiko_product_id, 'onion');
+
+  assert.equal(workflow.applyTextEdit(invoiceId, '1: 3 * 60').success, true);
+  assert.equal(workflow.toggleWarehouse(invoiceId).newWarehouse, 'household');
+  const edited = repo.getInvoice(invoiceId)?.data.items[0];
+  assert.deepEqual([edited?.qty, edited?.price, edited?.sum, edited?.warehouse], [3, 60, 180, 'household']);
+
+  const synced = await workflow.confirmAndSync(invoiceId);
+  assert.equal(synced.success, true, synced.message);
+  assert.equal(synced.documentNumber, '0001');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '0001');
+
+  const repeated = await workflow.confirmAndSync(invoiceId);
+  assert.equal(repeated.alreadySynced, true);
+  const writes = iikoRequests.filter(request => request.method === 'POST');
+  assert.deepEqual(writes.map(request => request.pathname), [
+    '/api/auth/login', '/api/documents/product/ids', '/api/documents/create', '/api/documents/save/draft-1'
+  ]);
+  const header = writes[2].body as Record<string, unknown>;
+  assert.equal(header.status, 'DRAFT');
+  assert.equal(header.type, 'INCOMING_INVOICE');
+  assert.equal(header.supplier, 'farm');
+  assert.equal(header.storage, 'household-storage');
+  const saved = writes[3].body as { status: string; items: Array<Record<string, unknown>> };
+  assert.equal(saved.status, 'DRAFT');
+  assert.equal(saved.items.length, 1);
+  const { product, amount, price, sum, storage } = saved.items[0];
+  assert.deepEqual({ product, amount, price, sum, storage }, {
+    product: 'onion', amount: 3, price: 60, sum: 180, storage: 'household-storage'
+  });
+});
+
 test('InvoiceWorkflow supports voice recognition and rejection', async () => {
   const initialInvoice: InvoiceData = {
     date: '21.11.2026',
     supplier: 'Овощная База',
     warehouse: 'kitchen',
+    total_written: null,
     items: [
       { name: 'Помидоры', qty: 20, price: 150, sum: 3000, unit: 'кг' }
     ]
@@ -185,6 +265,7 @@ test('InvoiceWorkflow persists and restores edit sessions across restarts via SQ
     date: '22.11.2026',
     supplier: 'Ферма',
     warehouse: 'kitchen',
+    total_written: null,
     items: [{ name: 'Молоко', qty: 10, price: 80, sum: 800 }]
   };
 

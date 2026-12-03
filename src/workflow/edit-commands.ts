@@ -1,5 +1,5 @@
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
-import { classifyItemWarehouse, isHouseholdItemName } from '../workflow/warehouse-classifier.js';
+import { classifyItemWarehouse, isHouseholdItemName, normalizeClassifierText } from './warehouse-classifier.js';
 
 export interface ParseEditResult {
   success: boolean;
@@ -251,13 +251,10 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     return { success: false, message: 'Пустой ввод. Отправьте строку с правкой или обновленный список.' };
   }
 
-  // Clone current data
+  // Clone current data (all fields — notes and model_used must survive a command edit)
   const updated: InvoiceData = {
-    date: current.date,
-    supplier: current.supplier,
-    warehouse: current.warehouse,
-    items: current.items.map(it => ({ ...it })),
-    total_written: current.total_written
+    ...current,
+    items: current.items.map(it => ({ ...it }))
   };
 
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
@@ -651,4 +648,44 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
       '• + Сыр 2 * 350 — добавить позицию\n' +
       '• поставщик: Название — сменить поставщика'
   };
+}
+
+export interface CaptionOverrides {
+  warehouse?: WarehouseType;
+  supplier?: string;
+}
+
+/**
+ * Explicit overrides a user can write in a photo caption:
+ * "хоз" / "склад хоз" / "кухня" pick the warehouse, "Поставщик: X" sets the supplier.
+ */
+export function parseCaptionOverrides(caption?: string): CaptionOverrides {
+  const trimmed = caption?.trim();
+  if (!trimmed) return {};
+  const normalized = normalizeClassifierText(trimmed);
+  const overrides: CaptionOverrides = {};
+
+  if (/(?:^|\s)(хоз\s*склад|склад\s*хоз|хозтовары|хоз|household)(?:$|\s)/i.test(normalized)) {
+    overrides.warehouse = 'household';
+  } else if (/(?:^|\s)(склад\s*кухня|кухня|kitchen)(?:$|\s)/i.test(normalized) && !normalized.includes('хоз')) {
+    overrides.warehouse = 'kitchen';
+  }
+
+  const supplier = trimmed.match(/^поставщик\s*[:\-–]?\s*(.+)$/im)?.[1]?.trim();
+  if (supplier) overrides.supplier = supplier;
+
+  return overrides;
+}
+
+/** Applies caption overrides in place. A household override also moves kitchen lines to household. */
+export function applyCaptionOverrides(data: InvoiceData, overrides: CaptionOverrides): void {
+  if (overrides.warehouse === 'household') {
+    data.warehouse = 'household';
+    for (const item of data.items) {
+      if (!item.warehouse || item.warehouse === 'kitchen') item.warehouse = 'household';
+    }
+  } else if (overrides.warehouse === 'kitchen') {
+    data.warehouse = 'kitchen';
+  }
+  if (overrides.supplier) data.supplier = overrides.supplier;
 }

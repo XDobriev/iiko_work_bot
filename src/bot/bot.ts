@@ -1,9 +1,17 @@
 import { Bot, Context, InlineKeyboard, InputFile } from 'grammy';
 import { config } from '../config.js';
-import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
+import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
 import { formatDailyStats, escapeHtml } from './formatter.js';
-import { InvoiceDataSchema, ModelUsageStat } from '../types/index.js';
-import { InvoicesRepository } from '../db/invoices.repo.js';
+import { ModelUsageStat } from '../types/index.js';
+import {
+  createEditKeyboard,
+  createInvoiceKeyboard,
+  downloadTelegramFile,
+  editAppliedText,
+  editPromptText,
+  renderSyncOutcome,
+  updateTelegramInvoiceCard
+} from './invoice-card.js';
 import {
   checkConfiguredModels,
   formatModelReportHtml,
@@ -19,89 +27,7 @@ export interface EditSession {
   editPromptMessageId?: number;
 }
 
-export function createInvoiceKeyboard(
-  invoiceId: number,
-  hasPhoto = true,
-  webAppUrl?: string,
-  canUndo = false
-): InlineKeyboard {
-  const kb = new InlineKeyboard()
-    .text('✅ Создать в iiko', `confirm:${invoiceId}`)
-    .text('❌ Отклонить', `reject:${invoiceId}`)
-    .row();
-
-  const rawUrl = webAppUrl !== undefined ? webAppUrl : config.webapp.url;
-  const isHttps = Boolean(rawUrl && rawUrl.startsWith('https://'));
-  if (isHttps) {
-    const fullUrl = rawUrl.includes('?') ? `${rawUrl}&invoiceId=${invoiceId}` : `${rawUrl}?invoiceId=${invoiceId}`;
-    kb.webApp('📱 Редактор (Mini App)', fullUrl);
-  } else {
-    kb.text('🎙 Наговорить / Написать правку', `edit:${invoiceId}`);
-  }
-
-  kb.text('🔄 Склад', `toggle_wh:${invoiceId}`);
-  if (hasPhoto) {
-    kb.text('🖼 Фото', `view_photo:${invoiceId}`);
-  }
-
-  // Row 3: quick actions (voice/text assistant & undo)
-  if (isHttps || canUndo) {
-    const row3 = kb.row();
-    if (isHttps) {
-      row3.text('🎙 Наговорить / Написать правку', `edit:${invoiceId}`);
-    }
-    if (canUndo) {
-      row3.text('↩️ Отменить правку', `undo:${invoiceId}`);
-    }
-  }
-
-  return kb;
-}
-
-export function createEditKeyboard(invoiceId: number, canUndo = false, webAppUrl?: string): InlineKeyboard {
-  const kb = new InlineKeyboard();
-  const rawUrl = webAppUrl !== undefined ? webAppUrl : config.webapp.url;
-  if (rawUrl && rawUrl.startsWith('https://')) {
-    const fullUrl = rawUrl.includes('?') ? `${rawUrl}&invoiceId=${invoiceId}` : `${rawUrl}?invoiceId=${invoiceId}`;
-    kb.webApp('📱 Открыть в Mini App', fullUrl).row();
-  }
-  if (canUndo) {
-    kb.text('↩️ Отменить правку', `undo:${invoiceId}`).row();
-  }
-  kb.text('🗑 Удалить строку...', `del_picker:${invoiceId}`)
-    .text('🔙 Завершить', `finish_edit:${invoiceId}`);
-  return kb;
-}
-
-export async function updateTelegramInvoiceCard(
-  bot: Bot,
-  workflow: InvoiceWorkflow,
-  invoiceId: number,
-  cardText?: string,
-  hasPhoto?: boolean
-): Promise<boolean> {
-  const card = workflow.getInvoiceCard(invoiceId);
-  if (!card) return false;
-
-  const chatId = card.domain.invoice.telegram_chat_id;
-  const messageId = card.domain.invoice.card_message_id;
-  const text = cardText || card.cardText;
-  const photo = hasPhoto !== undefined ? hasPhoto : card.hasPhoto;
-  const canUndo = workflow.canUndo(invoiceId);
-
-  if (chatId && messageId) {
-    try {
-      await bot.api.editMessageText(chatId, messageId, text, {
-        parse_mode: 'HTML',
-        reply_markup: createInvoiceKeyboard(invoiceId, photo, undefined, canUndo)
-      });
-      return true;
-    } catch (err) {
-      console.warn(`[Bot] Не удалось обновить сообщение ${messageId} в чате ${chatId}:`, err);
-    }
-  }
-  return false;
-}
+export { createInvoiceKeyboard, createEditKeyboard, updateTelegramInvoiceCard };
 
 async function safeReact(ctx: Context, emoji: string): Promise<void> {
   try {
@@ -128,6 +54,16 @@ async function safeAction(
   } catch {
     // Silently ignore
   }
+}
+
+/** Invoice a chat message edits: active edit session, else the replied-to card. */
+function resolveEditTarget(workflow: InvoiceWorkflow, ctx: Context): number | null {
+  const reply = ctx.message?.reply_to_message;
+  return workflow.resolveEditTarget({
+    userId: ctx.from?.id || 0,
+    chatId: ctx.chat?.id || 0,
+    replyTo: reply ? { messageId: reply.message_id, text: reply.text || reply.caption } : undefined
+  });
 }
 
 // --- Callback action handlers ---
@@ -181,8 +117,7 @@ async function handleConfirm(
   workflow: InvoiceWorkflow,
   invoiceId: number
 ): Promise<void> {
-  const userId = ctx.from?.id || 0;
-  workflow.deleteEditSession(userId);
+  workflow.deleteEditSession(ctx.from?.id || 0);
 
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card) {
@@ -190,108 +125,40 @@ async function handleConfirm(
     return;
   }
 
-  if (card.domain.invoice.status === 'synced') {
-    await ctx.answerCallbackQuery({ text: 'Накладная уже была создана в iiko!' });
-    return;
-  }
-
-  if (workflow.isSyncInProgress(invoiceId)) {
-    await ctx.answerCallbackQuery({
-      text: '⏳ Накладная уже отправляется в iikoWeb, пожалуйста, подождите...',
-      show_alert: true
-    });
-    return;
-  }
-
   await ctx.answerCallbackQuery({ text: 'Отправляю в iiko...' });
-
-  const inProgressKeyboard = new InlineKeyboard().text(
-    '⏳ Создаю документ в iikoWeb...',
-    `busy:${invoiceId}`
-  );
   try {
-    await ctx.editMessageReplyMarkup({ reply_markup: inProgressKeyboard });
+    await ctx.editMessageReplyMarkup({
+      reply_markup: new InlineKeyboard().text('⏳ Создаю документ в iikoWeb...', `busy:${invoiceId}`)
+    });
   } catch {}
 
   const result = await workflow.confirmAndSync(invoiceId);
-  if (result.success) {
-    await safeReact(ctx, '✅');
-    const baseText = card.cardText;
-    const modeNotice = result.isMock ? ' <i>(демо-режим)</i>' : '';
-    const unmatchedNotice = result.unmatched?.length
-      ? `\n⚠️ <b>Не найдены в iiko и не добавлены:</b> ${escapeHtml(result.unmatched.join(', '))}`
-      : '';
-    const unitNotice = result.unitWarnings?.length
-      ? `\n` + result.unitWarnings.map(w => `⚠️ ${escapeHtml(w)}`).join('\n')
-      : '';
-    const docInfo = result.documentNumbers?.kitchen && result.documentNumbers?.household
-      ? `Номера накладных (раздельно по складам):\n• 🍽 Склад Кухня: <code>${escapeHtml(result.documentNumbers.kitchen)}</code>\n• 🏠 Хоз склад: <code>${escapeHtml(result.documentNumbers.household)}</code>`
-      : `Номер накладной: <code>${escapeHtml(result.documentNumber || '')}</code>`;
+  const view = renderSyncOutcome(card.cardText, result);
+  await safeReact(ctx, view.react);
 
-    const updatedText = `${baseText}\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${unmatchedNotice}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`;
-
+  if (view.cardText) {
     try {
-      await ctx.editMessageText(updatedText, {
-        parse_mode: 'HTML',
-        reply_markup: undefined
-      });
+      await ctx.editMessageText(view.cardText, { parse_mode: 'HTML', reply_markup: undefined });
     } catch {
-      await ctx.reply(`✅ <b>Накладная #${invoiceId} создана в iiko!</b>\n${docInfo}`, {
-        parse_mode: 'HTML'
-      });
+      if (result.success) {
+        await ctx.reply(`✅ <b>Накладная #${invoiceId} создана в iiko!</b>\n${escapeHtml(result.documentNumber || '')}`, {
+          parse_mode: 'HTML'
+        });
+      }
     }
-  } else if (result.alreadySynced) {
-    // Already synced: remove buttons and notify user
-    try {
-      await ctx.editMessageReplyMarkup({ reply_markup: undefined });
-    } catch {}
-    await ctx.reply(
-      `⚠️ <b>Накладная уже была создана в iiko!</b>\n${escapeHtml(result.message || '')}`,
-      { parse_mode: 'HTML' }
-    );
-  } else if (result.isSplit && result.documentNumber) {
-    // Partial split sync: kitchen succeeded, household failed.
-    // Database is already in 'synced' state to avoid kitchen duplicates on retry.
-    // Remove buttons to prevent re-sending kitchen
-    await safeReact(ctx, '⚠️');
-    const baseText = card.cardText;
-    const partialCardText = `${baseText}\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${escapeHtml(result.documentNumber)}</code>\n• 🏠 Хоз склад: <i>Ошибка отправки</i>\n\n<i>Накладная кухни создана в iikoWeb. Хоз склад не был добавлен во избежание дублирования.</i>`;
-    try {
-      await ctx.editMessageText(partialCardText, {
-        parse_mode: 'HTML',
-        reply_markup: undefined
-      });
-    } catch {}
-
-    await ctx.reply(
-      `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message || '')}\n\n<i>Накладная «Кухня» уже создана в iikoWeb (#${escapeHtml(result.documentNumber)}). Неотправленные позиции хоз склада можно провести вручную в iikoWeb или прислать отдельным сообщением.</i>`,
-      { parse_mode: 'HTML' }
-    );
   } else {
-    // Retryable pre-sync error (unmatched nomenclature, iiko 500, network error): restore buttons so the user can review or retry
-    const restoredCard = workflow.getInvoiceCard(invoiceId);
-    const restoredKeyboard = createInvoiceKeyboard(
-      invoiceId,
-      restoredCard ? Boolean(restoredCard.domain.invoice.photo_file_id || restoredCard.domain.invoice.local_photo_path || workflow.getPhotoPath(invoiceId)) : true,
-      undefined,
-      workflow.canUndo(invoiceId)
-    );
+    const fresh = view.keepButtons ? workflow.getInvoiceCard(invoiceId) : null;
     try {
-      await ctx.editMessageReplyMarkup({ reply_markup: restoredKeyboard });
-    } catch {}
-
-    if (result.unmatched && result.unmatched.length > 0) {
-      await safeReact(ctx, '⚠️');
-      await ctx.reply(
-        `⚠️ <b>Создание в iiko заблокировано:</b>\n\n${escapeHtml(result.message || 'Обнаружены несопоставленные позиции')}\n\n<i>Откройте [📱 Редактор (Mini App)], выберите товары из номенклатуры и нажмите «Создать в iiko».</i>`,
-        { parse_mode: 'HTML' }
-      );
-    } else {
-      await safeReact(ctx, '⚠️');
-      await ctx.reply(`⚠️ <b>Ошибка iiko:</b> ${escapeHtml(result.message || 'Неизвестная ошибка')}`, {
-        parse_mode: 'HTML'
+      await ctx.editMessageReplyMarkup({
+        reply_markup: view.keepButtons
+          ? createInvoiceKeyboard(invoiceId, fresh ? fresh.hasPhoto : true, undefined, workflow.canUndo(invoiceId))
+          : undefined
       });
-    }
+    } catch {}
+  }
+
+  if (view.reply) {
+    await ctx.reply(view.reply, { parse_mode: 'HTML' });
   }
 }
 
@@ -301,11 +168,6 @@ async function handleReject(
   invoiceId: number
 ): Promise<void> {
   const card = workflow.getInvoiceCard(invoiceId);
-  if (card && card.domain.invoice.status === 'synced') {
-    await ctx.answerCallbackQuery({ text: 'Накладная уже была создана в iiko и не может быть отклонена!' });
-    return;
-  }
-
   const rejectRes = workflow.rejectInvoice(invoiceId);
   if (!rejectRes.success) {
     await ctx.answerCallbackQuery({ text: rejectRes.error || 'Ошибка отклонения накладной' });
@@ -378,20 +240,7 @@ async function handleEditStart(
   }
 
   const promptMsg = await ctx.reply(
-    `✏️ <b>Редактирование накладной #${invoiceId}</b>\n\n` +
-    `🎙 <b>Наговорите голосом</b> или <b>напишите свободным текстом:</b>\n` +
-    `• «Помидоры не по 200, а по 180»\n` +
-    `• «Поставщик ИП Ахмедов»\n` +
-    `• «Удали вторую строку и добавь перчатки 2 пачки по 150»\n\n` +
-    `<i>Либо точечной командой:</i>\n` +
-    `• <code>1: 15 * 600</code> — кол-во * цена\n` +
-    `• <code>1 15 600</code> — короткий формат (строка кол-во цена)\n` +
-    `• <code>1 склад хоз</code> — перевести строку на Хоз склад\n` +
-    `• <code>удалить 2</code> — удалить строку 2\n` +
-    `• <code>+ Салфетки 5 * 60</code> — добавить позицию\n` +
-    `• <code>поставщик: Название</code> — сменить поставщика\n\n` +
-    `📋 <i>Кликните/тапните по тексту ниже, чтобы скопировать и отредактировать:</i>\n\n` +
-    `<pre><code>${escapeHtml(card.editableText)}</code></pre>`,
+    editPromptText(invoiceId, card.editableText),
     {
       parse_mode: 'HTML',
       reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
@@ -485,17 +334,7 @@ async function handleEditRefresh(ctx: Context, workflow: InvoiceWorkflow, invoic
 
   try {
     await ctx.editMessageText(
-      `✏️ <b>Редактирование накладной #${invoiceId}</b>\n\n` +
-      `🎙 <b>Наговорите голосом</b> или <b>напишите свободным текстом</b> (например: «Помидоры не по 200, а по 180»).\n\n` +
-      `<i>Либо отправьте точечную команду:</i>\n` +
-      `• <code>1: 15 * 600</code> — изменить строку 1 (кол-во * цена)\n` +
-      `• <code>1 15 600</code> — короткий формат (строка кол-во цена)\n` +
-      `• <code>1 склад хоз</code> — перевести строку на Хоз склад\n` +
-      `• <code>удалить 2</code> — удалить строку 2\n` +
-      `• <code>+ Салфетки 5 * 60</code> — добавить позицию\n` +
-      `• <code>поставщик: Название</code> — сменить поставщика\n\n` +
-      `📋 <i>Кликните/тапните по тексту ниже, чтобы скопировать:</i>\n\n` +
-      `<pre><code>${escapeHtml(card.editableText)}</code></pre>`,
+      editPromptText(invoiceId, card.editableText, false),
       {
         parse_mode: 'HTML',
         reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
@@ -585,9 +424,9 @@ async function handleCheckModelsCallback(ctx: Context): Promise<void> {
   }
 }
 
-async function handleModelsOverviewCallback(ctx: Context, repo: InvoicesRepository): Promise<void> {
+async function handleModelsOverviewCallback(ctx: Context, reports: InvoiceReports): Promise<void> {
   await ctx.answerCallbackQuery();
-  const stats = repo.getModelStats();
+  const stats = reports.getModelStats();
   const text = formatModelsOverview(stats);
   const kb = new InlineKeyboard().text('🚀 Статус автопилота', 'check_models');
   try {
@@ -611,7 +450,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
   const bot = new Bot(config.telegram.token);
   const workflow = workflowInstance || new InvoiceWorkflow();
-  const repo = workflow.getRepo();
+  const reports = workflow.reports;
 
   const invoiceQueue = new InvoiceQueue({
     workflow,
@@ -755,13 +594,13 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
   // /today command
   bot.command('today', async (ctx) => {
-    const stats = repo.getDailyStats();
+    const stats = reports.getDailyStats();
     await ctx.reply(formatDailyStats(stats), { parse_mode: 'HTML' });
   });
 
   // /history command
   bot.command('history', async (ctx) => {
-    const recent = repo.getRecentInvoices(10);
+    const recent = reports.getRecentInvoices(10);
     if (recent.length === 0) {
       await ctx.reply('📭 В базе пока нет сохраненных накладных.');
       return;
@@ -784,7 +623,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
   // /export command
   bot.command('export', async (ctx) => {
-    const csvContent = repo.exportCsv(200);
+    const csvContent = reports.exportCsv(200);
     const bom = '\uFEFF';
     const buffer = Buffer.from(bom + csvContent, 'utf-8');
     const today = new Date().toISOString().slice(0, 10);
@@ -802,19 +641,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
     try {
       const photo = ctx.message.photo[ctx.message.photo.length - 1];
-      const file = await ctx.api.getFile(photo.file_id);
-      if (!file.file_path) {
-        throw new Error('Не удалось получить путь к файлу в Telegram.');
-      }
-
-      const fileUrl = `https://api.telegram.org/file/bot${config.telegram.token}/${file.file_path}`;
-      const imgRes = await fetch(fileUrl);
-      if (!imgRes.ok) {
-        throw new Error(`Ошибка загрузки фото из Telegram: ${imgRes.status}`);
-      }
-
-      const arrayBuf = await imgRes.arrayBuffer();
-      const photoBuffer = Buffer.from(arrayBuf);
+      const photoBuffer = await downloadTelegramFile(ctx.api, photo.file_id, 'фото');
       console.log(`[Photo] Получено фото от @${ctx.from?.username || ctx.from?.id}: ${photo.file_id}, размер: ${(photoBuffer.length / 1024).toFixed(1)} КБ`);
 
       await invoiceQueue.enqueuePhoto({
@@ -836,22 +663,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
   // Voice handler
   bot.on('message:voice', async (ctx) => {
-    const userId = ctx.from?.id || 0;
-    const session = workflow.getEditSession(userId);
-    let editInvoiceId: number | null = session ? session.invoiceId : null;
-    let cardMessageId: number | null = session ? session.cardMessageId : null;
-    let chatId: number = session ? session.chatId : (ctx.chat?.id || 0);
-
-    if (!editInvoiceId && ctx.message.reply_to_message) {
-      const replyText = ctx.message.reply_to_message.text || ctx.message.reply_to_message.caption || '';
-      const match = replyText.match(/Накладная #(\d+)/i) || replyText.match(/накладной #(\d+)/i);
-      if (match) {
-        editInvoiceId = parseInt(match[1], 10);
-        const card = workflow.getInvoiceCard(editInvoiceId);
-        cardMessageId = card?.domain.invoice.card_message_id || ctx.message.reply_to_message.message_id;
-        chatId = card?.domain.invoice.telegram_chat_id || ctx.chat?.id || 0;
-      }
-    }
+    const editInvoiceId = resolveEditTarget(workflow, ctx);
 
     if (editInvoiceId) {
       await safeReact(ctx, '👂');
@@ -862,19 +674,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       });
 
       try {
-        const voice = ctx.message.voice;
-        const file = await ctx.api.getFile(voice.file_id);
-        if (!file.file_path) {
-          throw new Error('Не удалось получить путь к аудио в Telegram.');
-        }
-
-        const fileUrl = `https://api.telegram.org/file/bot${config.telegram.token}/${file.file_path}`;
-        const audioRes = await fetch(fileUrl);
-        if (!audioRes.ok) {
-          throw new Error(`Ошибка загрузки аудио: ${audioRes.status}`);
-        }
-
-        const audioBuf = Buffer.from(await audioRes.arrayBuffer());
+        const audioBuf = await downloadTelegramFile(ctx.api, ctx.message.voice.file_id, 'аудио');
         const res = await workflow.applyVoiceEdit(editInvoiceId, audioBuf, 'audio/ogg');
 
         await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id);
@@ -896,9 +696,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
         await safeReact(ctx, '⚡');
         await ctx.reply(
-          `✅ ${escapeHtml(res.message)}\n\n` +
-          `⬆️ <b>Карточка накладной #${editInvoiceId} выше обновлена!</b>\n\n` +
-          `Текущий состав:\n<pre><code>${escapeHtml(res.editableText)}</code></pre>`,
+          editAppliedText(editInvoiceId, res.message, res.editableText),
           {
             parse_mode: 'HTML',
             reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId))
@@ -926,19 +724,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     await safeAction(ctx, 'record_voice');
 
     try {
-      const voice = ctx.message.voice;
-      const file = await ctx.api.getFile(voice.file_id);
-      if (!file.file_path) {
-        throw new Error('Не удалось получить путь к аудио в Telegram.');
-      }
-
-      const fileUrl = `https://api.telegram.org/file/bot${config.telegram.token}/${file.file_path}`;
-      const audioRes = await fetch(fileUrl);
-      if (!audioRes.ok) {
-        throw new Error(`Ошибка загрузки аудио: ${audioRes.status}`);
-      }
-
-      const audioBuf = Buffer.from(await audioRes.arrayBuffer());
+      const audioBuf = await downloadTelegramFile(ctx.api, ctx.message.voice.file_id, 'аудио');
 
       await invoiceQueue.enqueueVoice({
         chatId: ctx.chat.id,
@@ -965,7 +751,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       return handleCheckModelsCallback(ctx);
     }
     if (data === 'models_overview') {
-      return handleModelsOverviewCallback(ctx, repo);
+      return handleModelsOverviewCallback(ctx, reports);
     }
 
     const [action, idStr, extra] = data.split(':');
@@ -1026,89 +812,13 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     }
   });
 
-  // Telegram Mini App (WebApp) data handler
-  bot.on('message:web_app_data', async (ctx) => {
-    const rawData = ctx.message.web_app_data.data;
-    console.log(`[WebApp] Получены данные от @${ctx.from?.username || ctx.from?.id}:`, rawData.slice(0, 160));
-
-    try {
-      const parsed = JSON.parse(rawData);
-      const invoiceId = Number(parsed.invoiceId);
-      if (!invoiceId || isNaN(invoiceId)) {
-        await ctx.reply('⚠️ Ошибка: не указан ID накладной в данных Mini App.');
-        return;
-      }
-
-      const parseResult = InvoiceDataSchema.safeParse(parsed.data || parsed);
-      if (!parseResult.success) {
-        await ctx.reply(`⚠️ <b>Ошибка валидации данных Mini App:</b> ${escapeHtml(parseResult.error.message)}`, {
-          parse_mode: 'HTML'
-        });
-        return;
-      }
-
-      const updatedData = parseResult.data;
-      const res = workflow.applyDataEdit(invoiceId, updatedData);
-
-      if (!res.success || !res.cardText) {
-        await ctx.reply(`⚠️ Ошибка сохранения: ${escapeHtml(res.message)}`, {
-          parse_mode: 'HTML'
-        });
-        return;
-      }
-
-      // Save product mappings if provided
-      if (Array.isArray(parsed.mappings)) {
-        for (const m of parsed.mappings) {
-          if (m.rawName && m.iikoProductName) {
-            workflow.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
-          }
-        }
-      }
-
-      await safeReact(ctx, '✅');
-
-      const calcTotal = Math.round(updatedData.items.reduce((s, it) => s + (it.sum || it.qty * it.price), 0));
-      await ctx.reply(
-        `✅ <b>Накладная #${invoiceId} успешно обновлена через Telegram Mini App!</b>\n` +
-        `📦 Позиций: <b>${updatedData.items.length}</b>  |  💰 Итого: <b>${calcTotal.toLocaleString('ru-RU')} ₽</b>\n\n` +
-        res.cardText,
-        {
-          parse_mode: 'HTML',
-          reply_markup: createInvoiceKeyboard(invoiceId, !!res.hasPhoto, undefined, workflow.canUndo(invoiceId))
-        }
-      );
-    } catch (err: any) {
-      console.error('Ошибка обработки web_app_data:', err);
-      await ctx.reply(`⚠️ <b>Ошибка сохранения из Mini App:</b> ${escapeHtml(err.message || String(err))}`, {
-        parse_mode: 'HTML'
-      });
-    }
-  });
-
   // Text message handler for active edit sessions or direct replies
   bot.on('message:text', async (ctx, next) => {
     if (ctx.message.text.startsWith('/')) {
       return next();
     }
 
-    const userId = ctx.from?.id || 0;
-    const session = workflow.getEditSession(userId);
-    let invoiceId: number | null = session ? session.invoiceId : null;
-    let cardMessageId: number | null = session ? session.cardMessageId : null;
-    let chatId: number = session ? session.chatId : (ctx.chat?.id || 0);
-
-    // If no active session, check if message is a reply to an invoice card
-    if (!invoiceId && ctx.message.reply_to_message) {
-      const replyText = ctx.message.reply_to_message.text || ctx.message.reply_to_message.caption || '';
-      const match = replyText.match(/Накладная #(\d+)/i) || replyText.match(/накладной #(\d+)/i);
-      if (match) {
-        invoiceId = parseInt(match[1], 10);
-        const card = workflow.getInvoiceCard(invoiceId);
-        cardMessageId = card?.domain.invoice.card_message_id || ctx.message.reply_to_message.message_id;
-        chatId = card?.domain.invoice.telegram_chat_id || ctx.chat?.id || 0;
-      }
-    }
+    const invoiceId = resolveEditTarget(workflow, ctx);
 
     if (!invoiceId) {
       const text = ctx.message.text.trim();
@@ -1148,9 +858,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     await updateTelegramInvoiceCard(bot, workflow, invoiceId, res.cardText, !!res.hasPhoto);
 
     await ctx.reply(
-      `✅ ${escapeHtml(res.message)}\n\n` +
-      `⬆️ <b>Карточка накладной #${invoiceId} выше обновлена!</b>\n\n` +
-      `Текущий состав:\n<pre><code>${escapeHtml(res.editableText)}</code></pre>`,
+      editAppliedText(invoiceId, res.message, res.editableText),
       {
         parse_mode: 'HTML',
         reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))

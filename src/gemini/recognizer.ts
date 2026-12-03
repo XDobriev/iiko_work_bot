@@ -322,7 +322,22 @@ async function callGeminiApiWithHeartbeat(
   }
 }
 
-export class GeminiInvoiceRecognizer {
+/**
+ * Seam for turning user input (photo, voice, edit request) into InvoiceData.
+ * Adapters: GeminiInvoiceRecognizer (production) and plain in-memory fakes in tests.
+ */
+export interface InvoiceRecognizer {
+  recognize(imageBuffer: Buffer, options?: RecognizerOptions, mimeType?: string): Promise<InvoiceData>;
+  recognizeVoice(audioBuffer: Buffer, mimeType?: string, options?: RecognizerOptions): Promise<InvoiceData>;
+  recognizeEdit(currentData: InvoiceData, userPrompt: string): Promise<{ data: InvoiceData; summary: string }>;
+  recognizeVoiceEdit(
+    currentData: InvoiceData,
+    audioBuffer: Buffer,
+    mimeType?: string
+  ): Promise<{ data: InvoiceData; summary: string }>;
+}
+
+export class GeminiInvoiceRecognizer implements InvoiceRecognizer {
   private apiKey: string;
   private hasExplicitModels: boolean = false;
   private models: string[];

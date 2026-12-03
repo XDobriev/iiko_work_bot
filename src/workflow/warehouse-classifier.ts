@@ -5,7 +5,7 @@ import { InvoiceItem, WarehouseType } from '../types/index.js';
  * Per project requirements: перчатк*, салфетк*, моющее, губк*, пакет*, тряпк*, уголь, дез*
  * Plus common restaurant packaging/cleaning supplies.
  */
-const HOUSEHOLD_KEYWORD_ROOTS: string[] = [
+export const HOUSEHOLD_KEYWORD_ROOTS: readonly string[] = [
   'перчатк',
   'салфетк',
   'моюще',
@@ -106,23 +106,29 @@ export function partitionItemsByWarehouse(
 ): {
   kitchen: InvoiceItem[];
   household: InvoiceItem[];
+  /** Positions in `items` of each group, in order — lets callers keep per-line data aligned. */
+  indices: { kitchen: number[]; household: number[] };
   isMixed: boolean;
 } {
   const kitchen: InvoiceItem[] = [];
   const household: InvoiceItem[] = [];
+  const indices = { kitchen: [] as number[], household: [] as number[] };
 
-  for (const item of items) {
+  items.forEach((item, index) => {
     const wh = item.warehouse || classifyItemWarehouse(item.name, undefined, defaultWarehouse);
     if (wh === 'household') {
       household.push({ ...item, warehouse: 'household' });
+      indices.household.push(index);
     } else {
       kitchen.push({ ...item, warehouse: 'kitchen' });
+      indices.kitchen.push(index);
     }
-  }
+  });
 
   return {
     kitchen,
     household,
+    indices,
     isMixed: kitchen.length > 0 && household.length > 0
   };
 }

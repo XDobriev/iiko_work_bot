@@ -5,7 +5,7 @@ import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { InvoiceData } from '../src/types/index.js';
-import { parseInvoiceEditText } from '../src/bot/parser.js';
+import { parseInvoiceEditText } from '../src/workflow/edit-commands.js';
 
 const TEST_DB = './data/test_parser_improvements.db';
 

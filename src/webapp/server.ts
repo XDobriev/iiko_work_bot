@@ -6,8 +6,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
 import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
-import { InvoiceDataSchema } from '../types/index.js';
-import { ProductCatalogMatcher } from '../iiko/matcher.js';
 
 export interface TelegramAuthValidationResult {
   isValid: boolean;
@@ -156,14 +154,13 @@ export interface WebAppServerOptions {
   allowedUserIds?: number[];
 }
 
-export function startWebAppServer(
+export function createWebAppRequestHandler(
   workflow: InvoiceWorkflow,
-  port = 3000,
   options?: WebAppServerOptions
-): WebAppServerInstance {
+) {
   const htmlPath = resolveHtmlPath();
 
-  const server = http.createServer(async (req, res) => {
+  return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     // Enable CORS
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -229,205 +226,79 @@ export function startWebAppServer(
       }
     }
 
-    const repo = workflow.getRepo();
-
-    // 3. GET /api/invoice/latest
-    if (pathname === '/api/invoice/latest' && req.method === 'GET') {
-      const latestDomain = workflow.getLatestInvoice('pending') || workflow.getLatestInvoice();
-      if (!latestDomain) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, message: 'В базе пока нет накладных' }));
+    // 3. GET /api/invoice/latest and GET /api/invoice/:id — editor view
+    const invoiceMatch = pathname.match(/^\/api\/invoice\/(\d+)$/);
+    if (req.method === 'GET' && (pathname === '/api/invoice/latest' || invoiceMatch)) {
+      const view = await workflow.editorView(invoiceMatch ? parseInt(invoiceMatch[1], 10) : 'latest');
+      if (!view) {
+        const message = invoiceMatch ? 'Накладная не найдена' : 'В базе пока нет накладных';
+        sendJson(res, 404, { success: false, message });
         return;
       }
-
-      const invoiceId = latestDomain.invoice.id;
-      const card = workflow.getInvoiceCard(invoiceId);
-      if (!card) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, message: 'Накладная не найдена' }));
-        return;
-      }
-
-      const knownItems = repo.getKnownItems(80);
-      const suppliers = repo.getKnownSuppliers(40);
-      const mappings = repo.getAllProductMappings();
-      const recentInvoices = workflow.getRecentInvoicesWithData(15);
-      const catalogProducts = await workflow.getCatalogProducts();
-      const matcherAnalysis = await workflow.getInvoiceMatcherAnalysis(invoiceId);
-
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        success: true,
-        invoiceId,
-        data: card.domain.data,
-        comparison: card.comparison,
-        knownItems,
-        suppliers,
-        mappings,
-        recentInvoices,
-        catalogProducts,
-        matcherAnalysis
-      }));
+      sendJson(res, 200, { success: true, ...view });
       return;
     }
 
     // 4. GET /api/invoices/recent
     if (pathname === '/api/invoices/recent' && req.method === 'GET') {
-      const recentInvoices = workflow.getRecentInvoicesWithData(20);
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: true, invoices: recentInvoices }));
+      sendJson(res, 200, { success: true, invoices: workflow.getRecentInvoicesWithData(20) });
       return;
     }
 
-    // 5. GET /api/invoice/:id
-    const invoiceMatch = pathname.match(/^\/api\/invoice\/(\d+)$/);
-    if (invoiceMatch && req.method === 'GET') {
-      const invoiceId = parseInt(invoiceMatch[1], 10);
-      const card = workflow.getInvoiceCard(invoiceId);
-      if (!card) {
-        res.writeHead(404, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, message: 'Накладная не найдена' }));
-        return;
-      }
-
-      const knownItems = repo.getKnownItems(80);
-      const suppliers = repo.getKnownSuppliers(40);
-      const mappings = repo.getAllProductMappings();
-      const recentInvoices = workflow.getRecentInvoicesWithData(15);
-      const catalogProducts = await workflow.getCatalogProducts();
-      const matcherAnalysis = await workflow.getInvoiceMatcherAnalysis(invoiceId);
-
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        success: true,
-        invoiceId,
-        data: card.domain.data,
-        comparison: card.comparison,
-        knownItems,
-        suppliers,
-        mappings,
-        recentInvoices,
-        catalogProducts,
-        matcherAnalysis
-      }));
-      return;
-    }
-
-    // 5.1. GET /api/match-item (dynamic matching for query)
+    // 5. GET /api/match-item (dynamic matching for query)
     if (pathname === '/api/match-item' && req.method === 'GET') {
-      const name = parsedUrl.searchParams.get('name') || '';
-      const unit = parsedUrl.searchParams.get('unit') || undefined;
-      const explicit = parsedUrl.searchParams.get('explicit') || undefined;
-
-      const products = await workflow.getCatalogProducts();
-      const matcher = new ProductCatalogMatcher(products, workflow.getRepo());
-      const analysis = matcher.analyzeItem(name, unit, explicit);
-
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ success: true, analysis }));
+      const analysis = await workflow.matchItem(
+        parsedUrl.searchParams.get('name') || '',
+        parsedUrl.searchParams.get('unit') || undefined,
+        parsedUrl.searchParams.get('explicit') || undefined
+      );
+      sendJson(res, 200, { success: true, analysis });
       return;
     }
 
-    // 6. POST /api/invoice/:id
+    // 6. POST /api/invoice/:id — save from editor (data + mappings in one transaction)
     if (invoiceMatch && req.method === 'POST') {
       const invoiceId = parseInt(invoiceMatch[1], 10);
       try {
-        const bodyText = await readRequestBody(req);
-        const json = JSON.parse(bodyText);
-        const payloadData = json.data || json;
-
-        const parseResult = InvoiceDataSchema.safeParse(payloadData);
-        if (!parseResult.success) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({
-            success: false,
-            message: 'Ошибка валидации полей накладной',
-            errors: parseResult.error.format()
-          }));
+        const saved = workflow.saveFromEditor(invoiceId, JSON.parse(await readRequestBody(req)));
+        if (!saved.success) {
+          sendJson(res, 400, { success: false, message: saved.message, errors: saved.errors });
           return;
         }
 
-        const editRes = workflow.applyDataEdit(invoiceId, parseResult.data);
-        if (!editRes.success) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: false, message: editRes.message }));
-          return;
-        }
-
-        // Save mappings (honor explicit client mappings array if provided, e.g. checkbox selections)
-        if (Array.isArray(json.mappings)) {
-          for (const m of json.mappings) {
-            if (m.rawName && m.iikoProductName) {
-              workflow.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
-            }
-          }
-        } else {
-          for (const item of parseResult.data.items) {
-            if (item.name && item.iiko_product_name) {
-              workflow.saveProductMapping(item.name, item.iiko_product_name, item.iiko_product_id);
-            }
-          }
-        }
-
-        // Trigger bot card update if registered
         if (options?.onInvoiceUpdated) {
           try {
-            await options.onInvoiceUpdated(invoiceId, editRes.cardText || '', !!editRes.hasPhoto);
+            await options.onInvoiceUpdated(invoiceId, saved.cardText || '', !!saved.hasPhoto);
           } catch (updateErr) {
             console.warn('[WebApp] Ошибка при обновлении карточки в Telegram:', updateErr);
           }
         }
 
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({
-          success: true,
-          message: editRes.message,
-          data: editRes.data,
-          cardText: editRes.cardText
-        }));
+        sendJson(res, 200, { success: true, message: saved.message, data: saved.data, cardText: saved.cardText });
       } catch (err: any) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, message: err.message || 'Ошибка обработки данных' }));
+        sendJson(res, 400, { success: false, message: err.message || 'Ошибка обработки данных' });
       }
       return;
     }
 
-    // 5. GET /api/products (autocomplete / catalog)
+    // 7. GET /api/products (autocomplete / catalog)
     if (pathname === '/api/products' && req.method === 'GET') {
-      const repo = workflow.getRepo();
-      const knownItems = repo.getKnownItems(100);
-      const suppliers = repo.getKnownSuppliers(50);
-      const mappings = repo.getAllProductMappings();
-      const catalogProducts = await workflow.getCatalogProducts();
-
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        success: true,
-        catalogProducts,
-        knownItems,
-        suppliers,
-        mappings
-      }));
+      sendJson(res, 200, { success: true, ...(await workflow.editorReferences({ knownItems: 100, suppliers: 50 })) });
       return;
     }
 
-    // 6. POST /api/mapping
+    // 8. POST /api/mapping
     if (pathname === '/api/mapping' && req.method === 'POST') {
       try {
-        const bodyText = await readRequestBody(req);
-        const body = JSON.parse(bodyText);
+        const body = JSON.parse(await readRequestBody(req));
         if (!body.rawName || !body.iikoProductName) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: false, message: 'Обязательны rawName и iikoProductName' }));
+          sendJson(res, 400, { success: false, message: 'Обязательны rawName и iikoProductName' });
           return;
         }
-
         workflow.saveProductMapping(body.rawName, body.iikoProductName, body.iikoProductId);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ success: true }));
+        sendJson(res, 200, { success: true });
       } catch (err: any) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ success: false, message: err.message || 'Ошибка сохранения сопоставления' }));
+        sendJson(res, 400, { success: false, message: err.message || 'Ошибка сохранения сопоставления' });
       }
       return;
     }
@@ -435,8 +306,15 @@ export function startWebAppServer(
     // 404 Fallback
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Endpoint not found' }));
-  });
+  };
+}
 
+export function startWebAppServer(
+  workflow: InvoiceWorkflow,
+  port = 3000,
+  options?: WebAppServerOptions
+): WebAppServerInstance {
+  const server = http.createServer(createWebAppRequestHandler(workflow, options));
   const host = process.env.HOST || '0.0.0.0';
   if (port === 0) {
     server.listen(0, () => {
@@ -462,6 +340,11 @@ export function startWebAppServer(
         });
       })
   };
+}
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(body));
 }
 
 function readRequestBody(req: http.IncomingMessage): Promise<string> {

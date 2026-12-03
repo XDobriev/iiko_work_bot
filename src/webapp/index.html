@@ -1225,6 +1225,10 @@
       }, 2500);
     }
 
+    function roundMoney(amount) {
+      return Math.round(amount * 100) / 100;
+    }
+
     // Synchronize all input values from the DOM back into invoiceData.items
     function syncItemsFromDom() {
       const cards = document.querySelectorAll('.item-card');
@@ -1242,7 +1246,7 @@
         if (qtyInput) invoiceData.items[index].qty = parseFloat(qtyInput.value) || 0;
         if (unitSelect) invoiceData.items[index].unit = unitSelect.value;
         if (priceInput) invoiceData.items[index].price = parseFloat(priceInput.value) || 0;
-        invoiceData.items[index].sum = Math.round((invoiceData.items[index].qty || 0) * (invoiceData.items[index].price || 0));
+        invoiceData.items[index].sum = roundMoney((invoiceData.items[index].qty || 0) * (invoiceData.items[index].price || 0));
 
         if (!invoiceData.items[index].warehouse) {
           invoiceData.items[index].warehouse = isHouseholdName(invoiceData.items[index].name) ? 'household' : (invoiceData.warehouse || 'kitchen');
@@ -1263,11 +1267,13 @@
       });
     }
 
+    // Household keyword roots come from the server (editor view) so client and server classify alike.
+    let householdRoots = [];
+
     function isHouseholdName(name) {
       if (!name) return false;
-      const n = name.toLowerCase().replace(/ё/g, 'е');
-      const roots = ['перчатк', 'салфетк', 'моюще', 'моющ', 'губк', 'пакет', 'тряпк', 'уголь', 'дез', 'фольг', 'контейнер', 'мыл', 'белизн', 'пленк', 'плёнк', 'химия', 'бахил', 'чистящ', 'туалетн', 'зубочистк', 'трубочк', 'стакан', 'мусорн'];
-      return roots.some(r => n.includes(r));
+      const words = name.toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9\s]/gi, ' ').split(/\s+/).filter(Boolean);
+      return words.some(w => householdRoots.some(r => w.startsWith(r) || w.includes(r)));
     }
 
     function toggleItemWarehouse(index) {
@@ -1280,11 +1286,18 @@
       renderItems();
     }
 
-    // Set warehouse
     function setWarehouse(wh) {
       haptic('selection');
       markDirty();
+      syncItemsFromDom();
       invoiceData.warehouse = wh;
+      invoiceData.items.forEach(item => { item.warehouse = wh; });
+      renderWarehouse();
+      renderItems();
+    }
+
+    function renderWarehouse() {
+      const wh = invoiceData.warehouse || 'kitchen';
       document.getElementById('wh-kitchen').classList.toggle('active', wh === 'kitchen');
       document.getElementById('wh-household').classList.toggle('active', wh === 'household');
     }
@@ -1315,7 +1328,7 @@
 
         const qtyVal = Number(item.qty) || 0;
         const priceVal = Number(item.price) || 0;
-        const sumVal = Math.round(item.sum || qtyVal * priceVal);
+        const sumVal = roundMoney(item.sum || qtyVal * priceVal);
 
         const units = ['кг', 'шт', 'л', 'г', 'уп', 'бан', 'бут', 'порц'];
         const unitOptions = units.map(u =>
@@ -1409,7 +1422,7 @@
 
     function updateLineSum(index) {
       const item = invoiceData.items[index];
-      const sum = Math.round((Number(item.qty) || 0) * (Number(item.price) || 0));
+      const sum = roundMoney((Number(item.qty) || 0) * (Number(item.price) || 0));
       item.sum = sum;
       const sumEl = document.getElementById(`item-sum-${index}`);
       if (sumEl) {
@@ -1474,14 +1487,14 @@
         }
       });
 
-      const totalVal = Math.round(total);
+      const totalVal = roundMoney(total);
       document.getElementById('total-val').innerText = `${totalVal.toLocaleString('ru-RU')} ₽`;
 
       const breakdownEl = document.getElementById('warehouse-breakdown');
       if (breakdownEl) {
         if (kitchenTotal > 0 && houseTotal > 0) {
           breakdownEl.style.display = 'block';
-          breakdownEl.innerHTML = `🍽 Кухня: <b>${Math.round(kitchenTotal).toLocaleString('ru-RU')} ₽</b> &nbsp;|&nbsp; 🏠 Хоз: <b>${Math.round(houseTotal).toLocaleString('ru-RU')} ₽</b>`;
+          breakdownEl.innerHTML = `🍽 Кухня: <b>${roundMoney(kitchenTotal).toLocaleString('ru-RU')} ₽</b> &nbsp;|&nbsp; 🏠 Хоз: <b>${roundMoney(houseTotal).toLocaleString('ru-RU')} ₽</b>`;
         } else {
           breakdownEl.style.display = 'none';
         }
@@ -1519,17 +1532,18 @@
       // Check handwritten total discrepancy
       const checkEl = document.getElementById('written-check-container');
       if (invoiceData.total_written != null && invoiceData.total_written > 0) {
-        const diff = Math.abs(totalVal - Math.round(invoiceData.total_written));
+        const written = roundMoney(invoiceData.total_written);
+        const diff = roundMoney(Math.abs(totalVal - written));
         if (diff > 5) {
           checkEl.innerHTML = `
             <div class="written-warning">
-              ⚠️ На чеке от руки написано: <b>${Math.round(invoiceData.total_written)} ₽</b> (расхождение: ${diff} ₽)
+              ⚠️ На чеке от руки написано: <b>${written.toLocaleString('ru-RU')} ₽</b> (расхождение: ${diff.toLocaleString('ru-RU')} ₽)
             </div>
           `;
         } else {
           checkEl.innerHTML = `
             <div class="written-match">
-              ✅ Сумма совпадает с рукописной суммой чека (${Math.round(invoiceData.total_written)} ₽).
+              ✅ Сумма совпадает с рукописной суммой чека (${written.toLocaleString('ru-RU')} ₽).
             </div>
           `;
         }
@@ -1579,7 +1593,7 @@
         mappings: mappingsToSave
       };
 
-      // 1. Primary Reliable Save: HTTP API to bot server
+      // Single save path: HTTP API (data + mappings are written in one transaction)
       try {
         const res = await fetch(`/api/invoice/${invoiceId}`, {
           method: 'POST',
@@ -1600,15 +1614,6 @@
               tg.disableClosingConfirmation();
             }
           } catch (e) {}
-
-          // Also trigger Telegram WebApp sendData if running under Reply Keyboard context
-          if (tg && typeof tg.sendData === 'function') {
-            try {
-              tg.sendData(JSON.stringify(payload));
-            } catch (e) {
-              // Expected non-critical in inline keyboard view
-            }
-          }
 
           showToast('Сохранено в базу!', '✅');
 
@@ -1697,6 +1702,9 @@
           if (json.matcherAnalysis) {
             serverMatcherAnalysis = json.matcherAnalysis;
           }
+          if (Array.isArray(json.householdRoots)) {
+            householdRoots = json.householdRoots;
+          }
           if (Array.isArray(json.mappings)) {
             existingMappings = json.mappings;
           }
@@ -1704,14 +1712,14 @@
             recentInvoices = json.recentInvoices;
             const picker = document.getElementById('invoice-picker');
             picker.innerHTML = recentInvoices.map(inv =>
-              `<option value="${inv.id}" ${inv.id === invoiceId ? 'selected' : ''}>#${inv.id} (${escapeHtml(inv.supplier)} - ${Math.round(inv.total)} ₽)</option>`
+              `<option value="${inv.id}" ${inv.id === invoiceId ? 'selected' : ''}>#${inv.id} (${escapeHtml(inv.supplier)} - ${roundMoney(inv.total).toLocaleString('ru-RU')} ₽)</option>`
             ).join('');
             picker.style.display = 'inline-block';
           }
 
           document.getElementById('supplier-input').value = invoiceData.supplier || '';
           document.getElementById('date-input').value = invoiceData.date || '';
-          setWarehouse(invoiceData.warehouse || 'kitchen');
+          renderWarehouse();
           isDirty = false;
           renderItems();
         } else {

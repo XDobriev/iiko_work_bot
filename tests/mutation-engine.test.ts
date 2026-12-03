@@ -5,27 +5,27 @@ import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceMutationEngine } from '../src/workflow/mutation-engine.js';
 import { HeadlessPresentationAdapter } from '../src/presentation/telegram-adapter.js';
 import { InvoiceData } from '../src/types/index.js';
-import { GeminiInvoiceRecognizer } from '../gemini/recognizer.js';
+import type { InvoiceRecognizer } from '../src/gemini/recognizer.js';
+import { invoiceTotal, normalizeInvoiceData } from '../src/workflow/invoice-rules.js';
 
 function setupEngine(inFlight = false) {
   const db = getDatabase(':memory:');
   const repo = new InvoicesRepository(db);
   const presenter = new HeadlessPresentationAdapter();
-  const mockRecognizer = {} as GeminiInvoiceRecognizer;
+  const mockRecognizer = {} as InvoiceRecognizer;
 
   const engine = new InvoiceMutationEngine({
     repo,
     recognizer: mockRecognizer,
     presenter,
-    photosDir: './data/photos',
-    isSyncInProgress: () => inFlight
+    isSyncInProgress: () => inFlight,
+    hasPhoto: () => false
   });
 
   return { db, repo, engine, presenter };
 }
 
-test('InvoiceMutationEngine.sanitizeAndRecalculate recalculates line sums and total', () => {
-  const { engine } = setupEngine();
+test('normalizeInvoiceData recalculates line sums and invoiceTotal sums them', () => {
 
   const rawData: InvoiceData = {
     date: '16.11.2026',
@@ -38,8 +38,8 @@ test('InvoiceMutationEngine.sanitizeAndRecalculate recalculates line sums and to
     total_written: null
   };
 
-  const sanitized = engine.sanitizeAndRecalculate(rawData);
-  const total = engine.calculateTotal(sanitized);
+  const sanitized = normalizeInvoiceData(rawData);
+  const total = invoiceTotal(sanitized);
 
   // 2.5 * 40 = 100, 10 * 25 = 250 -> total 350
   assert.equal(sanitized.items[0].sum, 100);
@@ -165,8 +165,7 @@ test('InvoiceMutationEngine.toggleWarehouse switches warehouse and supports undo
   assert.equal(undoRes.data?.warehouse, 'kitchen');
 });
 
-test('InvoiceMutationEngine.sanitizeAndRecalculate handles negative values and keyword roots', () => {
-  const { engine } = setupEngine(false);
+test('normalizeInvoiceData clamps negative values and classifies by keyword roots', () => {
 
   const data: InvoiceData = {
     date: '16.11.2026',
@@ -178,7 +177,7 @@ test('InvoiceMutationEngine.sanitizeAndRecalculate handles negative values and k
     ]
   };
 
-  const sanitized = engine.sanitizeAndRecalculate(data);
+  const sanitized = normalizeInvoiceData(data);
   // Negative values clamped to 0
   assert.equal(sanitized.items[0].qty, 0);
   assert.equal(sanitized.items[0].price, 0);
@@ -206,14 +205,14 @@ test('InvoiceMutationEngine.applyVoice rejects no-op voice edits without pushing
       data: JSON.parse(JSON.stringify(initialData)), // identical data, no changes
       summary: 'Ничего не изменилось'
     })
-  } as unknown as GeminiInvoiceRecognizer;
+  } as unknown as InvoiceRecognizer;
 
   const engine = new InvoiceMutationEngine({
     repo,
     recognizer: mockRecognizer,
     presenter,
-    photosDir: './data/photos',
-    isSyncInProgress: () => false
+    isSyncInProgress: () => false,
+    hasPhoto: () => false
   });
 
   const res = await engine.applyVoice(invoiceId, Buffer.from('silence'), 'audio/ogg');
@@ -221,4 +220,82 @@ test('InvoiceMutationEngine.applyVoice rejects no-op voice edits without pushing
   assert.match(res.message, /не применились к накладной/i);
   // Must NOT push snapshot on no-op voice edit
   assert.equal(repo.hasSnapshot(invoiceId), false);
+});
+
+test('notes survive an edit and a re-read from the database', () => {
+  const { repo, engine } = setupEngine(false);
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026',
+    supplier: 'База',
+    warehouse: 'kitchen',
+    items: [{ name: 'Огурцы', qty: 5, price: 100, sum: 500 }],
+    total_written: null,
+    notes: 'Оплата наличными'
+  });
+
+  assert.equal(repo.getInvoice(invoiceId)?.data.notes, 'Оплата наличными');
+
+  const res = engine.applyText(invoiceId, '1 6 100');
+  assert.equal(res.success, true);
+  assert.equal(repo.getInvoice(invoiceId)?.data.notes, 'Оплата наличными');
+});
+
+test('toggleWarehouse goes through normalization like every other edit', () => {
+  const { repo, engine } = setupEngine(false);
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026',
+    supplier: 'База',
+    warehouse: 'kitchen',
+    items: [{ name: 'Мука', qty: 2, price: 50, sum: 999 }],
+    total_written: null
+  });
+
+  const res = engine.toggleWarehouse(invoiceId);
+  assert.equal(res.success, true);
+  const stored = repo.getInvoice(invoiceId)!;
+  assert.equal(stored.data.warehouse, 'household');
+  assert.equal(stored.data.items[0].warehouse, 'household');
+  assert.equal(stored.data.items[0].sum, 100, 'line sum recomputed on toggle');
+  assert.equal(stored.invoice.total_calculated, 100);
+});
+
+test('commitEdit refuses a synced invoice inside the transaction and writes nothing', () => {
+  const { repo } = setupEngine(false);
+  const data: InvoiceData = {
+    date: '16.11.2026',
+    supplier: 'База',
+    warehouse: 'kitchen',
+    items: [{ name: 'Огурцы', qty: 5, price: 100, sum: 500 }],
+    total_written: null
+  };
+  const { invoiceId } = repo.saveInvoice(data);
+  repo.updateInvoiceStatus(invoiceId, 'synced', 'DOC-1');
+
+  const outcome = repo.commitEdit(invoiceId, data, { ...data, supplier: 'Другой' }, {
+    mappings: [{ rawName: 'Огурцы', iikoProductName: 'Огурцы свежие' }]
+  });
+  assert.deepEqual(outcome, { ok: false, reason: 'synced' });
+  assert.equal(repo.hasSnapshot(invoiceId), false);
+  assert.equal(repo.getInvoice(invoiceId)?.data.supplier, 'База');
+  assert.equal(repo.getAllProductMappings().length, 0);
+});
+
+test('applyData stores the edit, its snapshot and the chosen mappings together', () => {
+  const { repo, engine } = setupEngine(false);
+  const data: InvoiceData = {
+    date: '16.11.2026',
+    supplier: 'База',
+    warehouse: 'kitchen',
+    items: [{ name: 'Огурцы', qty: 5, price: 100, sum: 500 }],
+    total_written: null
+  };
+  const { invoiceId } = repo.saveInvoice(data);
+
+  const res = engine.applyData(invoiceId, { ...data, supplier: 'Ферма' }, [
+    { rawName: 'Огурцы', iikoProductName: 'Огурцы свежие', iikoProductId: 'cuc-1' }
+  ]);
+  assert.equal(res.success, true);
+  assert.equal(repo.getInvoice(invoiceId)?.data.supplier, 'Ферма');
+  assert.equal(repo.hasSnapshot(invoiceId), true);
+  assert.equal(repo.findProductMapping('Огурцы')?.iikoProductId, 'cuc-1');
 });

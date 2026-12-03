@@ -1,0 +1,90 @@
+import { InvoiceData, InvoiceDataSchema, InvoiceItem, WarehouseType } from '../types/index.js';
+import { classifyItemWarehouse } from './warehouse-classifier.js';
+
+/**
+ * Pure invoice rules: line sums, totals, normalization and the edit strategies
+ * that turn "current InvoiceData + user input" into the next InvoiceData.
+ * No I/O here — persistence happens in InvoicesRepository.commitEdit.
+ */
+
+/** Sum of a single line: the stored sum when present, otherwise qty × price. */
+export function lineSum(item: Pick<InvoiceItem, 'qty' | 'price' | 'sum'>): number {
+  return item.sum || (item.qty || 0) * (item.price || 0);
+}
+
+/** Calculated total of all lines, rounded to kopecks. */
+export function invoiceTotal(data: Pick<InvoiceData, 'items'>): number {
+  return Math.round((data.items || []).reduce((acc, it) => acc + lineSum(it), 0) * 100) / 100;
+}
+
+/** Enforces schema invariants: non-negative qty/price, recomputed sums, warehouse and unit per line. */
+export function normalizeInvoiceData(data: InvoiceData): InvoiceData {
+  const fallbackWh: WarehouseType = data.warehouse || 'kitchen';
+  const items = (data.items || []).map(item => {
+    const qty = typeof item.qty === 'number' && !isNaN(item.qty) ? Math.max(0, item.qty) : 0;
+    const price = typeof item.price === 'number' && !isNaN(item.price) ? Math.max(0, item.price) : 0;
+    return {
+      ...item,
+      qty,
+      price,
+      sum: Math.round(qty * price * 100) / 100,
+      warehouse: item.warehouse || classifyItemWarehouse(item.name, undefined, fallbackWh),
+      unit: item.unit || 'шт'
+    };
+  });
+
+  const candidate = { ...data, warehouse: fallbackWh, items };
+  const parsed = InvoiceDataSchema.safeParse(candidate);
+  return parsed.success ? parsed.data : candidate;
+}
+
+export function haveItemsChanged(a: InvoiceItem[], b: InvoiceItem[]): boolean {
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    const itemA = a[i];
+    const itemB = b[i];
+    if (
+      itemA.name !== itemB.name ||
+      itemA.qty !== itemB.qty ||
+      itemA.price !== itemB.price ||
+      (itemA.warehouse || 'kitchen') !== (itemB.warehouse || 'kitchen') ||
+      (itemA.unit || 'шт') !== (itemB.unit || 'шт') ||
+      (itemA.iiko_product_name || '') !== (itemB.iiko_product_name || '')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when `next` differs from `prev` in anything the user can see or iiko receives. */
+export function hasInvoiceChanged(prev: InvoiceData, next: InvoiceData): boolean {
+  return (
+    haveItemsChanged(next.items, prev.items) ||
+    next.supplier !== prev.supplier ||
+    next.date !== prev.date ||
+    next.warehouse !== prev.warehouse ||
+    (next.total_written ?? null) !== (prev.total_written ?? null) ||
+    (next.notes || '') !== (prev.notes || '')
+  );
+}
+
+/** Removes the line at `index`. Returns null for an out-of-range index. */
+export function removeItemAt(
+  data: InvoiceData,
+  index: number
+): { data: InvoiceData; removedItem: InvoiceItem } | null {
+  if (!Number.isInteger(index) || index < 0 || index >= data.items.length) return null;
+  const items = [...data.items];
+  const [removedItem] = items.splice(index, 1);
+  return { data: { ...data, items }, removedItem };
+}
+
+/** Flips the whole invoice (header and every line) between kitchen and household. */
+export function toggleInvoiceWarehouse(data: InvoiceData): { data: InvoiceData; warehouse: WarehouseType } {
+  const warehouse: WarehouseType = data.warehouse === 'household' ? 'kitchen' : 'household';
+  return {
+    warehouse,
+    data: { ...data, warehouse, items: data.items.map(it => ({ ...it, warehouse })) }
+  };
+}
