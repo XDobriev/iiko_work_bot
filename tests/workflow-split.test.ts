@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
-import { IikoClient, IikoCreateInvoiceResult } from '../src/iiko/client.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 import { InvoiceData } from '../src/types/index.js';
 
 const TEST_SPLIT_DB = './data/test_split.db';
@@ -20,24 +20,12 @@ function createTestRepo(): InvoicesRepository {
 test('InvoiceWorkflow splits mixed invoices into 2 iiko draft documents', async () => {
   const repo = createTestRepo();
 
-  const createdInvoices: InvoiceData[] = [];
-  const mockIikoClient = {
-    isConfigured: () => true,
-    createInvoice: async (data: InvoiceData): Promise<IikoCreateInvoiceResult> => {
-      createdInvoices.push(data);
-      const whCode = data.warehouse === 'household' ? 'HOU' : 'KIT';
-      const docNum = `DOC-${whCode}-${createdInvoices.length}`;
-      return {
-        success: true,
-        documentNumber: docNum,
-        documentId: `guid-${docNum}`
-      };
-    }
-  } as unknown as IikoClient;
+  const iiko = new InMemoryIikoTransport();
+  const created = () => iiko.drafts.map(d => d.data);
 
   const workflow = new InvoiceWorkflow({
     repo,
-    iikoClient: mockIikoClient
+    iiko
   });
 
   const mixedData: InvoiceData = {
@@ -58,49 +46,40 @@ test('InvoiceWorkflow splits mixed invoices into 2 iiko draft documents', async 
 
   assert.strictEqual(syncRes.success, true);
   assert.strictEqual(syncRes.isSplit, true);
-  assert.strictEqual(createdInvoices.length, 2, 'Must call iiko createInvoice twice');
+  assert.strictEqual(created().length, 2, 'Must create two iiko drafts');
 
   // Verify first invoice is Kitchen
-  assert.strictEqual(createdInvoices[0].warehouse, 'kitchen');
-  assert.strictEqual(createdInvoices[0].items.length, 2);
-  assert.strictEqual(createdInvoices[0].items[0].name, 'Сыр Гауда');
-  assert.strictEqual(createdInvoices[0].items[1].name, 'Помидоры');
+  assert.strictEqual(created()[0].warehouse, 'kitchen');
+  assert.strictEqual(created()[0].items.length, 2);
+  assert.strictEqual(created()[0].items[0].name, 'Сыр Гауда');
+  assert.strictEqual(created()[0].items[1].name, 'Помидоры');
 
   // Verify second invoice is Household
-  assert.strictEqual(createdInvoices[1].warehouse, 'household');
-  assert.strictEqual(createdInvoices[1].items.length, 2);
-  assert.strictEqual(createdInvoices[1].items[0].name, 'Перчатки нитриловые');
-  assert.strictEqual(createdInvoices[1].items[1].name, 'Салфетки бумажные');
+  assert.strictEqual(created()[1].warehouse, 'household');
+  assert.strictEqual(created()[1].items.length, 2);
+  assert.strictEqual(created()[1].items[0].name, 'Перчатки нитриловые');
+  assert.strictEqual(created()[1].items[1].name, 'Салфетки бумажные');
 
   // Verify both document numbers returned
-  assert.strictEqual(syncRes.documentNumbers?.kitchen, 'DOC-KIT-1');
-  assert.strictEqual(syncRes.documentNumbers?.household, 'DOC-HOU-2');
+  assert.strictEqual(syncRes.documentNumbers?.kitchen, 'DOC-0001');
+  assert.strictEqual(syncRes.documentNumbers?.household, 'DOC-0002');
 
   // Verify DB updated
   const updated = repo.getInvoice(invoiceId);
   assert.strictEqual(updated?.invoice.status, 'synced');
-  assert.match(updated?.invoice.iiko_document_id || '', /DOC-KIT-1/);
-  assert.match(updated?.invoice.iiko_document_id || '', /DOC-HOU-2/);
+  assert.match(updated?.invoice.iiko_document_id || '', /DOC-0001/);
+  assert.match(updated?.invoice.iiko_document_id || '', /DOC-0002/);
 });
 
 test('InvoiceWorkflow creates 1 document when invoice items belong to single category', async () => {
   const repo = createTestRepo();
 
-  const createdInvoices: InvoiceData[] = [];
-  const mockIikoClient = {
-    isConfigured: () => true,
-    createInvoice: async (data: InvoiceData): Promise<IikoCreateInvoiceResult> => {
-      createdInvoices.push(data);
-      return {
-        success: true,
-        documentNumber: 'DOC-SINGLE-1'
-      };
-    }
-  } as unknown as IikoClient;
+  const iiko = new InMemoryIikoTransport();
+  const created = () => iiko.drafts.map(d => d.data);
 
   const workflow = new InvoiceWorkflow({
     repo,
-    iikoClient: mockIikoClient
+    iiko
   });
 
   const kitchenOnly: InvoiceData = {
@@ -118,25 +97,19 @@ test('InvoiceWorkflow creates 1 document when invoice items belong to single cat
 
   assert.strictEqual(syncRes.success, true);
   assert.strictEqual(syncRes.isSplit, false);
-  assert.strictEqual(createdInvoices.length, 1);
-  assert.strictEqual(createdInvoices[0].warehouse, 'kitchen');
-  assert.strictEqual(syncRes.documentNumber, 'DOC-SINGLE-1');
+  assert.strictEqual(created().length, 1);
+  assert.strictEqual(created()[0].warehouse, 'kitchen');
+  assert.strictEqual(syncRes.documentNumber, 'DOC-0001');
 });
 
 test('toggleWarehouse switches single category invoice items and sends to toggled warehouse', async () => {
   const repo = createTestRepo();
-  const createdInvoices: InvoiceData[] = [];
-  const mockIikoClient = {
-    isConfigured: () => true,
-    createInvoice: async (data: InvoiceData): Promise<IikoCreateInvoiceResult> => {
-      createdInvoices.push(data);
-      return { success: true, documentNumber: 'DOC-TOGGLE-1' };
-    }
-  } as unknown as IikoClient;
+  const iiko = new InMemoryIikoTransport();
+  const created = () => iiko.drafts.map(d => d.data);
 
   const workflow = new InvoiceWorkflow({
     repo,
-    iikoClient: mockIikoClient
+    iiko
   });
 
   const { invoiceId } = repo.saveInvoice({
@@ -154,9 +127,9 @@ test('toggleWarehouse switches single category invoice items and sends to toggle
 
   const syncRes = await workflow.confirmAndSync(invoiceId);
   assert.strictEqual(syncRes.success, true);
-  assert.strictEqual(createdInvoices.length, 1);
+  assert.strictEqual(created().length, 1);
   assert.strictEqual(
-    createdInvoices[0].warehouse,
+    created()[0].warehouse,
     'household',
     'Invoice sent to iiko must be household after toggle!'
   );

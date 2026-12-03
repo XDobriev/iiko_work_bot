@@ -1,17 +1,11 @@
 import { config } from '../config.js';
-import { InvoiceData } from '../types/index.js';
-import { ProductCatalogMatcher, CatalogProduct, normalizeIikoName, tokenizeName, ProductMatch } from './matcher.js';
-import { InvoicesRepository } from '../db/invoices.repo.js';
+import { CatalogProduct, normalizeIikoName, tokenizeName } from './matcher.js';
+import { IikoDraft, IikoDraftResult, IikoTransport } from './transport.js';
 
-export interface IikoCreateInvoiceResult {
-  success: boolean;
-  documentId?: string;
-  documentNumber?: string;
-  isMock?: boolean;
-  message?: string;
-  unmatched?: string[];
-  unitWarnings?: string[];
-  raw?: any;
+export interface IikoConnectionSettings {
+  url: string;
+  login: string;
+  password?: string;
 }
 
 interface IikoSupplier {
@@ -36,28 +30,26 @@ const BASE_HEADERS: Record<string, string> = {
 };
 
 /**
- * Client for the iikoWeb public API (https://<domain>.iikoweb.ru/api/...).
+ * HTTP adapter of IikoTransport for the iikoWeb public API (https://<domain>.iikoweb.ru/api/...).
  * Auth is a cookie session obtained via POST /api/auth/login.
- * Invoices are always created as DRAFT — the user posts them manually in iikoWeb.
+ * Drafts are always created as DRAFT — the user posts them manually in iikoWeb.
+ * Matching, warehouse split and serialization live in IikoInvoiceSync, not here.
  */
-export class IikoClient {
+export class IikoClient implements IikoTransport {
   private url: string;
   private login: string;
   private password?: string;
   private cookie: string | null = null;
   private cookieExpiresAt = 0;
   private authPromise: Promise<void> | null = null;
-  private invoiceMutex: Promise<void> = Promise.resolve();
-  private repo?: InvoicesRepository;
   private cachedProducts: CatalogProduct[] | null = null;
   private productsCachedAt = 0;
   private readonly PRODUCTS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 
-  constructor(repo?: InvoicesRepository) {
-    this.url = config.iiko.url;
-    this.login = config.iiko.login;
-    this.password = config.iiko.password;
-    this.repo = repo;
+  constructor(settings: IikoConnectionSettings = config.iiko) {
+    this.url = settings.url;
+    this.login = settings.login;
+    this.password = settings.password;
   }
 
   isConfigured(): boolean {
@@ -100,20 +92,6 @@ export class IikoClient {
     });
 
     return this.authPromise;
-  }
-
-  private async withInvoiceLock<T>(fn: () => Promise<T>): Promise<T> {
-    const currentLock = this.invoiceMutex;
-    let release: () => void;
-    this.invoiceMutex = new Promise<void>(resolve => {
-      release = resolve;
-    });
-    await currentLock;
-    try {
-      return await fn();
-    } finally {
-      release!();
-    }
   }
 
   private async request<T = any>(path: string, init?: { method?: string; body?: unknown }, retried = false): Promise<T> {
@@ -175,66 +153,18 @@ export class IikoClient {
     this.productsCachedAt = 0;
   }
 
-  private getFallbackProductsFromRepo(): CatalogProduct[] {
-    if (!this.repo) return [];
-    const known = this.repo.getKnownItems(200);
-    const mappings = this.repo.getAllProductMappings();
-    const fallback: CatalogProduct[] = [];
-    const seen = new Set<string>();
-
-    for (const m of mappings) {
-      const k = m.iiko_product_name.toLowerCase();
-      if (!seen.has(k)) {
-        seen.add(k);
-        fallback.push({
-          id: m.iiko_product_id || `map-${m.id}`,
-          name: m.iiko_product_name,
-          unit: 'кг'
-        });
-      }
-    }
-
-    for (const name of known) {
-      const k = name.toLowerCase();
-      if (!seen.has(k)) {
-        seen.add(k);
-        fallback.push({
-          id: `known-${fallback.length + 1}`,
-          name,
-          unit: 'кг'
-        });
-      }
-    }
-
-    return fallback;
-  }
-
+  /** iiko catalog, cached for an hour. Throws when iiko is unreachable or not configured. */
   async getProducts(forceRefresh = false): Promise<CatalogProduct[]> {
     if (!forceRefresh && this.cachedProducts && Date.now() - this.productsCachedAt < this.PRODUCTS_CACHE_TTL_MS) {
       return this.cachedProducts;
     }
-
     if (!this.isConfigured()) {
-      this.cachedProducts = this.getFallbackProductsFromRepo();
-      this.productsCachedAt = Date.now();
-      return this.cachedProducts;
+      throw new Error('iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).');
     }
-
-    try {
-      const res = await this.request<CatalogProduct[]>('/api/documents/product/short_list');
-      this.cachedProducts = res.filter(p => !p.isDeleted && p.type !== 'MODIFIER');
-      this.productsCachedAt = Date.now();
-      return this.cachedProducts;
-    } catch (err: any) {
-      console.warn('[IikoClient] Не удалось загрузить номенклатуру из iikoWeb, переключаемся на локальный кэш:', err?.message || err);
-      const fallback = this.getFallbackProductsFromRepo();
-      if (fallback.length > 0) {
-        this.cachedProducts = fallback;
-        this.productsCachedAt = Date.now();
-        return this.cachedProducts;
-      }
-      return this.cachedProducts || [];
-    }
+    const res = await this.request<CatalogProduct[]>('/api/documents/product/short_list');
+    this.cachedProducts = res.filter(p => !p.isDeleted && p.type !== 'MODIFIER');
+    this.productsCachedAt = Date.now();
+    return this.cachedProducts;
   }
 
   private async getDefaultConceptionId(): Promise<string | undefined> {
@@ -302,166 +232,93 @@ export class IikoClient {
     return `${iso}T09:00:00+03:00`;
   }
 
-  async createInvoice(invoice: InvoiceData): Promise<IikoCreateInvoiceResult> {
-    return this.withInvoiceLock(async () => {
-      // If not configured, run in safe Mock/Dry-run mode
-      if (!this.isConfigured()) {
-        const mockDocNum = `MOCK-${Date.now().toString().slice(-6)}`;
-        return {
-          success: true,
-          isMock: true,
-          documentNumber: mockDocNum,
-          documentId: `mock-guid-${Date.now()}`,
-          message: 'Демо-режим (пароль iiko не был указан в .env, накладная успешно зафиксирована локально)'
-        };
-      }
+  async createDraft(draft: IikoDraft): Promise<IikoDraftResult> {
+    const invoice = draft.data;
+    if (!this.isConfigured()) {
+      return { success: false, message: 'iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).' };
+    }
 
-      try {
-        const [suppliers, storages, products, conceptionId] = await Promise.all([
-          this.getSuppliers(),
-          this.getStorages(),
-          this.getProducts(),
-          this.getDefaultConceptionId()
-        ]);
+    const lines = draft.lines.filter((l): l is typeof l & { productId: string } => Boolean(l.productId));
+    if (!lines.length) {
+      return { success: false, message: 'Ни один товар не найден в номенклатуре iiko.' };
+    }
 
-        const supplier = this.findEntityByName(suppliers, invoice.supplier || '');
-        if (!supplier) {
-          return {
-            success: false,
-            message: `Поставщик «${invoice.supplier}» не найден в iiko. Добавьте его в iikoWeb или поправьте название накладной.`
-          };
-        }
+    try {
+      const [suppliers, storages, conceptionId] = await Promise.all([
+        this.getSuppliers(),
+        this.getStorages(),
+        this.getDefaultConceptionId()
+      ]);
 
-        const keywords = invoice.warehouse === 'household' ? ['хоз', 'household'] : ['кухн', 'kitchen'];
-        const storage =
-          storages.find(s => keywords.some(k => s.name.toLowerCase().includes(k))) || storages[0];
-        if (!storage) {
-          return { success: false, message: 'В iiko не найдено ни одного склада.' };
-        }
-
-        const matcher = new ProductCatalogMatcher(products, this.repo);
-        const matched: Array<{ productId: string; qty: number; price: number; sum: number }> = [];
-        const unmatched: string[] = [];
-        const unitWarnings: string[] = [];
-
-        for (const item of invoice.items) {
-          const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name);
-          if (analysis.status !== 'matched' || !analysis.match) {
-            unmatched.push(item.name);
-            continue;
-          }
-
-          const match = analysis.match;
-          if (match.unitMismatch && match.unitWarning) {
-            unitWarnings.push(match.unitWarning);
-          }
-
-          // Persist confirmed mapping to SQLite product_mappings
-          if (this.repo && (match.source === 'mapping' || match.source === 'exact' || match.score >= 0.88)) {
-            matcher.saveMapping(item.name, match.product);
-          }
-
-          const sum = item.sum || item.qty * item.price;
-          matched.push({ productId: match.product.id, qty: item.qty, price: item.price, sum });
-        }
-
-        // Requirement: Block invoice creation in iiko if any item is unmatched
-        if (unmatched.length > 0) {
-          return {
-            success: false,
-            unmatched,
-            unitWarnings: unitWarnings.length ? unitWarnings : undefined,
-            message: `Создание накладной заблокировано: следующие позиции не сопоставлены с номенклатурой iiko: ${unmatched.join(', ')}. Выберите соответствие в Mini App перед отправкой.`
-          };
-        }
-
-        if (!matched.length) {
-          return {
-            success: false,
-            unmatched,
-            unitWarnings: unitWarnings.length ? unitWarnings : undefined,
-            message: `Ни один товар не найден в номенклатуре iiko.`
-          };
-        }
-
-        const templates = await this.request<any[]>('/api/documents/product/ids', {
-          method: 'POST',
-          body: matched.map(m => m.productId)
-        });
-        const templateById = new Map(templates.map(t => [t.id, t]));
-
-        const dateIncoming = this.parseDate(invoice.date);
-        const header = {
-          type: 'INCOMING_INVOICE',
-          documentNumber: '',
-          status: 'DRAFT',
-          dateIncoming,
-          comment: invoice.notes || 'Создано iiko-bot из фото накладной',
-          conception: conceptionId,
-          store: String((await this.request<any>('/api/stores/list')).stores?.[0]?.id ?? ''),
-          editable: true,
-          isAutomatic: false,
-          invoice: '',
-          invoiceDate: '',
-          incomingDocumentNumber: null,
-          transportInvoiceNumber: null,
-          externalOrderNumber: null,
-          mapping_value: '',
-          fromExternalService: null,
-          supplier: supplier.id,
-          storage: storage.id
-        };
-
-        const created = await this.request<{ data: { id: string; documentNumber: string } }>('/api/documents/create', {
-          method: 'POST',
-          body: header
-        });
-        const { id: documentId, documentNumber } = created.data;
-
-        const items = matched.map(m => {
-          const t = templateById.get(m.productId);
-          return {
-            ...t,
-            actualAmount: m.qty,
-            amount: m.qty,
-            count: m.qty,
-            price: m.price,
-            priceWithoutNds: m.price,
-            sum: m.sum,
-            sumWithoutNds: m.sum,
-            ndsPercent: 0,
-            id: null,
-            storage: storage.id
-          };
-        });
-
-        await this.request(`/api/documents/save/${documentId}`, {
-          method: 'POST',
-          body: { ...header, documentNumber, items, invoice: null, fromExternalService: false }
-        });
-
-        const messageParts: string[] = [];
-        if (unmatched.length) {
-          messageParts.push(`Не найдены в номенклатуре iiko и не добавлены: ${unmatched.join(', ')}`);
-        }
-        if (unitWarnings.length) {
-          messageParts.push(unitWarnings.join('\n'));
-        }
-
-        return {
-          success: true,
-          documentId,
-          documentNumber,
-          unmatched: unmatched.length ? unmatched : undefined,
-          unitWarnings: unitWarnings.length ? unitWarnings : undefined,
-          message: messageParts.length ? messageParts.join('\n\n') : undefined
-        };
-      } catch (err: any) {
+      const supplier = this.findEntityByName(suppliers, invoice.supplier || '');
+      if (!supplier) {
         return {
           success: false,
-          message: err.message || 'Ошибка отправки в iiko'
+          message: `Поставщик «${invoice.supplier}» не найден в iiko. Добавьте его в iikoWeb или поправьте название накладной.`
         };
       }
-    });
+
+      const keywords = invoice.warehouse === 'household' ? ['хоз', 'household'] : ['кухн', 'kitchen'];
+      const storage = storages.find(s => keywords.some(k => s.name.toLowerCase().includes(k))) || storages[0];
+      if (!storage) {
+        return { success: false, message: 'В iiko не найдено ни одного склада.' };
+      }
+
+      const templates = await this.request<any[]>('/api/documents/product/ids', {
+        method: 'POST',
+        body: lines.map(l => l.productId)
+      });
+      const templateById = new Map(templates.map(t => [t.id, t]));
+
+      const header = {
+        type: 'INCOMING_INVOICE',
+        documentNumber: '',
+        status: 'DRAFT',
+        dateIncoming: this.parseDate(invoice.date),
+        comment: invoice.notes || 'Создано iiko-bot из фото накладной',
+        conception: conceptionId,
+        store: String((await this.request<any>('/api/stores/list')).stores?.[0]?.id ?? ''),
+        editable: true,
+        isAutomatic: false,
+        invoice: '',
+        invoiceDate: '',
+        incomingDocumentNumber: null,
+        transportInvoiceNumber: null,
+        externalOrderNumber: null,
+        mapping_value: '',
+        fromExternalService: null,
+        supplier: supplier.id,
+        storage: storage.id
+      };
+
+      const created = await this.request<{ data: { id: string; documentNumber: string } }>('/api/documents/create', {
+        method: 'POST',
+        body: header
+      });
+      const { id: documentId, documentNumber } = created.data;
+
+      const items = lines.map(l => ({
+        ...templateById.get(l.productId),
+        actualAmount: l.qty,
+        amount: l.qty,
+        count: l.qty,
+        price: l.price,
+        priceWithoutNds: l.price,
+        sum: l.sum,
+        sumWithoutNds: l.sum,
+        ndsPercent: 0,
+        id: null,
+        storage: storage.id
+      }));
+
+      await this.request(`/api/documents/save/${documentId}`, {
+        method: 'POST',
+        body: { ...header, documentNumber, items, invoice: null, fromExternalService: false }
+      });
+
+      return { success: true, documentId, documentNumber };
+    } catch (err: any) {
+      return { success: false, message: err.message || 'Ошибка отправки в iiko' };
+    }
   }
 }

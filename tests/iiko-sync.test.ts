@@ -1,0 +1,188 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { getDatabase } from '../src/db/database.js';
+import { InvoicesRepository } from '../src/db/invoices.repo.js';
+import { IikoInvoiceSync } from '../src/iiko/invoice-sync.js';
+import { InMemoryIikoTransport, InMemoryIikoTransportOptions, IikoDraft } from '../src/iiko/transport.js';
+import { CatalogProduct } from '../src/iiko/matcher.js';
+import { InvoiceData } from '../src/types/index.js';
+
+function setup(products: CatalogProduct[], options: InMemoryIikoTransportOptions = {}) {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const transport = new InMemoryIikoTransport({ products, ...options });
+  return { repo, transport, sync: new IikoInvoiceSync(transport, repo) };
+}
+
+const mixed: InvoiceData = {
+  date: '16.11.2026',
+  supplier: 'Смешанный',
+  warehouse: 'kitchen',
+  items: [
+    { name: 'Сыр', qty: 1, price: 300, sum: 300, warehouse: 'kitchen' },
+    { name: 'Перчатки латексные', qty: 1, price: 200, sum: 200, warehouse: 'household' }
+  ],
+  total_written: 500,
+  notes: 'утро'
+};
+
+const catalog: CatalogProduct[] = [
+  { id: 'p1', name: 'Сыр', unit: 'кг' },
+  { id: 'p2', name: 'Перчатки латексные', unit: 'уп' }
+];
+
+function tomatoes(): InvoiceData {
+  return {
+    date: '16.11.2026',
+    supplier: 'Овощи',
+    warehouse: 'kitchen',
+    total_written: null,
+    items: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
+  };
+}
+
+test('single-warehouse invoice: one draft, invoice marked synced, retry is idempotent', async () => {
+  const { repo, transport, sync } = setup([{ id: 'p1', name: 'Томаты', unit: 'кг' }]);
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, true, res.message);
+  assert.equal(res.isSplit, false);
+  assert.equal(transport.drafts.length, 1);
+  assert.deepEqual(transport.drafts[0].lines, [{ productId: 'p1', name: 'Томаты', qty: 1, price: 100, sum: 100 }]);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, res.documentNumber);
+
+  const again = await sync.sync(invoiceId);
+  assert.equal(again.alreadySynced, true);
+  assert.equal(transport.drafts.length, 1);
+});
+
+test('syncs are serialized: drafts are never created concurrently', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const { repo, sync } = setup([{ id: 'p1', name: 'Томаты', unit: 'кг' }], {
+    beforeDraft: async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(r => setTimeout(r, 20));
+      active--;
+    }
+  });
+  const ids = [1, 2, 3].map(() => repo.saveInvoice(tomatoes()).invoiceId);
+
+  const results = await Promise.all(ids.map(id => sync.sync(id)));
+  assert.ok(results.every(r => r.success));
+  assert.equal(maxActive, 1);
+});
+
+test('a second sync of the same invoice while the first is in flight is refused', async () => {
+  let release: () => void = () => {};
+  const { repo, transport, sync } = setup([{ id: 'p1', name: 'Томаты', unit: 'кг' }], {
+    beforeDraft: () => new Promise<void>(r => { release = r; })
+  });
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+
+  const first = sync.sync(invoiceId);
+  assert.equal(sync.isInFlight(invoiceId), true);
+  const second = await sync.sync(invoiceId);
+  assert.equal(second.inProgress, true);
+
+  await new Promise(r => setTimeout(r, 10));
+  release();
+  assert.equal((await first).success, true);
+  assert.equal(transport.drafts.length, 1);
+  assert.equal(sync.isInFlight(invoiceId), false);
+});
+
+test('unmatched nomenclature blocks the sync before any draft is created', async () => {
+  const { repo, transport, sync } = setup([{ id: 'p1', name: 'Томаты свежие', unit: 'кг' }]);
+  const { invoiceId } = repo.saveInvoice({
+    ...tomatoes(),
+    items: [{ name: 'Неизвестный экзотический фрукт xyz', qty: 1, price: 250, sum: 250 }]
+  });
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /несопоставленные позиции/i);
+  assert.deepEqual(res.unmatched, ['Неизвестный экзотический фрукт xyz']);
+  assert.equal(transport.drafts.length, 0);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'pending');
+});
+
+test('mixed invoice is split into kitchen then household drafts with aligned lines', async () => {
+  const { repo, transport, sync } = setup(catalog);
+  const { invoiceId } = repo.saveInvoice(mixed);
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, true, res.message);
+  assert.equal(res.isSplit, true);
+  assert.deepEqual(transport.drafts.map(d => d.data.warehouse), ['kitchen', 'household']);
+  assert.deepEqual(transport.drafts.map(d => d.lines.map(l => l.productId)), [['p1'], ['p2']]);
+  assert.deepEqual(transport.drafts.map(d => d.data.notes), ['утро [Склад Кухня]', 'утро [Хоз склад]']);
+  assert.ok(transport.drafts.every(d => d.data.total_written === null));
+  assert.equal(res.documentNumbers?.kitchen, 'DOC-0001');
+  assert.equal(res.documentNumbers?.household, 'DOC-0002');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, res.documentNumber);
+});
+
+test('household failure after kitchen success is recorded as partial and not retried', async () => {
+  const { repo, transport, sync } = setup(catalog, {
+    failDraft: (draft: IikoDraft) =>
+      draft.data.warehouse === 'household' ? 'Хоз склад закрыт на инвентаризацию' : undefined
+  });
+  const { invoiceId } = repo.saveInvoice(mixed);
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, false);
+  assert.equal(res.partial, true);
+  assert.equal(res.isSplit, true);
+  assert.equal(res.documentNumbers?.kitchen, 'DOC-0001');
+  assert.match(res.message || '', /Накладная «Кухня» успешно создана в iiko/);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '🍽 Кухня: DOC-0001 (Хоз склад: ошибка)');
+
+  const retry = await sync.sync(invoiceId);
+  assert.equal(retry.alreadySynced, true);
+  assert.equal(transport.drafts.length, 1, 'kitchen draft must not be duplicated');
+});
+
+test('kitchen failure leaves the invoice pending for a retry', async () => {
+  const { repo, sync } = setup(catalog, { failDraft: () => 'iiko 500' });
+  const { invoiceId } = repo.saveInvoice(mixed);
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /«Кухня».*iiko 500/);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'pending');
+});
+
+test('confident matches are remembered as product mappings', async () => {
+  const { repo, sync } = setup([{ id: 'p1', name: 'Томаты', unit: 'кг' }]);
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+  await sync.sync(invoiceId);
+  assert.equal(repo.findProductMapping('Томаты')?.iikoProductId, 'p1');
+});
+
+test('catalog falls back to local mappings when iiko is unavailable', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  repo.saveProductMapping('Лук', 'Лук репчатый', 'onion');
+  const sync = new IikoInvoiceSync({
+    getProducts: async () => { throw new Error('offline'); },
+    createDraft: async () => ({ success: true, documentNumber: 'X' })
+  }, repo);
+
+  const products = await sync.getProducts();
+  assert.deepEqual(products.map(p => p.id), ['onion']);
+});
+
+test('demo transport marks results as mock', async () => {
+  const { repo, sync } = setup([{ id: 'p1', name: 'Сыр Фета', unit: 'кг' }], { demo: true });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Молоко', warehouse: 'kitchen', total_written: 500,
+    items: [{ name: 'Сыр Фета', qty: 2, price: 250, sum: 500, warehouse: 'kitchen' }]
+  });
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, true);
+  assert.equal(res.isMock, true);
+  assert.equal(res.documentNumber, 'MOCK-0001');
+});

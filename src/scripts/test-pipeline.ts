@@ -2,6 +2,8 @@ import { getDatabase } from '../db/database.js';
 import { InvoicesRepository } from '../db/invoices.repo.js';
 import { formatInvoiceMessage } from '../bot/formatter.js';
 import { IikoClient } from '../iiko/client.js';
+import { InMemoryIikoTransport } from '../iiko/transport.js';
+import { IikoInvoiceSync } from '../iiko/invoice-sync.js';
 import { GeminiInvoiceRecognizer } from '../gemini/recognizer.js';
 import { InvoiceData } from '../types/index.js';
 
@@ -75,7 +77,9 @@ async function runTestPipeline() {
   if (iikoClient.isConfigured() && process.env.IIKO_TEST_SEND !== '1') {
     console.log('   ⏭ Пропущено: задан IIKO_PASSWORD, реальная отправка только при IIKO_TEST_SEND=1 (создаст черновик в iiko)');
   } else {
-    const iikoResult = await iikoClient.createInvoice(newInvoice);
+    const transport = iikoClient.isConfigured() ? iikoClient : new InMemoryIikoTransport({ demo: true });
+    const { invoiceId: syncId } = repo.saveInvoice(newInvoice);
+    const iikoResult = await new IikoInvoiceSync(transport, repo).sync(syncId);
     console.log(`   Результат создания накладной:`, iikoResult);
   }
 
@@ -94,7 +98,7 @@ async function runTestPipeline() {
   }
 
   console.log('\n7️⃣ ТЕСТ ПАРСЕРА И РЕДАКТИРОВАНИЯ НАКЛАДНЫХ:');
-  const { parseInvoiceEditText, formatEditableInvoice } = await import('../bot/parser.js');
+  const { parseInvoiceEditText, formatEditableInvoice } = await import('../workflow/edit-commands.js');
   
   // Test formatEditableInvoice
   const editableStr = formatEditableInvoice(newInvoice);

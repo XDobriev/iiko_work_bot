@@ -2,11 +2,11 @@ import { getDatabase } from '../db/database.js';
 import { InvoicesRepository } from '../db/invoices.repo.js';
 import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
 import { formatInvoiceMessage } from '../bot/formatter.js';
-import { parseInvoiceEditText } from '../bot/parser.js';
+import { parseInvoiceEditText } from '../workflow/edit-commands.js';
 import { classifyInvoiceItems, partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 import { startWebAppServer } from '../webapp/server.js';
 import { ProductCatalogMatcher } from '../iiko/matcher.js';
-import { MockIikoAccountingGateway } from '../iiko/accounting-gateway.js';
+import { InMemoryIikoTransport } from '../iiko/transport.js';
 import { InvoiceData } from '../types/index.js';
 import { chromium, type Browser, type Page } from 'playwright';
 
@@ -24,8 +24,8 @@ async function runScenarioWalkthrough() {
     { id: 'prod-004', name: 'Губки для посуды' },
     { id: 'prod-005', name: 'Кинза свежая' }
   ];
-  const mockGateway = new MockIikoAccountingGateway(mockCatalog, repo);
-  const workflow = new InvoiceWorkflow({ repo, iikoGateway: mockGateway });
+  const iiko = new InMemoryIikoTransport({ products: mockCatalog, demo: true });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
 
   // -------------------------------------------------------------
   // СЦЕНАРИЙ 1: Приём фото накладной, распознавание и классификация
