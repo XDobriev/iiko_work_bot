@@ -10,7 +10,7 @@ import {
   formatAutopilotReportHtml,
   formatAutopilotReportConsole,
   GeminiAutopilot
-} from '../src/gemini/autopilot.js';
+} from '../src/gemini/model-selection.js';
 import { GoogleModelInfo } from '../src/gemini/model-checker.js';
 import { GeminiInvoiceRecognizer, extractCandidateText } from '../src/gemini/recognizer.js';
 
