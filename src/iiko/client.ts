@@ -257,6 +257,7 @@ export class IikoClient implements IikoTransport {
     }
 
     let createdId: string | null = null;
+    let createdNumber: string | null = null;
     try {
       const [suppliers, storages, conceptionId] = await Promise.all([
         this.getSuppliers(),
@@ -311,6 +312,7 @@ export class IikoClient implements IikoTransport {
       });
       const { id: documentId, documentNumber } = created.data;
       createdId = documentId;
+      createdNumber = documentNumber;
 
       const items = lines.map(l => ({
         ...templateById.get(l.productId),
@@ -333,17 +335,22 @@ export class IikoClient implements IikoTransport {
 
       return { success: true, documentId, documentNumber };
     } catch (err: any) {
-      const message = err.message || 'Ошибка отправки в iiko';
+      const message = (err.message || 'Ошибка отправки в iiko').replace(/\.$/, '');
       if (createdId) {
-        // The header exists but its lines were not saved: remove the empty draft so a retry does not leave a duplicate.
+        // The document was created but saving its lines failed (or its answer was lost, in which case the draft
+        // may even be complete). Deleting it is safe either way: the invoice stays in the bot, so nothing is lost,
+        // and a later send creates exactly one document instead of a duplicate.
         try {
           await this.request(`/api/documents/update_status/${createdId}`, {
             method: 'POST',
             body: { status: 'DELETED', type: 'INCOMING_INVOICE' }
           });
-          return { success: false, message: `${message}. Пустой черновик в iiko удалён, отправку можно повторить.` };
+          return { success: false, message: `${message}. Незавершённый черновик №${createdNumber ?? '—'} в iiko удалён` };
         } catch {
-          return { success: false, message: `${message}. В iiko мог остаться пустой черновик (id ${createdId}), удалите его вручную перед повтором.` };
+          return {
+            success: false,
+            message: `${message}. В iiko остался незавершённый черновик №${createdNumber ?? '—'}: удалите его в iikoWeb («Документы»), чтобы не было дубля`
+          };
         }
       }
       return { success: false, message };
