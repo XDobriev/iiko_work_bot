@@ -715,7 +715,11 @@ export class InvoicesRepository {
       ON CONFLICT(raw_name) DO UPDATE SET
         normalized_name = excluded.normalized_name,
         iiko_product_name = excluded.iiko_product_name,
-        iiko_product_id = excluded.iiko_product_id,
+        -- no new id (a stand-in was dropped) for the same product keeps the real id already known
+        iiko_product_id = COALESCE(
+          excluded.iiko_product_id,
+          CASE WHEN product_mappings.iiko_product_name = excluded.iiko_product_name THEN product_mappings.iiko_product_id END
+        ),
         updated_at = datetime('now', 'localtime')
     `);
     stmt.run(rawName.trim(), norm, iikoProductName.trim(), iikoProductId || null);

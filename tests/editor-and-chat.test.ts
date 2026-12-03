@@ -169,3 +169,12 @@ test('renderSyncOutcome keeps a long card within the Telegram limit after append
   assert.ok(view.cardText!.length <= 4096, `card is ${view.cardText!.length} chars`);
   assert.match(view.cardText!, /Создано в iiko/);
 });
+
+test('renderSyncOutcome stays within the limit and keeps the status even with many unit warnings', () => {
+  const longCard = '<b>Накладная</b>\n' + 'Позиция x 1 = 100 ₽\n'.repeat(200);
+  const warnings = Array.from({ length: 30 }, (_, i) => `Единица «шт» заменена на «кг» для позиции номер ${i + 1} с длинным названием`);
+  const view = renderSyncOutcome(longCard, { success: true, documentNumber: '0001', unitWarnings: warnings });
+  assert.ok(view.cardText!.length <= 4096, `card is ${view.cardText!.length} chars`);
+  assert.match(view.cardText!, /Создано в iiko/);
+  assert.match(view.cardText!, /ещё 25/);
+});

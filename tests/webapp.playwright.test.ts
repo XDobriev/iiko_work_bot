@@ -351,3 +351,29 @@ test('Playwright: moving a mixed invoice to one warehouse warns that it goes as 
     await browser.close();
   }
 });
+
+test('Playwright: a double tap on save sends one request', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ demo: true, products: [] }) });
+  const { invoiceId } = repo.saveInvoice({
+    date: '15.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Говядина шея', qty: 1, price: 600, sum: 600, unit: 'кг', warehouse: 'kitchen' }]
+  });
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow);
+    let posts = 0;
+    page.on('request', r => { if (r.method() === 'POST' && r.url().includes('/api/invoice/')) posts++; });
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#items-list .item-card');
+    await page.fill('#supplier-input', 'Новая ферма');
+    await page.evaluate(() => { (window as any).saveInvoice(); (window as any).saveInvoice(); });
+    await page.waitForSelector('#toast.show', { timeout: 4000 });
+    await page.waitForTimeout(300);
+    assert.equal(posts, 1);
+    assert.match(await page.$eval('#toast-text', (el: any) => el.innerText), /Сохранено/);
+  } finally {
+    await browser.close();
+  }
+});

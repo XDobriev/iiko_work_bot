@@ -281,3 +281,12 @@ test('stand-in ids from the offline hint catalog are never remembered in mapping
   assert.equal(repo.findProductMapping('Лучок')?.iikoProductName, 'Лук репчатый');
   assert.equal(repo.findProductMapping('Морковка')?.iikoProductId, undefined);
 });
+
+test('a stand-in id does not erase a real id remembered for the same product', () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  repo.saveProductMapping('Лучок', 'Лук репчатый', 'onion-real');
+  repo.saveProductMapping('Лучок', 'Лук репчатый', 'known-3');
+  assert.equal(repo.findProductMapping('Лучок')?.iikoProductId, 'onion-real');
+  repo.saveProductMapping('Лучок', 'Лук зелёный', 'map-9');
+  assert.equal(repo.findProductMapping('Лучок')?.iikoProductId, undefined, 'another product: the old id must not stick');
+});

@@ -149,8 +149,10 @@ async function handleConfirm(
         await ctx.reply(view.cardText, { parse_mode: 'HTML' });
       } catch {
         const doc = result.documentNumber || result.documentNumbers?.kitchen || '—';
-        const status = result.success ? 'создана в iiko' : 'частично создана в iiko';
-        await ctx.reply(`✅ <b>Накладная #${invoiceId} ${status}.</b>\nНомер накладной: <code>${escapeHtml(doc)}</code>`, {
+        const status = result.success
+          ? `✅ <b>Накладная #${invoiceId} создана в iiko.</b>`
+          : `⚠️ <b>Накладная #${invoiceId} частично создана в iiko.</b>`;
+        await ctx.reply(`${status}\nНомер накладной: <code>${escapeHtml(doc)}</code>`, {
           parse_mode: 'HTML'
         });
       }

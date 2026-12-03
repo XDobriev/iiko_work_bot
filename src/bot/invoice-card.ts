@@ -3,8 +3,14 @@ import { config } from '../config.js';
 import type { InvoiceWorkflow, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
 import { escapeHtml, clampTelegramHtml } from './formatter.js';
 
-/** Room left in a card for the sync status appended to it (document numbers, warnings). */
-const CARD_ROOM_FOR_STATUS = 3500;
+const TELEGRAM_TEXT_LIMIT = 4096;
+const MAX_UNIT_WARNINGS_SHOWN = 5;
+
+/** Card text plus a status block, with the card shortened so the status always fits. */
+function withStatus(fullCardText: string, status: string): string {
+  const room = Math.min(3500, TELEGRAM_TEXT_LIMIT - status.length - 100);
+  return clampTelegramHtml(fullCardText, Math.max(500, room)) + status;
+}
 
 /**
  * The invoice card as it lives in a Telegram chat: its keyboards, the texts shown
@@ -143,11 +149,13 @@ export interface SyncOutcomeView {
 
 /** How a sync result is shown in the chat. */
 export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResult): SyncOutcomeView {
-  const baseCardText = clampTelegramHtml(fullCardText, CARD_ROOM_FOR_STATUS);
   if (result.success) {
     const modeNotice = result.isMock ? ' <i>(демо-режим)</i>' : '';
-    const unitNotice = result.unitWarnings?.length
-      ? `\n` + result.unitWarnings.map(w => `⚠️ ${escapeHtml(w)}`).join('\n')
+    const warnings = result.unitWarnings || [];
+    const hidden = warnings.length - MAX_UNIT_WARNINGS_SHOWN;
+    const unitNotice = warnings.length
+      ? `\n` + warnings.slice(0, MAX_UNIT_WARNINGS_SHOWN).map(w => `⚠️ ${escapeHtml(w)}`).join('\n') +
+        (hidden > 0 ? `\n<i>…и ещё ${hidden} предупреждений по единицам</i>` : '')
       : '';
     const docInfo = result.documentNumbers?.kitchen && result.documentNumbers?.household
       ? `Номера накладных (раздельно по складам):\n• 🍽 Склад Кухня: <code>${escapeHtml(result.documentNumbers.kitchen)}</code>\n• 🏠 Хоз склад: <code>${escapeHtml(result.documentNumbers.household)}</code>`
@@ -155,7 +163,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     return {
       react: '✅',
       keepButtons: false,
-      cardText: `${baseCardText}\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`
+      cardText: withStatus(fullCardText, `\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`)
     };
   }
 
@@ -181,7 +189,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     return {
       react: '⚠️',
       keepButtons: false,
-      cardText: `${baseCardText}\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>Ошибка отправки</i>\n\n<i>Накладная кухни создана в iikoWeb. Хоз склад не был добавлен во избежание дублирования.</i>`,
+      cardText: withStatus(fullCardText, `\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>Ошибка отправки</i>\n\n<i>Накладная кухни создана в iikoWeb. Хоз склад не был добавлен во избежание дублирования.</i>`),
       reply: `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message || '')}\n\n<i>Накладная «Кухня» уже создана в iikoWeb (#${kitchenDoc}). Неотправленные позиции хоз склада можно провести вручную в iikoWeb или прислать отдельным сообщением.</i>`
     };
   }

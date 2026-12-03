@@ -143,6 +143,11 @@ export class DailyBackup {
   private schedule(ms: number, isRetry: boolean): void {
     const generation = this.generation;
     this.timer = this.setTimer(() => {
+      if (this.running) {
+        // A manual /backup is already sending today's copy: just plan the next day.
+        this.schedule(msUntilNextRun(new Date(this.now().getTime() + MINUTE_MS), this.opts.hourMsk) + MINUTE_MS, false);
+        return;
+      }
       void this.runOnce().then(ok => {
         if (generation !== this.generation) return;
         if (!ok && !isRetry) {

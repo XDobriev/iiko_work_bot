@@ -66,3 +66,11 @@ test('POST /api/invoice/:id answers 409 for an outdated version', async () => {
   });
   assert.equal(second.status, 409);
 });
+
+test('saving a deleted or unknown invoice is reported as not found, not as a chat edit', async () => {
+  const { workflow } = setup();
+  const res = workflow.saveFromEditor(99999, { data: invoice, version: 'abc' });
+  assert.equal(res.success, false);
+  assert.equal((res as { stale?: boolean }).stale, undefined);
+  assert.match(res.message, /не найдена/);
+});

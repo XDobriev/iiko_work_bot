@@ -1560,11 +1560,23 @@
     }
 
     // Save Action
+    let isSaving = false;
+
     async function saveInvoice() {
       if (!invoiceId) {
         showToast('Накладная не выбрана', '⚠️');
         return;
       }
+      if (isSaving) return; // double tap: one request is already on its way
+      isSaving = true;
+      try {
+        await saveInvoiceNow();
+      } finally {
+        isSaving = false;
+      }
+    }
+
+    async function saveInvoiceNow() {
 
       haptic('success');
       syncItemsFromDom();

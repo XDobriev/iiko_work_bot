@@ -286,11 +286,13 @@ export class InvoiceWorkflow {
           .map(it => ({ rawName: it.name, iikoProductName: it.iiko_product_name!, iikoProductId: it.iiko_product_id }));
 
     // Version check and write run synchronously (no await in between), so nothing can slip in.
-    if (typeof body.version === 'string' && body.version !== this.repo.getInvoiceVersion(invoiceId)) {
+    const currentVersion = this.repo.getInvoiceVersion(invoiceId);
+    if (currentVersion === null) return { success: false, message: 'Накладная не найдена в базе' };
+    if (typeof body.version === 'string' && body.version !== currentVersion) {
       return {
         success: false,
         stale: true,
-        message: 'Накладную изменили в чате, пока был открыт редактор. Закройте и откройте редактор заново, чтобы не затереть эти правки.'
+        message: 'Накладную изменили, пока был открыт редактор (в чате или в другом окне). Закройте и откройте редактор заново, чтобы не затереть эти правки.'
       };
     }
 

@@ -316,3 +316,44 @@ test('if even the result message is rejected, a short message with the document 
 
   assert.ok(sent.some(t => /создана в iiko[\s\S]*Номер накладной: <code>DOC-0001<\/code>/.test(t)), sent.join('\n---\n'));
 });
+
+test('fallback message for a partial result is a warning, not a success', async () => {
+  const { repo } = setupTestEnvironment();
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'p1', name: 'Сыр', unit: 'кг' }, { id: 'p2', name: 'Перчатки латексные', unit: 'уп' }],
+    failDraft: (_d, index) => (index === 1 ? 'хоз недоступен' : undefined)
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Смешанный', warehouse: 'kitchen', total_written: 500,
+    items: [
+      { name: 'Сыр', qty: 1, price: 300, sum: 300, warehouse: 'kitchen' },
+      { name: 'Перчатки латексные', qty: 1, price: 200, sum: 200, warehouse: 'household' }
+    ]
+  });
+  const bot = createBot(workflow);
+  bot.botInfo = { id: 100, is_bot: true, first_name: 'TestBot', username: 'test_bot', can_join_groups: true, can_read_all_group_messages: true, supports_inline_queries: false } as any;
+  const sent: string[] = [];
+  let attempts = 0;
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'editMessageText') throw new Error('message to edit not found');
+    if (method === 'sendMessage') {
+      attempts++;
+      if (attempts === 1) throw new Error('MESSAGE_TOO_LONG');
+      sent.push((payload as any).text);
+    }
+    return { ok: true, result: true } as any;
+  });
+  const allowedId = config.telegram.allowedUserIds[0] || 123;
+  await bot.handleUpdate({
+    update_id: 12,
+    callback_query: {
+      id: 'cb-12', from: { id: allowedId, is_bot: false, first_name: 'T' },
+      message: { message_id: 52, date: 1700000000, chat: { id: allowedId, type: 'private', first_name: 'T' } },
+      chat_instance: 'i-12', data: `confirm:${invoiceId}`
+    }
+  } as any);
+  const fallback = sent.find(t => /частично создана/.test(t));
+  assert.ok(fallback, sent.join('\n---\n'));
+  assert.match(fallback!, /^⚠️/);
+});
