@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
-import { InvoicesRepository, ProductMappingInput } from '../db/invoices.repo.js';
+import { InvoicesRepository, ProductMappingInput, invoiceVersion } from '../db/invoices.repo.js';
 import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
 import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
@@ -68,11 +68,13 @@ export interface EditorView extends EditorReferences {
   comparison: HistoricalComparison;
   recentInvoices: ReturnType<InvoicesRepository['getRecentInvoicesWithData']>;
   matcherAnalysis: { items: NomenclatureItemAnalysis[]; hasUnmatched: boolean };
+  /** Send back on save: a save based on an outdated version is refused. */
+  version: string;
 }
 
 export type EditorSaveResult =
-  | (EditInvoiceResult & { success: true })
-  | { success: false; message: string; errors?: unknown };
+  | (EditInvoiceResult & { success: true; version: string })
+  | { success: false; message: string; errors?: unknown; stale?: boolean };
 
 /** Read-only reporting the bot shows (/stats, /export, model usage). */
 export type InvoiceReports = Pick<
@@ -283,8 +285,19 @@ export class InvoiceWorkflow {
           .filter(it => it.name && it.iiko_product_name)
           .map(it => ({ rawName: it.name, iikoProductName: it.iiko_product_name!, iikoProductId: it.iiko_product_id }));
 
+    // Version check and write run synchronously (no await in between), so nothing can slip in.
+    if (typeof body.version === 'string' && body.version !== this.repo.getInvoiceVersion(invoiceId)) {
+      return {
+        success: false,
+        stale: true,
+        message: 'Накладную изменили в чате, пока был открыт редактор. Закройте и откройте редактор заново, чтобы не затереть эти правки.'
+      };
+    }
+
     const res = this.mutationEngine.applyData(invoiceId, parsed.data, mappings);
-    return res.success ? (res as EditInvoiceResult & { success: true }) : { success: false, message: res.message };
+    return res.success
+      ? { ...(res as EditInvoiceResult & { success: true }), version: this.repo.getInvoiceVersion(invoiceId) || '' }
+      : { success: false, message: res.message };
   }
 
   async editorReferences(limits = { knownItems: 80, suppliers: 40 }): Promise<EditorReferences> {
@@ -313,7 +326,8 @@ export class InvoiceWorkflow {
       comparison: this.repo.compareWithHistory(domain.data, 'beyni', id),
       ...(await this.editorReferences()),
       recentInvoices: this.repo.getRecentInvoicesWithData(15),
-      matcherAnalysis: { items: analysis.items, hasUnmatched: analysis.hasUnmatched }
+      matcherAnalysis: { items: analysis.items, hasUnmatched: analysis.hasUnmatched },
+      version: invoiceVersion(domain.invoice.raw_json)
     };
   }
 

@@ -1,7 +1,10 @@
 import { Api, Bot, InlineKeyboard } from 'grammy';
 import { config } from '../config.js';
 import type { InvoiceWorkflow, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
-import { escapeHtml } from './formatter.js';
+import { escapeHtml, clampTelegramHtml } from './formatter.js';
+
+/** Room left in a card for the sync status appended to it (document numbers, warnings). */
+const CARD_ROOM_FOR_STATUS = 3500;
 
 /**
  * The invoice card as it lives in a Telegram chat: its keyboards, the texts shown
@@ -139,7 +142,8 @@ export interface SyncOutcomeView {
 }
 
 /** How a sync result is shown in the chat. */
-export function renderSyncOutcome(baseCardText: string, result: SyncInvoiceResult): SyncOutcomeView {
+export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResult): SyncOutcomeView {
+  const baseCardText = clampTelegramHtml(fullCardText, CARD_ROOM_FOR_STATUS);
   if (result.success) {
     const modeNotice = result.isMock ? ' <i>(демо-режим)</i>' : '';
     const unitNotice = result.unitWarnings?.length

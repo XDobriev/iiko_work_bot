@@ -72,7 +72,8 @@ export interface DailyBackupOptions {
 export class DailyBackup {
   private timer: unknown = null;
   private running = false;
-  private stopped = false;
+  /** Bumped by start()/stop(): a run from an older generation must not schedule anything. */
+  private generation = 0;
   private readonly log: (message: string) => void;
   private readonly now: () => Date;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
@@ -87,6 +88,10 @@ export class DailyBackup {
       return t;
     });
     this.clearTimer = opts.clearTimer ?? (h => clearTimeout(h as NodeJS.Timeout));
+  }
+
+  isRunning(): boolean {
+    return this.running;
   }
 
   /** Makes a snapshot, sends it and deletes the local copy. Never throws. */
@@ -125,20 +130,21 @@ export class DailyBackup {
   }
 
   start(): void {
-    this.stopped = false;
+    this.stop();
     this.schedule(msUntilNextRun(this.now(), this.opts.hourMsk), false);
   }
 
   stop(): void {
-    this.stopped = true;
+    this.generation++;
     if (this.timer !== null) this.clearTimer(this.timer);
     this.timer = null;
   }
 
   private schedule(ms: number, isRetry: boolean): void {
+    const generation = this.generation;
     this.timer = this.setTimer(() => {
       void this.runOnce().then(ok => {
-        if (this.stopped) return;
+        if (generation !== this.generation) return;
         if (!ok && !isRetry) {
           this.schedule(HOUR_MS, true);
         } else {

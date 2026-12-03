@@ -84,3 +84,29 @@ test('/backup sends the database snapshot to the admin', async (t) => {
   assert.strictEqual(doc.payload.chat_id, ADMIN);
   assert.match(doc.payload.caption, /Резервная копия базы/);
 });
+
+test('/backup during the daily run does not start a second snapshot', async (t) => {
+  const saved = config.telegram.allowedUserIds;
+  config.telegram.allowedUserIds = [ADMIN];
+  t.after(() => { config.telegram.allowedUserIds = saved; });
+
+  const { createTelegramBackup } = await import('../src/bot/bot.js');
+  const { bot, calls } = setupBot();
+  const daily = createTelegramBackup(bot.api, ADMIN);
+  assert.strictEqual(createTelegramBackup(bot.api, ADMIN), daily, 'one shared instance per bot');
+
+  let release: () => void = () => {};
+  const gate = new Promise<void>(r => { release = r; });
+  bot.api.config.use(async (prev, method, payload, signal) => {
+    if (method === 'sendDocument') await gate;
+    return prev(method, payload, signal);
+  });
+
+  const dailyRun = daily.runOnce();
+  await bot.handleUpdate(backupUpdate(ADMIN) as any);
+  release();
+  assert.strictEqual(await dailyRun, true);
+
+  assert.strictEqual(calls.filter(c => c.method === 'sendDocument').length, 1);
+  assert.ok(calls.some(c => c.method === 'sendMessage' && /уже создаётся/.test(c.payload.text)));
+});

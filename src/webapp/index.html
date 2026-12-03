@@ -846,6 +846,7 @@
     const urlParams = new URLSearchParams(window.location.search);
     let invoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
     let isDirty = false;
+    let invoiceVersion = null; // sent back on save: the server refuses a save over newer changes
 
     let invoiceData = {
       date: new Date().toLocaleDateString('ru-RU'),
@@ -1596,7 +1597,8 @@
         invoiceId: invoiceId,
         action: 'edit_invoice',
         data: invoiceData,
-        mappings: mappingsToSave
+        mappings: mappingsToSave,
+        ...(invoiceVersion ? { version: invoiceVersion } : {})
       };
 
       // Single save path: HTTP API (data + mappings are written in one transaction)
@@ -1614,6 +1616,8 @@
         });
 
         if (res.ok) {
+          const saved = await res.json().catch(() => ({}));
+          if (saved.version) invoiceVersion = saved.version;
           isDirty = false;
           try {
             if (typeof tg?.disableClosingConfirmation === 'function') {
@@ -1688,6 +1692,7 @@
           if (json.data) {
             invoiceData = json.data;
           }
+          invoiceVersion = json.version || null;
           if (Array.isArray(json.suppliers)) {
             knownSuppliers = json.suppliers;
             const suppList = document.getElementById('suppliers-list');

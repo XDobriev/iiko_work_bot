@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { DatabaseSync } from 'node:sqlite';
 import { getDatabase } from './database.js';
 import {
@@ -41,6 +43,11 @@ class WriteFailed extends Error {}
 
 function recoverWriteFailed(err: unknown): CommitEditOutcome | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
+}
+
+/** Version of an invoice for optimistic saves: a short hash of its stored raw_json. */
+export function invoiceVersion(rawJson?: string | null): string {
+  return crypto.createHash('sha1').update(rawJson ?? '').digest('hex').slice(0, 16);
 }
 
 function readNotesFromRawJson(rawJson?: string | null): string | undefined {
@@ -170,6 +177,12 @@ export class InvoicesRepository {
       items,
       data
     };
+  }
+
+  /** Current version of the invoice (see invoiceVersion), or null when it does not exist. */
+  getInvoiceVersion(id: number): string | null {
+    const row = this.db.prepare('SELECT raw_json FROM invoices WHERE id = ?').get(id) as { raw_json: string | null } | undefined;
+    return row ? invoiceVersion(row.raw_json) : null;
   }
 
   getInvoiceData(id: number): InvoiceData | null {
@@ -693,6 +706,8 @@ export class InvoicesRepository {
   }
 
   saveProductMapping(rawName: string, iikoProductName: string, iikoProductId?: string): void {
+    // A stand-in id from the offline hint catalog is not a real iiko product: keep only the name.
+    if (isLocalStandInId(iikoProductId)) iikoProductId = undefined;
     const norm = normalizeName(rawName);
     const stmt = this.db.prepare(`
       INSERT INTO product_mappings (raw_name, normalized_name, iiko_product_name, iiko_product_id, updated_at)

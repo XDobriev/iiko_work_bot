@@ -275,3 +275,44 @@ test('when the card cannot be edited, the sync result is sent as a new message w
 
   assert.ok(sent.some(t => /Номер накладной: <code>DOC-0001<\/code>/.test(t)), sent.join('\n---\n'));
 });
+
+test('if even the result message is rejected, a short message with the document number is sent', async () => {
+  const { repo } = setupTestEnvironment();
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'beef-1', name: 'Говядина шея', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 3000,
+    items: [{ name: 'Говядина шея', qty: 5, price: 600, sum: 3000, unit: 'кг', warehouse: 'kitchen' }]
+  });
+
+  const bot = createBot(workflow);
+  bot.botInfo = {
+    id: 100, is_bot: true, first_name: 'TestBot', username: 'test_bot',
+    can_join_groups: true, can_read_all_group_messages: true, supports_inline_queries: false
+  } as any;
+  const sent: string[] = [];
+  let sendAttempts = 0;
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'editMessageText') throw new Error('message to edit not found');
+    if (method === 'sendMessage') {
+      sendAttempts++;
+      if (sendAttempts === 1) throw new Error('MESSAGE_TOO_LONG');
+      sent.push((payload as any).text);
+    }
+    return { ok: true, result: true } as any;
+  });
+
+  const allowedId = config.telegram.allowedUserIds[0] || 123;
+  await bot.handleUpdate({
+    update_id: 11,
+    callback_query: {
+      id: 'cb-11',
+      from: { id: allowedId, is_bot: false, first_name: 'Tester' },
+      message: { message_id: 51, date: 1700000000, chat: { id: allowedId, type: 'private', first_name: 'T' } },
+      chat_instance: 'instance-11',
+      data: `confirm:${invoiceId}`
+    }
+  } as any);
+
+  assert.ok(sent.some(t => /создана в iiko[\s\S]*Номер накладной: <code>DOC-0001<\/code>/.test(t)), sent.join('\n---\n'));
+});
