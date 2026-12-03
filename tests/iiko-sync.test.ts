@@ -331,7 +331,31 @@ test('IikoClient.createDraft deletes the unfinished draft when saving the lines 
   assert.equal(res.success, false);
   assert.deepEqual(paths, ['/api/auth/login', '/api/documents/product/ids', '/api/documents/create', '/api/documents/save/draft-9', '/api/documents/update_status/draft-9']);
   assert.deepEqual(writes.at(-1)!.body, { status: 'DELETED', type: 'INCOMING_INVOICE' });
-  assert.equal(res.message, 'fetch failed. Незавершённый черновик №0009 в iiko удалён');
+  assert.equal(res.message, 'Нет связи с iiko. Незавершённый черновик №0009 в iiko удалён');
+});
+
+test('IikoClient.createDraft hides the API path and document id when iiko rejects the lines', async (t) => {
+  const { res } = await draftWithMock(t, {
+    'POST /api/documents/save/draft-9': () => Response.json({ error: true, errorMessage: 'Неверная единица измерения' }, { status: 500 })
+  });
+  assert.equal(res.success, false);
+  assert.doesNotMatch(res.message || '', /draft-9|\/api\//);
+  assert.equal(res.message, 'iiko (500): Неверная единица измерения. Незавершённый черновик №0009 в iiko удалён');
+});
+
+test('IikoClient.createDraft omits the number of a draft iiko created without one', async (t) => {
+  const { res } = await draftWithMock(t, {
+    'POST /api/documents/create': () => Response.json({ data: { id: 'draft-9', documentNumber: '' } }),
+    'POST /api/documents/save/draft-9': () => { throw new TypeError('fetch failed'); }
+  });
+  assert.equal(res.message, 'Нет связи с iiko. Незавершённый черновик в iiko удалён');
+});
+
+test('IikoClient.createDraft reports a create answer without a document id in Russian', async (t) => {
+  const { res, paths } = await draftWithMock(t, { 'POST /api/documents/create': () => Response.json({ data: null }) });
+  assert.equal(res.success, false);
+  assert.equal(res.message, 'iiko не вернул номер созданного документа');
+  assert.ok(!paths.some(p => p.includes('update_status')));
 });
 
 test('IikoClient.createDraft names the leftover draft by number when the cleanup also fails', async (t) => {
