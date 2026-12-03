@@ -100,6 +100,13 @@ export class IikoClient implements IikoTransport {
     return this.authPromise;
   }
 
+  /** Turns a request error into text for the user: no API paths, document ids or raw network errors. */
+  static userMessage(err: any): string {
+    if (/^fetch failed/i.test(String(err?.message))) return 'Нет связи с iiko';
+    const text = String(err?.message || 'Ошибка отправки в iiko').trim();
+    return text.replace(/^iiko \/\S+?(?=:| \()/, 'iiko').replace(/\.+$/, '');
+  }
+
   private async request<T = any>(path: string, init?: { method?: string; body?: unknown }, retried = false): Promise<T> {
     if (!this.cookie || this.cookieExpiresAt <= Date.now()) {
       await this.authenticate();
@@ -310,6 +317,7 @@ export class IikoClient implements IikoTransport {
         method: 'POST',
         body: header
       });
+      if (!created?.data?.id) throw new Error('iiko не вернул номер созданного документа');
       const { id: documentId, documentNumber } = created.data;
       createdId = documentId;
       createdNumber = documentNumber;
@@ -335,7 +343,8 @@ export class IikoClient implements IikoTransport {
 
       return { success: true, documentId, documentNumber };
     } catch (err: any) {
-      const message = String(err.message || 'Ошибка отправки в iiko').trim().replace(/\.+$/, '');
+      const message = IikoClient.userMessage(err);
+      const draft = createdNumber ? `черновик №${createdNumber}` : 'черновик';
       if (createdId) {
         // The document was created but saving its lines failed (or its answer was lost, in which case the draft
         // may even be complete). It is deleted so iiko never holds a half-saved or duplicate document:
@@ -347,11 +356,11 @@ export class IikoClient implements IikoTransport {
             method: 'POST',
             body: { status: 'DELETED', type: 'INCOMING_INVOICE' }
           });
-          return { success: false, message: `${message}. Незавершённый черновик №${createdNumber || '—'} в iiko удалён` };
+          return { success: false, message: `${message}. Незавершённый ${draft} в iiko удалён` };
         } catch {
           return {
             success: false,
-            message: `${message}. В iiko остался незавершённый черновик №${createdNumber || '—'}: удалите его в iikoWeb («Документы»), чтобы не было дубля`
+            message: `${message}. В iiko остался незавершённый ${draft}: удалите его в iikoWeb («Документы») до повторной отправки, иначе будет дубль`
           };
         }
       }
