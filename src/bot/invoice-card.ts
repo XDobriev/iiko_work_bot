@@ -134,6 +134,8 @@ export interface SyncOutcomeView {
   react: string;
   /** Whether the card keeps its action buttons (retryable failure). */
   keepButtons: boolean;
+  /** Leave the card's keyboard untouched (another sync of this invoice is still running). */
+  leaveMarkup?: boolean;
 }
 
 /** How a sync result is shown in the chat. */
@@ -150,6 +152,15 @@ export function renderSyncOutcome(baseCardText: string, result: SyncInvoiceResul
       react: '✅',
       keepButtons: false,
       cardText: `${baseCardText}\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`
+    };
+  }
+
+  if (result.inProgress) {
+    return {
+      react: '⏳',
+      keepButtons: false,
+      leaveMarkup: true,
+      reply: `⏳ <b>Накладная уже отправляется в iiko.</b> Дождитесь результата, повторно нажимать не нужно.`
     };
   }
 

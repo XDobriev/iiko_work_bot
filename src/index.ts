@@ -1,6 +1,6 @@
-import { config } from './config.js';
+import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
-import { createBot, updateTelegramInvoiceCard } from './bot/bot.js';
+import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -76,6 +76,16 @@ async function main() {
     }
   }
 
+  // 7. Daily database backup to the admin
+  const adminId = backupAdminId();
+  const dailyBackup = config.backup.enabled && adminId !== null ? createTelegramBackup(bot.api, adminId) : null;
+  if (dailyBackup) {
+    dailyBackup.start();
+    console.log(`🗄 Резервная копия базы: ежедневно в ${config.backup.hourMsk}:00 МСК пользователю ${adminId}`);
+  } else {
+    console.log('ℹ️ Резервная копия базы выключена (BACKUP_ENABLED=false или пуст ALLOWED_USER_IDS)');
+  }
+
   console.log('🚀 Запуск Telegram Polling...');
   bot.start({
     onStart: async (botInfo) => {
@@ -115,6 +125,7 @@ async function main() {
   const stop = async () => {
     console.log('🛑 Остановка бота...');
     bot.stop();
+    dailyBackup?.stop();
     if (webappInstance) {
       await webappInstance.stop().catch(() => {});
     }

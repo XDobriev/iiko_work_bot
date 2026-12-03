@@ -1,5 +1,9 @@
 import { Bot, Context, InlineKeyboard, InputFile } from 'grammy';
-import { config } from '../config.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { config, backupAdminId } from '../config.js';
+import { getDatabase } from '../db/database.js';
+import { DailyBackup } from '../db/backup.js';
 import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
 import { formatDailyStats, escapeHtml } from './formatter.js';
 import { ModelUsageStat } from '../types/index.js';
@@ -125,6 +129,11 @@ async function handleConfirm(
     return;
   }
 
+  if (workflow.isSyncInProgress(invoiceId)) {
+    await ctx.answerCallbackQuery({ text: '⏳ Накладная уже отправляется в iiko, дождитесь результата.', show_alert: true });
+    return;
+  }
+
   await ctx.answerCallbackQuery({ text: 'Отправляю в iiko...' });
   try {
     await ctx.editMessageReplyMarkup({
@@ -146,7 +155,7 @@ async function handleConfirm(
         });
       }
     }
-  } else {
+  } else if (!view.leaveMarkup) {
     const fresh = view.keepButtons ? workflow.getInvoiceCard(invoiceId) : null;
     try {
       await ctx.editMessageReplyMarkup({
@@ -443,6 +452,22 @@ async function handleModelsOverviewCallback(ctx: Context, reports: InvoiceReport
 
 // --- Main bot factory ---
 
+/** Database backup delivered to the admin as a Telegram document. */
+export function createTelegramBackup(api: Bot['api'], adminId: number): DailyBackup {
+  return new DailyBackup({
+    db: getDatabase(),
+    chatId: adminId,
+    hourMsk: config.backup.hourMsk,
+    tmpDir: path.join(path.dirname(config.db.path), 'backups'),
+    sender: {
+      async sendDocument(chatId, filePath, caption) {
+        // Buffer, not a path: no read stream keeps the temp file open after sending
+        await api.sendDocument(chatId, new InputFile(fs.readFileSync(filePath), path.basename(filePath)), { caption });
+      }
+    }
+  });
+}
+
 export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
   if (!config.telegram.token) {
     throw new Error('TELEGRAM_TOKEN не найден в .env');
@@ -632,6 +657,19 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       caption: `📁 <b>Выгрузка накладных для Excel/1C</b> (до 200 записей).`,
       parse_mode: 'HTML'
     });
+  });
+
+  // /backup command: database snapshot on demand, admin only
+  bot.command('backup', async (ctx) => {
+    const adminId = backupAdminId();
+    if (adminId === null || ctx.from?.id !== adminId) {
+      await ctx.reply('⛔ Резервную копию может запросить только администратор (первый ID в ALLOWED_USER_IDS).');
+      return;
+    }
+    const ok = await createTelegramBackup(bot.api, adminId).runOnce();
+    if (!ok) {
+      await ctx.reply('⚠️ Не удалось сделать резервную копию. Подробности в логе сервера.');
+    }
   });
 
   // Photo handler with sequential queue

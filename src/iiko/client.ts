@@ -242,6 +242,13 @@ export class IikoClient implements IikoTransport {
     if (!lines.length) {
       return { success: false, message: 'Ни один товар не найден в номенклатуре iiko.' };
     }
+    if (lines.length !== draft.lines.length) {
+      const missing = draft.lines.filter(l => !l.productId).map(l => l.name);
+      return {
+        success: false,
+        message: `Позиции не сопоставлены с номенклатурой iiko: ${missing.join(', ')}. Накладная не создана, чтобы в iiko не попал неполный документ.`
+      };
+    }
 
     try {
       const [suppliers, storages, conceptionId] = await Promise.all([
