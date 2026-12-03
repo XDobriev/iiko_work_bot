@@ -7,19 +7,22 @@ import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { InvoiceData } from '../src/types/index.js';
-import { GeminiInvoiceRecognizer } from '../src/gemini/recognizer.js';
+import type { InvoiceRecognizer } from '../src/gemini/recognizer.js';
 import { IikoClient } from '../src/iiko/client.js';
-import { config } from '../src/config.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
 const TEST_DB_PATH = './data/test_workflow.db';
 const TEST_PHOTOS_DIR = './data/test_workflow_photos';
 
-class MockRecognizer extends GeminiInvoiceRecognizer {
-  private mockData: InvoiceData;
+class MockRecognizer implements InvoiceRecognizer {
+  constructor(private mockData: InvoiceData) {}
 
-  constructor(mockData: InvoiceData) {
-    super('mock-key', 'mock-model');
-    this.mockData = mockData;
+  async recognizeEdit(): Promise<{ data: InvoiceData; summary: string }> {
+    throw new Error('not used');
+  }
+
+  async recognizeVoiceEdit(): Promise<{ data: InvoiceData; summary: string }> {
+    throw new Error('not used');
   }
 
   async recognize(): Promise<InvoiceData> {
@@ -28,16 +31,6 @@ class MockRecognizer extends GeminiInvoiceRecognizer {
 
   async recognizeVoice(): Promise<InvoiceData> {
     return JSON.parse(JSON.stringify(this.mockData));
-  }
-}
-
-class MockIikoClient extends IikoClient {
-  constructor(repo?: InvoicesRepository) {
-    super(repo);
-  }
-
-  isConfigured(): boolean {
-    return false; // Triggers safe mock mode
   }
 }
 
@@ -52,12 +45,10 @@ function setupWorkflow(mockData: InvoiceData): { workflow: InvoiceWorkflow; repo
   const db = getDatabase(TEST_DB_PATH);
   const repo = new InvoicesRepository(db);
   const recognizer = new MockRecognizer(mockData);
-  const iikoClient = new MockIikoClient(repo);
-
   const workflow = new InvoiceWorkflow({
     repo,
     recognizer,
-    iikoClient,
+    iiko: new InMemoryIikoTransport({ demo: true }),
     photosDir: TEST_PHOTOS_DIR
   });
 
@@ -159,11 +150,8 @@ test('recognized and corrected invoice creates one iiko draft in the selected wa
     fs.rmSync(photosDir, { recursive: true, force: true });
   });
   const repo = new InvoicesRepository(db);
-  const iikoConfig = config.iiko;
   const iikoUrl = 'http://iiko.test';
-  config.iiko = { url: iikoUrl, login: 'test', password: 'test' };
-  const iikoClient = new IikoClient(repo);
-  config.iiko = iikoConfig;
+  const iikoClient = new IikoClient({ url: iikoUrl, login: 'test', password: 'test' });
 
   const iikoRequests: Array<{ method: string; pathname: string; body: unknown }> = [];
   const replies = new Map<string, unknown>([
@@ -195,7 +183,7 @@ test('recognized and corrected invoice creates one iiko draft in the selected wa
   });
 
   const workflow = new InvoiceWorkflow({
-    repo, photosDir, iikoClient,
+    repo, photosDir, iiko: iikoClient,
     recognizer: new MockRecognizer({
       date: '20.11.2026', supplier: 'Ферма', warehouse: 'kitchen',
       total_written: null,
