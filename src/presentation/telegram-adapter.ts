@@ -1,6 +1,6 @@
 import { InvoiceData, HistoricalComparison } from '../types/index.js';
 import { formatInvoiceMessage } from '../bot/formatter.js';
-import { formatEditableInvoice } from '../bot/parser.js';
+import { formatEditableInvoice } from '../workflow/edit-commands.js';
 
 export interface InvoicePresentationAdapter {
   formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string;

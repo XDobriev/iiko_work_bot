@@ -14,6 +14,7 @@ import {
   ModelUsageStat
 } from '../types/index.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
+import { lineSum } from '../workflow/invoice-rules.js';
 
 export function normalizeName(name: string): string {
   return name
@@ -22,6 +23,34 @@ export function normalizeName(name: string): string {
     .replace(/[«»"'()[\],.:;!?-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const SNAPSHOT_LIMIT = 10;
+
+export interface ProductMappingInput {
+  rawName: string;
+  iikoProductName: string;
+  iikoProductId?: string;
+}
+
+export type CommitEditOutcome =
+  | { ok: true; data: InvoiceData }
+  | { ok: false; reason: 'not_found' | 'synced' | 'no_snapshot' | 'write_failed' };
+
+class WriteFailed extends Error {}
+
+function recoverWriteFailed(err: unknown): CommitEditOutcome | undefined {
+  return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
+}
+
+function readNotesFromRawJson(rawJson?: string | null): string | undefined {
+  if (!rawJson) return undefined;
+  try {
+    const parsed = JSON.parse(rawJson);
+    return typeof parsed?.notes === 'string' && parsed.notes ? parsed.notes : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface SaveInvoiceMeta {
@@ -59,11 +88,7 @@ export class InvoicesRepository {
     data: InvoiceData,
     meta?: SaveInvoiceMeta
   ): { invoiceId: number; totalCalculated: number } {
-    let totalCalculated = 0;
-    for (const item of data.items) {
-      const sum = item.sum || item.qty * item.price;
-      totalCalculated += sum;
-    }
+    const totalCalculated = data.items.reduce((acc, item) => acc + lineSum(item), 0);
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -95,28 +120,7 @@ export class InvoicesRepository {
 
       const invoiceId = Number(result.lastInsertRowid);
 
-      const insertItem = this.db.prepare(`
-        INSERT INTO invoice_items (
-          invoice_id, name, normalized_name, qty, price, sum, unit, warehouse, iiko_product_name, iiko_product_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      for (const item of data.items) {
-        const sum = item.sum || item.qty * item.price;
-        const wh = item.warehouse || classifyItemWarehouse(item.name, undefined, data.warehouse || 'kitchen');
-        insertItem.run(
-          invoiceId,
-          item.name,
-          normalizeName(item.name),
-          item.qty,
-          item.price,
-          sum,
-          item.unit || 'шт',
-          wh,
-          item.iiko_product_name || null,
-          item.iiko_product_id || null
-        );
-      }
+      this.insertItems(invoiceId, data);
 
       this.db.exec('COMMIT');
       return { invoiceId, totalCalculated };
@@ -158,6 +162,8 @@ export class InvoicesRepository {
       total_written: invoice.total_written ?? null,
       model_used: invoice.model_used || undefined
     };
+    const notes = readNotesFromRawJson(invoice.raw_json);
+    if (notes) data.notes = notes;
 
     return {
       invoice,
@@ -178,93 +184,76 @@ export class InvoicesRepository {
   }
 
   updateInvoiceData(id: number, data: InvoiceData): boolean {
-    let totalCalculated = 0;
-    for (const item of data.items) {
-      const sum = item.sum || item.qty * item.price;
-      totalCalculated += sum;
-    }
+    return this.inTransaction(() => this.writeInvoiceData(id, data));
+  }
 
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const updateStmt = this.db.prepare(`
-        UPDATE invoices
-        SET supplier = ?, date = ?, warehouse = ?, total_calculated = ?, total_written = ?, raw_json = ?,
-            model_used = COALESCE(?, model_used)
-        WHERE id = ?
-      `);
-      const res = updateStmt.run(
-        data.supplier || 'Не указан',
-        data.date || new Date().toISOString().slice(0, 10),
-        data.warehouse || 'kitchen',
-        totalCalculated,
-        data.total_written ?? null,
-        JSON.stringify(data),
-        data.model_used ?? null,
-        id
-      );
-
-      if (res.changes === 0) {
-        try {
-          this.db.exec('ROLLBACK');
-        } catch {
-          // ignore if already aborted
-        }
-        return false;
+  /**
+   * Commits an edit atomically: re-checks that the invoice exists and is not synced,
+   * stores `previous` as an undo snapshot, writes `next` and remembers `mappings` — all in one transaction.
+   */
+  commitEdit(
+    id: number,
+    previous: InvoiceData,
+    next: InvoiceData,
+    options: { mappings?: ProductMappingInput[] } = {}
+  ): CommitEditOutcome {
+    return this.inTransaction<CommitEditOutcome>(() => {
+      const blocked = this.editBlockReason(id);
+      if (blocked) return { ok: false, reason: blocked };
+      this.insertSnapshot(id, previous);
+      if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+      for (const m of options.mappings || []) {
+        this.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
       }
+      return { ok: true, data: next };
+    }, recoverWriteFailed);
+  }
 
-      // Replace items
-      this.db.prepare('DELETE FROM invoice_items WHERE invoice_id = ?').run(id);
-
-      const insertItem = this.db.prepare(`
-        INSERT INTO invoice_items (
-          invoice_id, name, normalized_name, qty, price, sum, unit, warehouse, iiko_product_name, iiko_product_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      for (const item of data.items) {
-        const sum = item.sum || item.qty * item.price;
-        const wh = item.warehouse || classifyItemWarehouse(item.name, undefined, data.warehouse || 'kitchen');
-        insertItem.run(
-          id,
-          item.name,
-          normalizeName(item.name),
-          item.qty,
-          item.price,
-          sum,
-          item.unit || 'шт',
-          wh,
-          item.iiko_product_name || null,
-          item.iiko_product_id || null
-        );
-      }
-
-      this.db.exec('COMMIT');
-      return true;
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // ignore if already aborted
-      }
-      throw err;
-    }
+  /**
+   * Restores the most recent snapshot atomically (pop + write in one transaction).
+   * `prepare` normalizes the restored data before it is written.
+   */
+  undoLastEdit(id: number, prepare: (data: InvoiceData) => InvoiceData = d => d): CommitEditOutcome {
+    return this.inTransaction<CommitEditOutcome>(() => {
+      const blocked = this.editBlockReason(id);
+      if (blocked) return { ok: false, reason: blocked };
+      const restored = this.popSnapshotRow(id);
+      if (!restored) return { ok: false, reason: 'no_snapshot' };
+      const data = prepare(restored);
+      if (!this.writeInvoiceData(id, data)) throw new WriteFailed();
+      return { ok: true, data };
+    }, recoverWriteFailed);
   }
 
   pushSnapshot(invoiceId: number, data: InvoiceData): void {
+    this.insertSnapshot(invoiceId, data);
+  }
+
+  popSnapshot(invoiceId: number): InvoiceData | null {
+    return this.popSnapshotRow(invoiceId);
+  }
+
+  private editBlockReason(id: number): 'not_found' | 'synced' | null {
+    const row = this.db.prepare('SELECT status FROM invoices WHERE id = ?').get(id) as { status: InvoiceStatus } | undefined;
+    if (!row) return 'not_found';
+    if (row.status === 'synced') return 'synced';
+    return null;
+  }
+
+  private insertSnapshot(invoiceId: number, data: InvoiceData): void {
     this.db.prepare('INSERT INTO invoice_snapshots (invoice_id, snapshot_data) VALUES (?, ?)').run(
       invoiceId,
       JSON.stringify(data)
     );
-    // Prune to keep last 10 snapshots per invoice
     this.db.prepare(`
       DELETE FROM invoice_snapshots
       WHERE invoice_id = ? AND id NOT IN (
-        SELECT id FROM invoice_snapshots WHERE invoice_id = ? ORDER BY id DESC LIMIT 10
+        SELECT id FROM invoice_snapshots WHERE invoice_id = ? ORDER BY id DESC LIMIT ?
       )
-    `).run(invoiceId, invoiceId);
+    `).run(invoiceId, invoiceId, SNAPSHOT_LIMIT);
   }
 
-  popSnapshot(invoiceId: number): InvoiceData | null {
+  private popSnapshotRow(invoiceId: number): InvoiceData | null {
     const row = this.db.prepare(`
       SELECT id, snapshot_data FROM invoice_snapshots
       WHERE invoice_id = ?
@@ -279,6 +268,77 @@ export class InvoicesRepository {
       return JSON.parse(row.snapshot_data) as InvoiceData;
     } catch {
       return null;
+    }
+  }
+
+  /** Writes header + replaces items. Must run inside a transaction. Returns false if the invoice is missing. */
+  private writeInvoiceData(id: number, data: InvoiceData): boolean {
+    const totalCalculated = data.items.reduce((acc, item) => acc + lineSum(item), 0);
+
+    const res = this.db.prepare(`
+      UPDATE invoices
+      SET supplier = ?, date = ?, warehouse = ?, total_calculated = ?, total_written = ?, raw_json = ?,
+          model_used = COALESCE(?, model_used)
+      WHERE id = ?
+    `).run(
+      data.supplier || 'Не указан',
+      data.date || new Date().toISOString().slice(0, 10),
+      data.warehouse || 'kitchen',
+      totalCalculated,
+      data.total_written ?? null,
+      JSON.stringify(data),
+      data.model_used ?? null,
+      id
+    );
+
+    if (res.changes === 0) return false;
+
+    this.db.prepare('DELETE FROM invoice_items WHERE invoice_id = ?').run(id);
+    this.insertItems(id, data);
+    return true;
+  }
+
+  private insertItems(invoiceId: number, data: InvoiceData): void {
+    const insertItem = this.db.prepare(`
+      INSERT INTO invoice_items (
+        invoice_id, name, normalized_name, qty, price, sum, unit, warehouse, iiko_product_name, iiko_product_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const item of data.items) {
+      insertItem.run(
+        invoiceId,
+        item.name,
+        normalizeName(item.name),
+        item.qty,
+        item.price,
+        lineSum(item),
+        item.unit || 'шт',
+        item.warehouse || classifyItemWarehouse(item.name, undefined, data.warehouse || 'kitchen'),
+        item.iiko_product_name || null,
+        item.iiko_product_id || null
+      );
+    }
+  }
+
+  /**
+   * Runs `fn` inside BEGIN IMMEDIATE / COMMIT. On throw it rolls back;
+   * `recover` may turn the error into a return value instead of rethrowing.
+   */
+  private inTransaction<T>(fn: () => T, recover?: (err: unknown) => T | undefined): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore if already aborted
+      }
+      const recovered = recover?.(err);
+      if (recovered !== undefined) return recovered;
+      throw err;
     }
   }
 
@@ -324,6 +384,14 @@ export class InvoicesRepository {
     `);
     const res = stmt.run(chatId, cardMessageId, id);
     return res.changes > 0;
+  }
+
+  /** The invoice whose card is message `messageId` in chat `chatId`, if any. */
+  findInvoiceIdByCardMessage(chatId: number, messageId: number): number | null {
+    const row = this.db.prepare(
+      'SELECT id FROM invoices WHERE telegram_chat_id = ? AND card_message_id = ? ORDER BY id DESC LIMIT 1'
+    ).get(chatId, messageId) as { id: number } | undefined;
+    return row ? row.id : null;
   }
 
   getLatestInvoice(status?: InvoiceStatus): InvoiceDomainRecord | null {
@@ -374,47 +442,6 @@ export class InvoicesRepository {
     }
   }
 
-  toggleWarehouse(id: number): WarehouseType | null {
-    const inv = this.getInvoiceById(id);
-    if (!inv) return null;
-
-    const newWarehouse: WarehouseType = inv.invoice.warehouse === 'household' ? 'kitchen' : 'household';
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const stmt = this.db.prepare('UPDATE invoices SET warehouse = ? WHERE id = ?');
-      stmt.run(newWarehouse, id);
-
-      // Also update all items in this invoice to the new warehouse
-      this.db.prepare('UPDATE invoice_items SET warehouse = ? WHERE invoice_id = ?').run(newWarehouse, id);
-
-      // Update raw_json in invoices if present
-      if (inv.invoice.raw_json) {
-        try {
-          const parsed = JSON.parse(inv.invoice.raw_json);
-          parsed.warehouse = newWarehouse;
-          if (Array.isArray(parsed.items)) {
-            parsed.items.forEach((it: any) => {
-              it.warehouse = newWarehouse;
-            });
-          }
-          this.db.prepare('UPDATE invoices SET raw_json = ? WHERE id = ?').run(JSON.stringify(parsed), id);
-        } catch {
-          // ignore malformed raw_json
-        }
-      }
-
-      this.db.exec('COMMIT');
-      return newWarehouse;
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // ignore if already aborted
-      }
-      throw err;
-    }
-  }
-
   /**
    * Enhanced duplicate detection: checks if an invoice with same supplier and date exists,
    * comparing item composition and totals to distinguish separate deliveries from actual duplicates.
@@ -430,7 +457,7 @@ export class InvoicesRepository {
     }
 
     const currentNormSupplier = normalizeName(data.supplier);
-    const currentTotal = data.items.reduce((acc, it) => acc + (it.sum || it.qty * it.price), 0);
+    const currentTotal = data.items.reduce((acc, it) => acc + lineSum(it), 0);
     const currentNormNames = new Set(data.items.map(it => normalizeName(it.name)));
 
     const stmt = this.db.prepare(`
@@ -550,7 +577,7 @@ export class InvoicesRepository {
     `);
 
     for (const item of data.items) {
-      const sum = item.sum || item.qty * item.price;
+      const sum = lineSum(item);
       totalCalculated += sum;
       const normName = normalizeName(item.name);
 

@@ -5,7 +5,7 @@ import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { GeminiInvoiceRecognizer } from '../src/gemini/recognizer.js';
-import { parseInvoiceEditText } from '../src/bot/parser.js';
+import { parseInvoiceEditText } from '../src/workflow/edit-commands.js';
 import { InvoiceData } from '../src/types/index.js';
 
 const TEST_HYBRID_DB = './data/test_hybrid.db';
