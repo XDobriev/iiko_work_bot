@@ -323,3 +323,31 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     await browser.close();
   }
 });
+
+test('Playwright: moving a mixed invoice to one warehouse warns that it goes as one document', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ demo: true, products: [] }) });
+  const { invoiceId } = repo.saveInvoice({
+    date: '15.11.2026', supplier: 'Смешанный', warehouse: 'kitchen', total_written: null,
+    items: [
+      { name: 'Говядина шея', qty: 1, price: 600, sum: 600, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'Перчатки нитриловые', qty: 1, price: 300, sum: 300, unit: 'уп', warehouse: 'household' }
+    ]
+  });
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#items-list .item-card');
+
+    await page.click('#wh-kitchen');
+    await page.waitForSelector('#toast.show', { timeout: 4000 });
+    const text = await page.$eval('#toast-text', (el: any) => el.innerText);
+    assert.match(text, /1 позиц/);
+    assert.match(text, /Кухня/);
+    assert.match(text, /одним документом/);
+  } finally {
+    await browser.close();
+  }
+});

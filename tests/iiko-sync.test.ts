@@ -238,3 +238,9 @@ test('IikoClient.createDraft refuses a draft with lines missing a product instea
     globalThis.fetch = realFetch;
   }
 });
+
+test('iiko document comment always marks the bot and keeps recognized notes', async () => {
+  const { draftComment } = await import('../src/iiko/client.js');
+  assert.equal(draftComment(undefined), 'Создано iiko-bot из фото накладной');
+  assert.equal(draftComment('утро [Склад Кухня]'), 'Создано iiko-bot. утро [Склад Кухня]');
+});

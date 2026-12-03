@@ -35,7 +35,7 @@ export interface ProductMappingInput {
 
 export type CommitEditOutcome =
   | { ok: true; data: InvoiceData }
-  | { ok: false; reason: 'not_found' | 'synced' | 'no_snapshot' | 'write_failed' };
+  | { ok: false; reason: 'not_found' | 'synced' | 'no_snapshot' | 'write_failed' | 'stale' };
 
 class WriteFailed extends Error {}
 
@@ -195,11 +195,19 @@ export class InvoicesRepository {
     id: number,
     previous: InvoiceData,
     next: InvoiceData,
-    options: { mappings?: ProductMappingInput[] } = {}
+    options: {
+      mappings?: ProductMappingInput[];
+      /** raw_json read before the edit started; the edit is refused if the invoice changed since. */
+      expectedRawJson?: string | null;
+    } = {}
   ): CommitEditOutcome {
     return this.inTransaction<CommitEditOutcome>(() => {
       const blocked = this.editBlockReason(id);
       if (blocked) return { ok: false, reason: blocked };
+      if (options.expectedRawJson !== undefined) {
+        const row = this.db.prepare('SELECT raw_json FROM invoices WHERE id = ?').get(id) as { raw_json: string | null } | undefined;
+        if ((row?.raw_json ?? null) !== (options.expectedRawJson ?? null)) return { ok: false, reason: 'stale' };
+      }
       this.insertSnapshot(id, previous);
       if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
       for (const m of options.mappings || []) {

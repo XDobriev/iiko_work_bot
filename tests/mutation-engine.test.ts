@@ -299,3 +299,43 @@ test('applyData stores the edit, its snapshot and the chosen mappings together',
   assert.equal(repo.hasSnapshot(invoiceId), true);
   assert.equal(repo.findProductMapping('Огурцы')?.iikoProductId, 'cuc-1');
 });
+
+test('a slow AI edit does not overwrite an edit made while the recognizer was running', async () => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  let engine: InvoiceMutationEngine;
+  const base: InvoiceData = {
+    date: '16.11.2026', supplier: 'Тест', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Морковь', qty: 1, price: 30, sum: 30 }]
+  };
+  const { invoiceId } = repo.saveInvoice(base);
+
+  const recognizer = {
+    async recognizeVoiceEdit(current: InvoiceData) {
+      // Someone edits in the Mini App while Gemini is thinking
+      const concurrent = engine.applyData(invoiceId, { ...current, supplier: 'Поставщик из Mini App' });
+      assert.equal(concurrent.success, true);
+      return { data: { ...current, items: [{ ...current.items[0], qty: 5 }] }, summary: 'количество 5' };
+    }
+  } as unknown as InvoiceRecognizer;
+
+  engine = new InvoiceMutationEngine({
+    repo, recognizer, presenter: new HeadlessPresentationAdapter(),
+    isSyncInProgress: () => false, hasPhoto: () => false
+  });
+
+  const res = await engine.applyVoice(invoiceId, Buffer.from('ogg'));
+
+  assert.equal(res.success, false);
+  assert.match(res.message, /изменилась/);
+  const stored = repo.getInvoiceData(invoiceId)!;
+  assert.equal(stored.supplier, 'Поставщик из Mini App', 'concurrent edit survives');
+  assert.equal(stored.items[0].qty, 1);
+});
+
+test('changing only the chosen iiko product id is a real change', async () => {
+  const { haveItemsChanged } = await import('../src/workflow/invoice-rules.js');
+  const a = [{ name: 'Лук', qty: 1, price: 10, sum: 10, iiko_product_name: 'Лук репчатый', iiko_product_id: 'p1' }];
+  const b = [{ ...a[0], iiko_product_id: 'p2' }];
+  assert.equal(haveItemsChanged(a, b), true);
+});

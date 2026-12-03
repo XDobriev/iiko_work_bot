@@ -49,7 +49,8 @@ export function haveItemsChanged(a: InvoiceItem[], b: InvoiceItem[]): boolean {
       itemA.price !== itemB.price ||
       (itemA.warehouse || 'kitchen') !== (itemB.warehouse || 'kitchen') ||
       (itemA.unit || 'шт') !== (itemB.unit || 'шт') ||
-      (itemA.iiko_product_name || '') !== (itemB.iiko_product_name || '')
+      (itemA.iiko_product_name || '') !== (itemB.iiko_product_name || '') ||
+      (itemA.iiko_product_id || '') !== (itemB.iiko_product_id || '')
     ) {
       return true;
     }

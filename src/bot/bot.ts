@@ -149,11 +149,8 @@ async function handleConfirm(
     try {
       await ctx.editMessageText(view.cardText, { parse_mode: 'HTML', reply_markup: undefined });
     } catch {
-      if (result.success) {
-        await ctx.reply(`✅ <b>Накладная #${invoiceId} создана в iiko!</b>\n${escapeHtml(result.documentNumber || '')}`, {
-          parse_mode: 'HTML'
-        });
-      }
+      // The card could not be edited (too old or deleted): send the same result as a new message
+      await ctx.reply(view.cardText, { parse_mode: 'HTML' });
     }
   } else if (!view.leaveMarkup) {
     const fresh = view.keepButtons ? workflow.getInvoiceCard(invoiceId) : null;
