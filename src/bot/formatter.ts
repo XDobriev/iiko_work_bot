@@ -13,7 +13,9 @@ export function escapeHtml(str: any): string {
  * Safely balances unclosed Telegram HTML tags and guarantees message length <= 4096 characters.
  */
 export function clampTelegramHtml(html: string, maxLen = 4000): string {
-  if (html.length <= 4096) {
+  // With the default length the full Telegram limit is used; a smaller maxLen leaves room for appended text.
+  const limit = maxLen >= 4000 ? 4096 : maxLen;
+  if (html.length <= limit) {
     return html;
   }
 

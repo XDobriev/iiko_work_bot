@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { DatabaseSync } from 'node:sqlite';
 import { getDatabase } from './database.js';
 import {
@@ -35,12 +37,17 @@ export interface ProductMappingInput {
 
 export type CommitEditOutcome =
   | { ok: true; data: InvoiceData }
-  | { ok: false; reason: 'not_found' | 'synced' | 'no_snapshot' | 'write_failed' };
+  | { ok: false; reason: 'not_found' | 'synced' | 'no_snapshot' | 'write_failed' | 'stale' };
 
 class WriteFailed extends Error {}
 
 function recoverWriteFailed(err: unknown): CommitEditOutcome | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
+}
+
+/** Version of an invoice for optimistic saves: a short hash of its stored raw_json. */
+export function invoiceVersion(rawJson?: string | null): string {
+  return crypto.createHash('sha1').update(rawJson ?? '').digest('hex').slice(0, 16);
 }
 
 function readNotesFromRawJson(rawJson?: string | null): string | undefined {
@@ -172,6 +179,12 @@ export class InvoicesRepository {
     };
   }
 
+  /** Current version of the invoice (see invoiceVersion), or null when it does not exist. */
+  getInvoiceVersion(id: number): string | null {
+    const row = this.db.prepare('SELECT raw_json FROM invoices WHERE id = ?').get(id) as { raw_json: string | null } | undefined;
+    return row ? invoiceVersion(row.raw_json) : null;
+  }
+
   getInvoiceData(id: number): InvoiceData | null {
     const domain = this.getInvoice(id);
     return domain ? domain.data : null;
@@ -195,11 +208,19 @@ export class InvoicesRepository {
     id: number,
     previous: InvoiceData,
     next: InvoiceData,
-    options: { mappings?: ProductMappingInput[] } = {}
+    options: {
+      mappings?: ProductMappingInput[];
+      /** raw_json read before the edit started; the edit is refused if the invoice changed since. */
+      expectedRawJson?: string | null;
+    } = {}
   ): CommitEditOutcome {
     return this.inTransaction<CommitEditOutcome>(() => {
       const blocked = this.editBlockReason(id);
       if (blocked) return { ok: false, reason: blocked };
+      if (options.expectedRawJson !== undefined) {
+        const row = this.db.prepare('SELECT raw_json FROM invoices WHERE id = ?').get(id) as { raw_json: string | null } | undefined;
+        if ((row?.raw_json ?? null) !== (options.expectedRawJson ?? null)) return { ok: false, reason: 'stale' };
+      }
       this.insertSnapshot(id, previous);
       if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
       for (const m of options.mappings || []) {
@@ -685,6 +706,8 @@ export class InvoicesRepository {
   }
 
   saveProductMapping(rawName: string, iikoProductName: string, iikoProductId?: string): void {
+    // A stand-in id from the offline hint catalog is not a real iiko product: keep only the name.
+    if (isLocalStandInId(iikoProductId)) iikoProductId = undefined;
     const norm = normalizeName(rawName);
     const stmt = this.db.prepare(`
       INSERT INTO product_mappings (raw_name, normalized_name, iiko_product_name, iiko_product_id, updated_at)
@@ -692,7 +715,11 @@ export class InvoicesRepository {
       ON CONFLICT(raw_name) DO UPDATE SET
         normalized_name = excluded.normalized_name,
         iiko_product_name = excluded.iiko_product_name,
-        iiko_product_id = excluded.iiko_product_id,
+        -- no new id (a stand-in was dropped) for the same product keeps the real id already known
+        iiko_product_id = COALESCE(
+          excluded.iiko_product_id,
+          CASE WHEN product_mappings.iiko_product_name = excluded.iiko_product_name THEN product_mappings.iiko_product_id END
+        ),
         updated_at = datetime('now', 'localtime')
     `);
     stmt.run(rawName.trim(), norm, iikoProductName.trim(), iikoProductId || null);

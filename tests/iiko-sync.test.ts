@@ -238,3 +238,55 @@ test('IikoClient.createDraft refuses a draft with lines missing a product instea
     globalThis.fetch = realFetch;
   }
 });
+
+test('iiko document comment always marks the bot and keeps recognized notes', async () => {
+  const { draftComment } = await import('../src/iiko/client.js');
+  assert.equal(draftComment(undefined), 'Создано iiko-bot из фото накладной');
+  assert.equal(draftComment('утро [Склад Кухня]'), 'Создано iiko-bot. утро [Склад Кухня]');
+});
+
+test('a sync refused because the catalog was down succeeds on retry once iiko is back', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  let down = true;
+  const drafts: IikoDraft[] = [];
+  const sync = new IikoInvoiceSync({
+    getProducts: async () => {
+      if (down) throw new Error('offline');
+      return [{ id: 'p1', name: 'Томаты', unit: 'кг' }];
+    },
+    createDraft: async (d) => { drafts.push(d); return { success: true, documentNumber: 'DOC-1' }; }
+  }, repo);
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+
+  assert.equal((await sync.sync(invoiceId)).success, false);
+  down = false;
+  const retry = await sync.sync(invoiceId);
+  assert.equal(retry.success, true);
+  assert.equal(drafts[0].lines[0].productId, 'p1');
+});
+
+test('demo mode with an empty catalog still records the draft with every line (intended)', async () => {
+  const { repo, transport, sync } = setup([], { demo: true });
+  const { invoiceId } = repo.saveInvoice(mixed);
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, true);
+  assert.equal(transport.drafts.flatMap(d => d.lines).length, 2);
+});
+
+test('stand-in ids from the offline hint catalog are never remembered in mappings', () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  repo.saveProductMapping('Лучок', 'Лук репчатый', 'known-3');
+  repo.saveProductMapping('Морковка', 'Морковь', 'map-7');
+  assert.equal(repo.findProductMapping('Лучок')?.iikoProductId, undefined);
+  assert.equal(repo.findProductMapping('Лучок')?.iikoProductName, 'Лук репчатый');
+  assert.equal(repo.findProductMapping('Морковка')?.iikoProductId, undefined);
+});
+
+test('a stand-in id does not erase a real id remembered for the same product', () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  repo.saveProductMapping('Лучок', 'Лук репчатый', 'onion-real');
+  repo.saveProductMapping('Лучок', 'Лук репчатый', 'known-3');
+  assert.equal(repo.findProductMapping('Лучок')?.iikoProductId, 'onion-real');
+  repo.saveProductMapping('Лучок', 'Лук зелёный', 'map-9');
+  assert.equal(repo.findProductMapping('Лучок')?.iikoProductId, undefined, 'another product: the old id must not stick');
+});

@@ -262,7 +262,7 @@ export function createWebAppRequestHandler(
       try {
         const saved = workflow.saveFromEditor(invoiceId, JSON.parse(await readRequestBody(req)));
         if (!saved.success) {
-          sendJson(res, 400, { success: false, message: saved.message, errors: saved.errors });
+          sendJson(res, saved.notFound ? 404 : saved.stale ? 409 : 400, { success: false, stale: saved.stale, message: saved.message, errors: saved.errors });
           return;
         }
 
@@ -274,7 +274,7 @@ export function createWebAppRequestHandler(
           }
         }
 
-        sendJson(res, 200, { success: true, message: saved.message, data: saved.data, cardText: saved.cardText });
+        sendJson(res, 200, { success: true, message: saved.message, data: saved.data, cardText: saved.cardText, version: saved.version });
       } catch (err: any) {
         sendJson(res, 400, { success: false, message: err.message || 'Ошибка обработки данных' });
       }

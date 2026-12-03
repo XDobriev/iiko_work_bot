@@ -82,7 +82,8 @@ const BLOCK_MESSAGES: Record<Exclude<CommitEditOutcome, { ok: true }>['reason'],
   not_found: 'Накладная не найдена в базе',
   synced: 'Накладная уже была создана в iiko и не может быть изменена.',
   no_snapshot: 'Нет предыдущих сохраненных правок для отмены.',
-  write_failed: 'Не удалось сохранить изменения в базе'
+  write_failed: 'Не удалось сохранить изменения в базе',
+  stale: 'Накладная изменилась, пока обрабатывалась правка. Посмотрите актуальную карточку и повторите правку.'
 };
 
 const SYNC_IN_PROGRESS = 'Накладная сейчас отправляется в iiko. Изменения заблокированы.';
@@ -231,7 +232,11 @@ export class InvoiceMutationEngine {
       return this.finish(invoiceId, { ok: true, data: current.data }, message, extra as unknown as Extra, current);
     }
 
-    const outcome = this.deps.repo.commitEdit(invoiceId, current.data, normalized, { mappings });
+    // Optimistic check: a concurrent edit during a long AI call must not be overwritten.
+    const outcome = this.deps.repo.commitEdit(invoiceId, current.data, normalized, {
+      mappings,
+      expectedRawJson: current.invoice.raw_json ?? null
+    });
     return this.finish(invoiceId, outcome, message, extra as unknown as Extra, current);
   }
 

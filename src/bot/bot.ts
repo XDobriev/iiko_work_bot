@@ -129,11 +129,6 @@ async function handleConfirm(
     return;
   }
 
-  if (workflow.isSyncInProgress(invoiceId)) {
-    await ctx.answerCallbackQuery({ text: '⏳ Накладная уже отправляется в iiko, дождитесь результата.', show_alert: true });
-    return;
-  }
-
   await ctx.answerCallbackQuery({ text: 'Отправляю в iiko...' });
   try {
     await ctx.editMessageReplyMarkup({
@@ -149,8 +144,15 @@ async function handleConfirm(
     try {
       await ctx.editMessageText(view.cardText, { parse_mode: 'HTML', reply_markup: undefined });
     } catch {
-      if (result.success) {
-        await ctx.reply(`✅ <b>Накладная #${invoiceId} создана в iiko!</b>\n${escapeHtml(result.documentNumber || '')}`, {
+      // The card could not be edited (too old or deleted): send the same result as a new message
+      try {
+        await ctx.reply(view.cardText, { parse_mode: 'HTML' });
+      } catch {
+        const doc = result.documentNumber || result.documentNumbers?.kitchen || '—';
+        const status = result.success
+          ? `✅ <b>Накладная #${invoiceId} создана в iiko.</b>`
+          : `⚠️ <b>Накладная #${invoiceId} частично создана в iiko.</b>`;
+        await ctx.reply(`${status}\nНомер накладной: <code>${escapeHtml(doc)}</code>`, {
           parse_mode: 'HTML'
         });
       }
@@ -452,9 +454,16 @@ async function handleModelsOverviewCallback(ctx: Context, reports: InvoiceReport
 
 // --- Main bot factory ---
 
-/** Database backup delivered to the admin as a Telegram document. */
+const backupsByApi = new WeakMap<Bot['api'], DailyBackup>();
+
+/**
+ * Database backup delivered to the admin as a Telegram document. One instance per bot,
+ * shared by the daily schedule and /backup, so their runs never overlap.
+ */
 export function createTelegramBackup(api: Bot['api'], adminId: number): DailyBackup {
-  return new DailyBackup({
+  const existing = backupsByApi.get(api);
+  if (existing) return existing;
+  const backup = new DailyBackup({
     db: getDatabase(),
     chatId: adminId,
     hourMsk: config.backup.hourMsk,
@@ -466,6 +475,8 @@ export function createTelegramBackup(api: Bot['api'], adminId: number): DailyBac
       }
     }
   });
+  backupsByApi.set(api, backup);
+  return backup;
 }
 
 export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
@@ -666,7 +677,12 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       await ctx.reply('⛔ Резервную копию может запросить только администратор (первый ID в ALLOWED_USER_IDS).');
       return;
     }
-    const ok = await createTelegramBackup(bot.api, adminId).runOnce();
+    const backup = createTelegramBackup(bot.api, adminId);
+    if (backup.isRunning()) {
+      await ctx.reply('⏳ Резервная копия уже создаётся, файл придёт через минуту.');
+      return;
+    }
+    const ok = await backup.runOnce();
     if (!ok) {
       await ctx.reply('⚠️ Не удалось сделать резервную копию. Подробности в логе сервера.');
     }

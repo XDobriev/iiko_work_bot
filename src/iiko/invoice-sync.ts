@@ -9,6 +9,7 @@ import {
   ProductSuggestion
 } from './matcher.js';
 import { IikoDraft, IikoDraftLine, IikoDraftResult, IikoTransport } from './transport.js';
+import { isLocalStandInId } from './stand-in-ids.js';
 
 export interface NomenclatureItemAnalysis {
   index: number;
@@ -60,10 +61,7 @@ interface SyncPlan {
  * bookkeeping, remembering confident mappings, and marking the invoice synced.
  * The only thing behind the seam is IikoTransport.
  */
-/** Ids invented by localCatalog() for Mini App hints; they do not exist in iiko. */
-export function isLocalStandInId(id: string): boolean {
-  return id.startsWith('known-') || id.startsWith('map-');
-}
+export { isLocalStandInId } from './stand-in-ids.js';
 
 export class IikoInvoiceSync {
   private inFlight = new Set<number>();

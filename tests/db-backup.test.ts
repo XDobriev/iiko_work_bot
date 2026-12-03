@@ -180,3 +180,45 @@ test('DailyBackup schedules tomorrow even when the timer fires a moment early', 
   assert.ok(timers[1].ms > 23 * 60 * 60 * 1000, `next run is tomorrow, got ${timers[1].ms} ms`);
   backup.stop();
 });
+
+test('stop() then start() during a run leaves exactly one schedule', async () => {
+  const timers: { ms: number; fn: () => void }[] = [];
+  let release: () => void = () => {};
+  const backup = new DailyBackup({
+    db: seededDb(), chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
+    sender: { async sendDocument() { await new Promise<void>(r => { release = r; }); } },
+    now: () => new Date('2026-12-03T00:00:00Z'),
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimer: () => {}
+  });
+  backup.start();
+  timers[0].fn();             // run in progress
+  backup.stop();
+  backup.start();             // timers[1]
+  release();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(timers.length, 2, 'the old run must not add its own timer');
+  backup.stop();
+});
+
+test('a scheduled run skipped because /backup is running is not retried an hour later', async () => {
+  const timers: { ms: number; fn: () => void }[] = [];
+  let release: () => void = () => {};
+  const backup = new DailyBackup({
+    db: seededDb(), chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
+    sender: { async sendDocument() { await new Promise<void>(r => { release = r; }); } },
+    now: () => new Date('2026-12-03T00:00:00Z'),
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimer: () => {}
+  });
+  backup.start();
+  const manual = backup.runOnce();  // /backup in progress
+  timers[0].fn();                   // daily timer fires meanwhile
+  await new Promise(r => setImmediate(r));
+  release();
+  await manual;
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(timers[1].ms, 24 * 60 * 60 * 1000, 'next run is tomorrow, not a retry in an hour');
+  backup.stop();
+});

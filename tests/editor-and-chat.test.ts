@@ -158,3 +158,23 @@ test('renderSyncOutcome: a sync already in progress keeps the busy card and is n
   assert.equal(view.leaveMarkup, true, 'the busy keyboard of the running sync stays as is');
   assert.doesNotMatch(view.reply || '', /Ошибка iiko/);
 });
+
+test('renderSyncOutcome keeps a long card within the Telegram limit after appending the status', () => {
+  const longCard = '<b>Накладная</b>\n' + 'Позиция x 1 = 100 ₽\n'.repeat(200);
+  assert.ok(longCard.length > 3900 && longCard.length <= 4096);
+  const view = renderSyncOutcome(longCard, {
+    success: true, documentNumber: '0001', isSplit: false,
+    unitWarnings: ['Единица «шт» заменена на «кг» для позиции Томаты черри']
+  });
+  assert.ok(view.cardText!.length <= 4096, `card is ${view.cardText!.length} chars`);
+  assert.match(view.cardText!, /Создано в iiko/);
+});
+
+test('renderSyncOutcome stays within the limit and keeps the status even with many unit warnings', () => {
+  const longCard = '<b>Накладная</b>\n' + 'Позиция x 1 = 100 ₽\n'.repeat(200);
+  const warnings = Array.from({ length: 30 }, (_, i) => `Единица «шт» заменена на «кг» для позиции номер ${i + 1} с длинным названием`);
+  const view = renderSyncOutcome(longCard, { success: true, documentNumber: '0001', unitWarnings: warnings });
+  assert.ok(view.cardText!.length <= 4096, `card is ${view.cardText!.length} chars`);
+  assert.match(view.cardText!, /Создано в iiko/);
+  assert.match(view.cardText!, /Ещё предупреждений по единицам: 25/);
+});

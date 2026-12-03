@@ -846,6 +846,7 @@
     const urlParams = new URLSearchParams(window.location.search);
     let invoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
     let isDirty = false;
+    let invoiceVersion = null; // sent back on save: the server refuses a save over newer changes
 
     let invoiceData = {
       date: new Date().toLocaleDateString('ru-RU'),
@@ -1290,10 +1291,16 @@
       haptic('selection');
       markDirty();
       syncItemsFromDom();
+      const moved = invoiceData.items.filter(item => (item.warehouse || 'kitchen') !== wh).length;
+      const wasMixed = new Set(invoiceData.items.map(item => item.warehouse || 'kitchen')).size > 1;
       invoiceData.warehouse = wh;
       invoiceData.items.forEach(item => { item.warehouse = wh; });
       renderWarehouse();
       renderItems();
+      if (wasMixed && moved > 0) {
+        const label = wh === 'household' ? 'Хоз склад' : 'Кухня';
+        showToast(`${moved} позиц. перенесено на «${label}». Накладная уйдёт в iiko одним документом.`, 'ℹ️');
+      }
     }
 
     function renderWarehouse() {
@@ -1553,11 +1560,27 @@
     }
 
     // Save Action
+    let isSaving = false;
+
     async function saveInvoice() {
       if (!invoiceId) {
         showToast('Накладная не выбрана', '⚠️');
         return;
       }
+      if (isSaving) return; // double tap: one request is already on its way
+      isSaving = true;
+      let saved = false;
+      try {
+        saved = await saveInvoiceNow();
+      } finally {
+        // After a successful save inside Telegram the Mini App closes: ignore taps until then.
+        // In a plain browser (no tg.close) the page stays open, so saving must stay possible.
+        if (!saved || typeof tg?.close !== 'function') isSaving = false;
+      }
+    }
+
+    async function saveInvoiceNow() {
+      let ok = false;
 
       haptic('success');
       syncItemsFromDom();
@@ -1590,7 +1613,8 @@
         invoiceId: invoiceId,
         action: 'edit_invoice',
         data: invoiceData,
-        mappings: mappingsToSave
+        mappings: mappingsToSave,
+        ...(invoiceVersion ? { version: invoiceVersion } : {})
       };
 
       // Single save path: HTTP API (data + mappings are written in one transaction)
@@ -1608,6 +1632,8 @@
         });
 
         if (res.ok) {
+          const saved = await res.json().catch(() => ({}));
+          if (saved.version) invoiceVersion = saved.version;
           isDirty = false;
           try {
             if (typeof tg?.disableClosingConfirmation === 'function') {
@@ -1616,6 +1642,7 @@
           } catch (e) {}
 
           showToast('Сохранено в базу!', '✅');
+          ok = true;
 
           setTimeout(() => {
             if (tg && typeof tg.close === 'function') {
@@ -1630,6 +1657,7 @@
         console.error('Fetch error:', err);
         showToast('Ошибка сети', '❌');
       }
+      return ok;
     }
 
     // Bind Telegram MainButton if running inside Telegram client
@@ -1682,6 +1710,7 @@
           if (json.data) {
             invoiceData = json.data;
           }
+          invoiceVersion = json.version || null;
           if (Array.isArray(json.suppliers)) {
             knownSuppliers = json.suppliers;
             const suppList = document.getElementById('suppliers-list');

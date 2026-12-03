@@ -35,6 +35,12 @@ const BASE_HEADERS: Record<string, string> = {
  * Drafts are always created as DRAFT — the user posts them manually in iikoWeb.
  * Matching, warehouse split and serialization live in IikoInvoiceSync, not here.
  */
+/** Comment of the iiko document: always marks the bot, then the notes recognized on the invoice. */
+export function draftComment(notes?: string | null): string {
+  const marker = 'Создано iiko-bot';
+  return notes && notes.trim() ? `${marker}. ${notes.trim()}` : `${marker} из фото накладной`;
+}
+
 export class IikoClient implements IikoTransport {
   private url: string;
   private login: string;
@@ -282,7 +288,7 @@ export class IikoClient implements IikoTransport {
         documentNumber: '',
         status: 'DRAFT',
         dateIncoming: this.parseDate(invoice.date),
-        comment: invoice.notes || 'Создано iiko-bot из фото накладной',
+        comment: draftComment(invoice.notes),
         conception: conceptionId,
         store: String((await this.request<any>('/api/stores/list')).stores?.[0]?.id ?? ''),
         editable: true,
