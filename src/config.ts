@@ -33,6 +33,10 @@ export interface Config {
     url: string;
     requireAuth: boolean;
   };
+  backup: {
+    enabled: boolean;
+    hourMsk: number;
+  };
 }
 
 const parseAllowedUserIds = (raw?: string): number[] => {
@@ -110,5 +114,12 @@ export const config: Config = {
     port: parseInt(process.env.WEBAPP_PORT || process.env.PORT || '3000', 10) || 3000,
     url: normalizeWebappUrl(process.env.WEBAPP_URL),
     requireAuth: process.env.WEBAPP_REQUIRE_AUTH !== 'false'
+  },
+  backup: {
+    enabled: process.env.BACKUP_ENABLED !== 'false',
+    hourMsk: (h => (Number.isInteger(h) && h >= 0 && h <= 23 ? h : 3))(parseInt(process.env.BACKUP_HOUR || '3', 10))
   }
 };
+
+/** First user in ALLOWED_USER_IDS receives database backups. Null when the bot is open to everyone. */
+export const backupAdminId = (): number | null => config.telegram.allowedUserIds[0] ?? null;
