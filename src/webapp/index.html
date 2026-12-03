@@ -1573,8 +1573,9 @@
       try {
         saved = await saveInvoiceNow();
       } finally {
-        // After a successful save the Mini App closes: further taps are ignored until then
-        if (!saved) isSaving = false;
+        // After a successful save inside Telegram the Mini App closes: ignore taps until then.
+        // In a plain browser (no tg.close) the page stays open, so saving must stay possible.
+        if (!saved || typeof tg?.close !== 'function') isSaving = false;
       }
     }
 

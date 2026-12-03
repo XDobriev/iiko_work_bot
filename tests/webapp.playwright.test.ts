@@ -373,6 +373,14 @@ test('Playwright: a double tap on save sends one request', async () => {
     await page.waitForTimeout(300);
     assert.equal(posts, 1);
     assert.match(await page.$eval('#toast-text', (el: any) => el.innerText), /Сохранено/);
+
+    // Without Telegram (plain browser) the page stays open: a later save must still go through
+    await page.waitForSelector('#toast.show', { state: 'detached', timeout: 4000 }).catch(() => {});
+    await page.fill('#supplier-input', 'Ещё одна ферма');
+    await page.evaluate(() => (window as any).saveInvoice());
+    await page.waitForTimeout(300);
+    assert.equal(posts, 2);
+    assert.equal(repo.getInvoiceData(invoiceId)!.supplier, 'Ещё одна ферма');
   } finally {
     await browser.close();
   }
