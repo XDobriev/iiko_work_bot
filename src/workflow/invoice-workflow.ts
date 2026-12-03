@@ -74,7 +74,7 @@ export interface EditorView extends EditorReferences {
 
 export type EditorSaveResult =
   | (EditInvoiceResult & { success: true; version: string })
-  | { success: false; message: string; errors?: unknown; stale?: boolean };
+  | { success: false; message: string; errors?: unknown; stale?: boolean; notFound?: boolean };
 
 /** Read-only reporting the bot shows (/stats, /export, model usage). */
 export type InvoiceReports = Pick<
@@ -287,7 +287,7 @@ export class InvoiceWorkflow {
 
     // Version check and write run synchronously (no await in between), so nothing can slip in.
     const currentVersion = this.repo.getInvoiceVersion(invoiceId);
-    if (currentVersion === null) return { success: false, message: 'Накладная не найдена в базе' };
+    if (currentVersion === null) return { success: false, notFound: true, message: 'Накладная не найдена в базе' };
     if (typeof body.version === 'string' && body.version !== currentVersion) {
       return {
         success: false,

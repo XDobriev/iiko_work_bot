@@ -262,7 +262,7 @@ export function createWebAppRequestHandler(
       try {
         const saved = workflow.saveFromEditor(invoiceId, JSON.parse(await readRequestBody(req)));
         if (!saved.success) {
-          sendJson(res, saved.stale ? 409 : 400, { success: false, stale: saved.stale, message: saved.message, errors: saved.errors });
+          sendJson(res, saved.notFound ? 404 : saved.stale ? 409 : 400, { success: false, stale: saved.stale, message: saved.message, errors: saved.errors });
           return;
         }
 

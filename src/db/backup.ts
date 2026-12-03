@@ -145,6 +145,7 @@ export class DailyBackup {
     this.timer = this.setTimer(() => {
       if (this.running) {
         // A manual /backup is already sending today's copy: just plan the next day.
+        // If that manual run fails, the admin sees its error and can repeat /backup; no auto retry.
         this.schedule(msUntilNextRun(new Date(this.now().getTime() + MINUTE_MS), this.opts.hourMsk) + MINUTE_MS, false);
         return;
       }

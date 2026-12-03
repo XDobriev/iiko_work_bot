@@ -1569,14 +1569,17 @@
       }
       if (isSaving) return; // double tap: one request is already on its way
       isSaving = true;
+      let saved = false;
       try {
-        await saveInvoiceNow();
+        saved = await saveInvoiceNow();
       } finally {
-        isSaving = false;
+        // After a successful save the Mini App closes: further taps are ignored until then
+        if (!saved) isSaving = false;
       }
     }
 
     async function saveInvoiceNow() {
+      let ok = false;
 
       haptic('success');
       syncItemsFromDom();
@@ -1638,6 +1641,7 @@
           } catch (e) {}
 
           showToast('Сохранено в базу!', '✅');
+          ok = true;
 
           setTimeout(() => {
             if (tg && typeof tg.close === 'function') {
@@ -1652,6 +1656,7 @@
         console.error('Fetch error:', err);
         showToast('Ошибка сети', '❌');
       }
+      return ok;
     }
 
     // Bind Telegram MainButton if running inside Telegram client

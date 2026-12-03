@@ -155,7 +155,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     const hidden = warnings.length - MAX_UNIT_WARNINGS_SHOWN;
     const unitNotice = warnings.length
       ? `\n` + warnings.slice(0, MAX_UNIT_WARNINGS_SHOWN).map(w => `⚠️ ${escapeHtml(w)}`).join('\n') +
-        (hidden > 0 ? `\n<i>…и ещё ${hidden} предупреждений по единицам</i>` : '')
+        (hidden > 0 ? `\n<i>Ещё предупреждений по единицам: ${hidden}</i>` : '')
       : '';
     const docInfo = result.documentNumbers?.kitchen && result.documentNumbers?.household
       ? `Номера накладных (раздельно по складам):\n• 🍽 Склад Кухня: <code>${escapeHtml(result.documentNumbers.kitchen)}</code>\n• 🏠 Хоз склад: <code>${escapeHtml(result.documentNumbers.household)}</code>`

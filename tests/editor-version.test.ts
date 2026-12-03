@@ -74,3 +74,13 @@ test('saving a deleted or unknown invoice is reported as not found, not as a cha
   assert.equal((res as { stale?: boolean }).stale, undefined);
   assert.match(res.message, /не найдена/);
 });
+
+test('POST /api/invoice/:id answers 404 for an unknown invoice', async () => {
+  const { workflow } = setup();
+  const request = webAppFetch(createWebAppRequestHandler(workflow));
+  const res = await request('http://webapp.test/api/invoice/99999', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: Buffer.from(JSON.stringify({ data: invoice, version: 'abc' }))
+  });
+  assert.equal(res.status, 404);
+});

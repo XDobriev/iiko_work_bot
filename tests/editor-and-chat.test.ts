@@ -176,5 +176,5 @@ test('renderSyncOutcome stays within the limit and keeps the status even with ma
   const view = renderSyncOutcome(longCard, { success: true, documentNumber: '0001', unitWarnings: warnings });
   assert.ok(view.cardText!.length <= 4096, `card is ${view.cardText!.length} chars`);
   assert.match(view.cardText!, /Создано в iiko/);
-  assert.match(view.cardText!, /ещё 25/);
+  assert.match(view.cardText!, /Ещё предупреждений по единицам: 25/);
 });
