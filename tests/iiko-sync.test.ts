@@ -290,3 +290,37 @@ test('a stand-in id does not erase a real id remembered for the same product', (
   repo.saveProductMapping('Лучок', 'Лук зелёный', 'map-9');
   assert.equal(repo.findProductMapping('Лучок')?.iikoProductId, undefined, 'another product: the old id must not stick');
 });
+
+test('IikoClient.createDraft deletes the created header when saving the lines fails', async (t) => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const writes: { path: string; body: any }[] = [];
+  const replies = new Map<string, unknown>([
+    ['GET /api/documents/suppliers/list', { data: { farm: { id: 'farm', name: 'Овощи' } } }],
+    ['GET /api/documents/storage/list', { data: [{ id: 'kitchen-storage', name: 'Склад Кухня' }] }],
+    ['GET /api/documents/conception/list', { data: {} }],
+    ['POST /api/documents/product/ids', [{ id: 'p1', product: 'p1' }]],
+    ['GET /api/stores/list', { stores: [{ id: 'store' }] }],
+    ['POST /api/documents/create', { data: { id: 'draft-9', documentNumber: '0009' } }],
+    ['POST /api/documents/update_status/draft-9', { error: false }]
+  ]);
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    const key = `${init?.method ?? 'GET'} ${url.pathname}`;
+    if (init?.method === 'POST') writes.push({ path: url.pathname, body: init.body ? JSON.parse(String(init.body)) : undefined });
+    if (key === 'POST /api/auth/login') return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+    if (key === 'POST /api/documents/save/draft-9') throw new TypeError('fetch failed');
+    assert.ok(replies.has(key), `unexpected ${key}`);
+    return Response.json(replies.get(key));
+  });
+
+  const res = await client.createDraft({
+    data: tomatoes(),
+    lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }]
+  });
+
+  assert.equal(res.success, false);
+  const cleanup = writes.find(w => w.path === '/api/documents/update_status/draft-9');
+  assert.ok(cleanup, 'the empty draft is removed');
+  assert.deepEqual(cleanup!.body, { status: 'DELETED', type: 'INCOMING_INVOICE' });
+});

@@ -256,6 +256,7 @@ export class IikoClient implements IikoTransport {
       };
     }
 
+    let createdId: string | null = null;
     try {
       const [suppliers, storages, conceptionId] = await Promise.all([
         this.getSuppliers(),
@@ -309,6 +310,7 @@ export class IikoClient implements IikoTransport {
         body: header
       });
       const { id: documentId, documentNumber } = created.data;
+      createdId = documentId;
 
       const items = lines.map(l => ({
         ...templateById.get(l.productId),
@@ -331,7 +333,20 @@ export class IikoClient implements IikoTransport {
 
       return { success: true, documentId, documentNumber };
     } catch (err: any) {
-      return { success: false, message: err.message || 'Ошибка отправки в iiko' };
+      const message = err.message || 'Ошибка отправки в iiko';
+      if (createdId) {
+        // The header exists but its lines were not saved: remove the empty draft so a retry does not leave a duplicate.
+        try {
+          await this.request(`/api/documents/update_status/${createdId}`, {
+            method: 'POST',
+            body: { status: 'DELETED', type: 'INCOMING_INVOICE' }
+          });
+          return { success: false, message: `${message}. Пустой черновик в iiko удалён, отправку можно повторить.` };
+        } catch {
+          return { success: false, message: `${message}. В iiko мог остаться пустой черновик (id ${createdId}), удалите его вручную перед повтором.` };
+        }
+      }
+      return { success: false, message };
     }
   }
 }
