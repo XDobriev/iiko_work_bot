@@ -1,0 +1,152 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { getDatabase } from '../src/db/database.js';
+import { InvoicesRepository } from '../src/db/invoices.repo.js';
+import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
+import { HeadlessPresentationAdapter } from '../src/presentation/telegram-adapter.js';
+import { parseCaptionOverrides } from '../src/workflow/edit-commands.js';
+import { renderSyncOutcome } from '../src/bot/invoice-card.js';
+import { InvoiceData } from '../src/types/index.js';
+import type { InvoiceRecognizer } from '../src/gemini/recognizer.js';
+
+const invoice: InvoiceData = {
+  date: '16.11.2026',
+  supplier: 'Ферма',
+  warehouse: 'kitchen',
+  total_written: null,
+  items: [{ name: 'Лук', qty: 2, price: 50, sum: 100, unit: 'кг' }]
+};
+
+function setup() {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({
+    repo,
+    iiko: new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук репчатый', unit: 'кг' }] }),
+    presenter: new HeadlessPresentationAdapter(),
+    recognizer: {} as InvoiceRecognizer,
+    photosDir: './data/test_editor_photos'
+  });
+  return { repo, workflow };
+}
+
+// --- Save from editor --------------------------------------------------------
+
+test('saveFromEditor remembers each line’s chosen product when no explicit mappings are sent', () => {
+  const { repo, workflow } = setup();
+  const { invoiceId } = repo.saveInvoice(invoice);
+
+  const res = workflow.saveFromEditor(invoiceId, {
+    data: { ...invoice, items: [{ ...invoice.items[0], qty: 3, iiko_product_name: 'Лук репчатый', iiko_product_id: 'onion' }] }
+  });
+
+  assert.equal(res.success, true);
+  assert.equal(repo.getInvoice(invoiceId)?.data.items[0].qty, 3);
+  assert.equal(repo.findProductMapping('Лук')?.iikoProductId, 'onion');
+});
+
+test('saveFromEditor honors an explicit mappings list (unchecked lines are not remembered)', () => {
+  const { repo, workflow } = setup();
+  const { invoiceId } = repo.saveInvoice(invoice);
+
+  const res = workflow.saveFromEditor(invoiceId, {
+    data: { ...invoice, supplier: 'Ферма 2', items: [{ ...invoice.items[0], iiko_product_name: 'Лук репчатый' }] },
+    mappings: []
+  });
+
+  assert.equal(res.success, true);
+  assert.equal(repo.findProductMapping('Лук'), null);
+});
+
+test('saveFromEditor rejects an invalid payload without touching the invoice', () => {
+  const { repo, workflow } = setup();
+  const { invoiceId } = repo.saveInvoice(invoice);
+
+  const res = workflow.saveFromEditor(invoiceId, { data: { ...invoice, items: [{ name: 'Лук', qty: 1, price: 1, unit: 123 }] } });
+  assert.equal(res.success, false);
+  assert.match(res.success ? '' : res.message, /валидации/);
+  assert.equal(repo.getInvoice(invoiceId)?.data.items[0].qty, 2);
+  assert.equal(workflow.canUndo(invoiceId), false);
+});
+
+test('saving the same editor payload twice creates a single undo snapshot', () => {
+  const { repo, workflow } = setup();
+  const { invoiceId } = repo.saveInvoice(invoice);
+  const payload = { data: { ...invoice, supplier: 'Ферма Плюс' } };
+
+  assert.equal(workflow.saveFromEditor(invoiceId, payload).success, true);
+  assert.equal(workflow.saveFromEditor(invoiceId, payload).success, true);
+
+  assert.equal(workflow.undoEdit(invoiceId).success, true);
+  assert.equal(repo.getInvoice(invoiceId)?.data.supplier, 'Ферма');
+  assert.equal(workflow.canUndo(invoiceId), false, 'the repeated save must not have pushed a second snapshot');
+});
+
+test('editorView bundles invoice, references, matcher analysis and household roots', async () => {
+  const { repo, workflow } = setup();
+  const { invoiceId } = repo.saveInvoice(invoice);
+
+  const view = await workflow.editorView('latest');
+  assert.equal(view?.invoiceId, invoiceId);
+  assert.equal(view?.data.supplier, 'Ферма');
+  assert.deepEqual(view?.catalogProducts.map(p => p.id), ['onion']);
+  assert.equal(view?.matcherAnalysis.items.length, 1);
+  assert.ok(view?.householdRoots.includes('перчатк'));
+  assert.equal(await workflow.editorView(9999), null);
+});
+
+// --- Edit target -------------------------------------------------------------
+
+test('resolveEditTarget prefers the edit session, then the replied card by message id', () => {
+  const { repo, workflow } = setup();
+  const a = repo.saveInvoice(invoice).invoiceId;
+  const b = repo.saveInvoice(invoice).invoiceId;
+  workflow.updateInvoiceTelegramMessage(b, -100, 777);
+
+  // Reply to the card message — found by id even though the text has no "#N"
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 777, text: 'что угодно' } }), b);
+
+  // Reply to an older message that mentions the invoice
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 1, text: `Редактирование накладной #${a}` } }), a);
+
+  // Unknown id in text is ignored
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 1, text: 'Накладная #424242' } }), null);
+
+  // Active session wins
+  workflow.saveEditSession(1, { invoiceId: a, cardMessageId: 5, chatId: -100 });
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 777 } }), a);
+});
+
+// --- Sync outcome in chat ----------------------------------------------------
+
+test('renderSyncOutcome: success replaces the card and drops buttons', () => {
+  const view = renderSyncOutcome('CARD', { success: true, documentNumber: '0001', isMock: true });
+  assert.equal(view.keepButtons, false);
+  assert.match(view.cardText || '', /^CARD\n\n✅ <b>Создано в iiko!<\/b>\nНомер накладной: <code>0001<\/code> <i>\(демо-режим\)<\/i>/);
+  assert.equal(view.reply, undefined);
+});
+
+test('renderSyncOutcome: partial split shows the kitchen document and does not offer a retry', () => {
+  const view = renderSyncOutcome('CARD', {
+    success: false, partial: true, isSplit: true, documentNumbers: { kitchen: 'K-1' }, message: 'хоз упал'
+  });
+  assert.equal(view.keepButtons, false);
+  assert.match(view.cardText || '', /Частично создано.*K-1/s);
+  assert.match(view.reply || '', /хоз упал/);
+});
+
+test('renderSyncOutcome: unmatched lines and iiko errors keep buttons for a retry', () => {
+  assert.equal(renderSyncOutcome('CARD', { success: false, unmatched: ['x'], message: 'm' }).keepButtons, true);
+  const err = renderSyncOutcome('CARD', { success: false, message: '<500>' });
+  assert.equal(err.keepButtons, true);
+  assert.match(err.reply || '', /&lt;500&gt;/);
+});
+
+// --- Caption overrides -------------------------------------------------------
+
+test('parseCaptionOverrides reads warehouse and supplier from a photo caption', () => {
+  assert.deepEqual(parseCaptionOverrides('Хоз склад\nПоставщик: ИП Смирнов'), { warehouse: 'household', supplier: 'ИП Смирнов' });
+  assert.deepEqual(parseCaptionOverrides('кухня'), { warehouse: 'kitchen' });
+  assert.deepEqual(parseCaptionOverrides('обрати внимание на мыло'), {});
+  assert.deepEqual(parseCaptionOverrides(undefined), {});
+});
