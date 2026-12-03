@@ -7,6 +7,7 @@ import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { createWebAppRequestHandler } from '../src/webapp/server.js';
 import { InvoiceData } from '../src/types/index.js';
 import { webAppFetch } from './helpers/webapp-request.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
 const webAppOrigin = 'http://webapp.test';
 
@@ -46,14 +47,14 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
   // 1. Setup isolated database and workflow
   const db = getDatabase(':memory:');
   const repo = new InvoicesRepository(db);
-  const mockIikoClient: any = {
-    isConfigured: () => false,
-    getProducts: async () => [
+  const iiko = new InMemoryIikoTransport({
+    demo: true,
+    products: [
       { id: 'beef-1', name: 'Говядина шея', unit: 'кг' },
       { id: 'gloves-1', name: 'Перчатки нитриловые', unit: 'уп' }
     ]
-  };
-  const workflow = new InvoiceWorkflow({ repo, iikoClient: mockIikoClient });
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
 
   // 2. Pre-seed invoice with mixed warehouse items
   const initialInvoice: InvoiceData = {
@@ -162,16 +163,9 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     { id: 'prod-gloves', name: 'Перчатки нитриловые M синие', unit: 'уп' }
   ];
 
-  const mockIikoClient: any = {
-    isConfigured: () => true,
-    getProducts: async () => mockCatalog,
-    createInvoice: async (data: InvoiceData) => ({
-      success: true,
-      documentNumber: 'DOC-IIKO-OK-1'
-    })
-  };
+  const iiko = new InMemoryIikoTransport({ products: mockCatalog });
 
-  const workflow = new InvoiceWorkflow({ repo, iikoClient: mockIikoClient });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
 
   // Pre-seed invoice with 3 items:
   // Item 0: "Говядина вырезка" -> exact/high confidence match (🟢 matched)

@@ -1267,11 +1267,13 @@
       });
     }
 
+    // Household keyword roots come from the server (editor view) so client and server classify alike.
+    let householdRoots = [];
+
     function isHouseholdName(name) {
       if (!name) return false;
-      const n = name.toLowerCase().replace(/ё/g, 'е');
-      const roots = ['перчатк', 'салфетк', 'моюще', 'моющ', 'губк', 'пакет', 'тряпк', 'уголь', 'дез', 'фольг', 'контейнер', 'мыл', 'белизн', 'пленк', 'плёнк', 'химия', 'бахил', 'чистящ', 'туалетн', 'зубочистк', 'трубочк', 'стакан', 'мусорн'];
-      return roots.some(r => n.includes(r));
+      const words = name.toLowerCase().replace(/ё/g, 'е').replace(/[^a-zа-я0-9\s]/gi, ' ').split(/\s+/).filter(Boolean);
+      return words.some(w => householdRoots.some(r => w.startsWith(r) || w.includes(r)));
     }
 
     function toggleItemWarehouse(index) {
@@ -1591,7 +1593,7 @@
         mappings: mappingsToSave
       };
 
-      // 1. Primary Reliable Save: HTTP API to bot server
+      // Single save path: HTTP API (data + mappings are written in one transaction)
       try {
         const res = await fetch(`/api/invoice/${invoiceId}`, {
           method: 'POST',
@@ -1612,15 +1614,6 @@
               tg.disableClosingConfirmation();
             }
           } catch (e) {}
-
-          // Also trigger Telegram WebApp sendData if running under Reply Keyboard context
-          if (tg && typeof tg.sendData === 'function') {
-            try {
-              tg.sendData(JSON.stringify(payload));
-            } catch (e) {
-              // Expected non-critical in inline keyboard view
-            }
-          }
 
           showToast('Сохранено в базу!', '✅');
 
@@ -1708,6 +1701,9 @@
           }
           if (json.matcherAnalysis) {
             serverMatcherAnalysis = json.matcherAnalysis;
+          }
+          if (Array.isArray(json.householdRoots)) {
+            householdRoots = json.householdRoots;
           }
           if (Array.isArray(json.mappings)) {
             existingMappings = json.mappings;
