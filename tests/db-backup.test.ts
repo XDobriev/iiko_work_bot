@@ -129,3 +129,54 @@ test('DailyBackup cleans up and can run again in a directory with a non-ASCII na
   assert.deepStrictEqual(fs.readdirSync(dir), []);
   assert.strictEqual(await backup.runOnce(now), true, 'second run on the same day succeeds');
 });
+
+test('DailyBackup skips a run that starts while another one is in progress', async () => {
+  const dir = tempDir();
+  let release: () => void = () => {};
+  let sends = 0;
+  const sender: BackupSender = {
+    async sendDocument() {
+      sends++;
+      await new Promise<void>(r => { release = r; });
+    }
+  };
+  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, log: () => {} });
+  const first = backup.runOnce();
+  assert.strictEqual(await backup.runOnce(), false);
+  release();
+  assert.strictEqual(await first, true);
+  assert.strictEqual(sends, 1);
+});
+
+test('DailyBackup does not reschedule after stop() during a run', async () => {
+  const timers: { ms: number; fn: () => void }[] = [];
+  const backup = new DailyBackup({
+    db: seededDb(), sender: { async sendDocument() {} }, chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
+    now: () => new Date('2026-12-03T00:00:00Z'),
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimer: () => {}
+  });
+  backup.start();
+  timers[0].fn();
+  backup.stop();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(timers.length, 1);
+});
+
+test('DailyBackup schedules tomorrow even when the timer fires a moment early', async () => {
+  const timers: { ms: number; fn: () => void }[] = [];
+  // 02:59:59.999 MSK: one millisecond before the planned 03:00 run
+  const backup = new DailyBackup({
+    db: seededDb(), sender: { async sendDocument() {} }, chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
+    now: () => new Date('2026-12-02T23:59:59.999Z'),
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    clearTimer: () => {}
+  });
+  backup.start();
+  timers[0].fn();
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.ok(timers[1].ms > 23 * 60 * 60 * 1000, `next run is tomorrow, got ${timers[1].ms} ms`);
+  backup.stop();
+});

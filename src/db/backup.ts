@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
-const HOUR_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
 const MSK_OFFSET_MS = 3 * HOUR_MS;
+/** Telegram Bot API limit for documents sent by a bot. */
+const TELEGRAM_DOCUMENT_LIMIT_BYTES = 50 * 1024 * 1024;
 
 /** Delivers a backup file somewhere outside the server (Telegram in production). */
 export interface BackupSender {
@@ -35,7 +38,12 @@ export function createSnapshot(db: DatabaseSync, dir: string, now = new Date()):
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `invoices-${mskDate(now)}.db`);
   removeFile(file);
-  db.prepare('VACUUM INTO ?').run(file);
+  try {
+    db.prepare('VACUUM INTO ?').run(file);
+  } catch (err) {
+    removeFile(file); // a half-written copy (e.g. disk full) must not stay behind
+    throw err;
+  }
   return file;
 }
 
@@ -63,6 +71,8 @@ export interface DailyBackupOptions {
 /** Sends a database snapshot to the admin once a day, with one retry an hour after a failure. */
 export class DailyBackup {
   private timer: unknown = null;
+  private running = false;
+  private stopped = false;
   private readonly log: (message: string) => void;
   private readonly now: () => Date;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
@@ -81,9 +91,18 @@ export class DailyBackup {
 
   /** Makes a snapshot, sends it and deletes the local copy. Never throws. */
   async runOnce(now = this.now()): Promise<boolean> {
+    if (this.running) {
+      this.log('⚠️ Резервная копия уже создаётся, повторный запуск пропущен');
+      return false;
+    }
+    this.running = true;
     let file: string | null = null;
     try {
       file = createSnapshot(this.opts.db, this.opts.tmpDir, now);
+      const size = fs.statSync(file).size;
+      if (size > TELEGRAM_DOCUMENT_LIMIT_BYTES) {
+        throw new Error(`копия весит ${(size / 1024 / 1024).toFixed(1)} МБ, Telegram принимает до 50 МБ`);
+      }
       await this.opts.sender.sendDocument(
         this.opts.chatId,
         file,
@@ -94,6 +113,7 @@ export class DailyBackup {
       this.log(`⚠️ Резервная копия не отправлена: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     } finally {
+      this.running = false;
       if (file) {
         try {
           removeFile(file);
@@ -105,10 +125,12 @@ export class DailyBackup {
   }
 
   start(): void {
+    this.stopped = false;
     this.schedule(msUntilNextRun(this.now(), this.opts.hourMsk), false);
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer !== null) this.clearTimer(this.timer);
     this.timer = null;
   }
@@ -116,10 +138,12 @@ export class DailyBackup {
   private schedule(ms: number, isRetry: boolean): void {
     this.timer = this.setTimer(() => {
       void this.runOnce().then(ok => {
+        if (this.stopped) return;
         if (!ok && !isRetry) {
           this.schedule(HOUR_MS, true);
         } else {
-          this.schedule(msUntilNextRun(this.now(), this.opts.hourMsk), false);
+          // +1 minute: a timer that fires slightly early must not schedule today's run again
+          this.schedule(msUntilNextRun(new Date(this.now().getTime() + MINUTE_MS), this.opts.hourMsk) + MINUTE_MS, false);
         }
       });
     }, ms);

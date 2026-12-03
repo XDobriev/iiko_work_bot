@@ -60,6 +60,11 @@ interface SyncPlan {
  * bookkeeping, remembering confident mappings, and marking the invoice synced.
  * The only thing behind the seam is IikoTransport.
  */
+/** Ids invented by localCatalog() for Mini App hints; they do not exist in iiko. */
+export function isLocalStandInId(id: string): boolean {
+  return id.startsWith('known-') || id.startsWith('map-');
+}
+
 export class IikoInvoiceSync {
   private inFlight = new Set<number>();
   private chain: Promise<unknown> = Promise.resolve();
@@ -134,7 +139,16 @@ export class IikoInvoiceSync {
       return { success: false, alreadySynced: true, message: 'Накладная уже была создана в iiko!' };
     }
 
-    const products = await this.getProducts();
+    // Only the real iiko catalog: the local stand-in has fake ids and would poison product_mappings.
+    let products: CatalogProduct[];
+    try {
+      products = await this.transport.getProducts();
+    } catch (err: any) {
+      return {
+        success: false,
+        message: `Номенклатура iiko недоступна (${err?.message || err}). Накладная не отправлена, повторите позже.`
+      };
+    }
     const planned = this.plan(domain.data, products);
     if ('blocked' in planned) return planned.blocked;
     const { drafts, unitWarnings, isSplit } = planned;
@@ -218,7 +232,7 @@ export class IikoInvoiceSync {
           matcher.saveMapping(item.name, match.product);
         }
         line.productId = match.product.id;
-      } else if (item.iiko_product_id) {
+      } else if (item.iiko_product_id && !isLocalStandInId(item.iiko_product_id)) {
         line.productId = item.iiko_product_id;
       }
       lines.push(line);

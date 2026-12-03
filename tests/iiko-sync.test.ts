@@ -186,3 +186,55 @@ test('demo transport marks results as mock', async () => {
   assert.equal(res.isMock, true);
   assert.equal(res.documentNumber, 'MOCK-0001');
 });
+
+test('sync refuses to send when the iiko catalog is unavailable and does not touch mappings', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  repo.saveProductMapping('Лук', 'Лук репчатый', 'onion');
+  const drafts: IikoDraft[] = [];
+  const sync = new IikoInvoiceSync({
+    getProducts: async () => { throw new Error('offline'); },
+    createDraft: async (d) => { drafts.push(d); return { success: true, documentNumber: 'X' }; }
+  }, repo);
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+
+  const res = await sync.sync(invoiceId);
+
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /Номенклатура iiko недоступна/);
+  assert.equal(drafts.length, 0, 'no draft without the real catalog');
+  assert.equal(repo.findProductMapping('Томаты'), null, 'no mapping saved from a local stand-in catalog');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'pending');
+});
+
+test('without a catalog, stand-in ids from the local catalog are never sent to iiko', async () => {
+  const { repo, transport, sync } = setup([]);
+  const data = tomatoes();
+  data.items[0].iiko_product_id = 'known-3';
+  const { invoiceId } = repo.saveInvoice(data);
+
+  await sync.sync(invoiceId);
+
+  assert.equal(transport.drafts[0]?.lines[0].productId, undefined);
+});
+
+test('IikoClient.createDraft refuses a draft with lines missing a product instead of dropping them', async () => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const client = new IikoClient({ url: 'http://iiko.invalid', login: 'bot', password: 'secret' });
+  const calls: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => { calls.push(String(url)); throw new Error('network must not be used'); }) as any;
+  try {
+    const res = await client.createDraft({
+      data: tomatoes(),
+      lines: [
+        { name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' },
+        { name: 'Укроп', qty: 1, price: 50, sum: 50 }
+      ]
+    });
+    assert.equal(res.success, false);
+    assert.match(res.message || '', /Укроп/);
+    assert.deepEqual(calls, []);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

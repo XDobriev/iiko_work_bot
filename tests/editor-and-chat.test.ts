@@ -150,3 +150,11 @@ test('parseCaptionOverrides reads warehouse and supplier from a photo caption', 
   assert.deepEqual(parseCaptionOverrides('обрати внимание на мыло'), {});
   assert.deepEqual(parseCaptionOverrides(undefined), {});
 });
+
+test('renderSyncOutcome: a sync already in progress keeps the busy card and is not an iiko error', () => {
+  const view = renderSyncOutcome('CARD', { success: false, inProgress: true, message: 'уже отправляется' });
+  assert.equal(view.keepButtons, false);
+  assert.equal(view.cardText, undefined);
+  assert.equal(view.leaveMarkup, true, 'the busy keyboard of the running sync stays as is');
+  assert.doesNotMatch(view.reply || '', /Ошибка iiko/);
+});

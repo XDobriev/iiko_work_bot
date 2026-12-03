@@ -129,6 +129,11 @@ async function handleConfirm(
     return;
   }
 
+  if (workflow.isSyncInProgress(invoiceId)) {
+    await ctx.answerCallbackQuery({ text: '⏳ Накладная уже отправляется в iiko, дождитесь результата.', show_alert: true });
+    return;
+  }
+
   await ctx.answerCallbackQuery({ text: 'Отправляю в iiko...' });
   try {
     await ctx.editMessageReplyMarkup({
@@ -150,7 +155,7 @@ async function handleConfirm(
         });
       }
     }
-  } else {
+  } else if (!view.leaveMarkup) {
     const fresh = view.keepButtons ? workflow.getInvoiceCard(invoiceId) : null;
     try {
       await ctx.editMessageReplyMarkup({
