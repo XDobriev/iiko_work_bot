@@ -34,6 +34,22 @@ class MockRecognizer implements InvoiceRecognizer {
   }
 }
 
+test('the legacy filename fallback cannot attach an archived photo to a voice invoice', t => {
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-archive-test-'));
+  t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo, photosDir, iiko: new InMemoryIikoTransport({ demo: true }) });
+  const data: InvoiceData = { date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', items: [], total_written: null };
+  const voice = repo.saveInvoice(data).invoiceId;
+  const photo = repo.saveInvoice(data, { photoFileId: 'legacy-photo' }).invoiceId;
+  fs.writeFileSync(path.join(photosDir, `${voice}.jpg`), 'leftover');
+  fs.writeFileSync(path.join(photosDir, `${photo}.jpg`), 'original');
+
+  assert.equal(workflow.getPhotoPath(voice), null);
+  assert.equal(workflow.getInvoiceCard(voice)?.hasPhoto, false);
+  assert.equal(workflow.getPhotoPath(photo), path.join(photosDir, `${photo}.jpg`));
+});
+
 function setupWorkflow(mockData: InvoiceData): { workflow: InvoiceWorkflow; repo: InvoicesRepository } {
   if (fs.existsSync(TEST_DB_PATH)) {
     try { fs.unlinkSync(TEST_DB_PATH); } catch {}

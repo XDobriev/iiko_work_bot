@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { escapeHtml, formatInvoiceMessage, formatDailyStats } from '../src/bot/formatter.js';
-import { InvoiceData, HistoricalComparison } from '../types/index.js';
+import { InvoiceData, HistoricalComparison } from '../src/types/index.js';
 
 test('escapeHtml properly escapes HTML special characters', () => {
   assert.strictEqual(escapeHtml('Tom & Jerry <script>alert("xss")</script> > 5'), 'Tom &amp; Jerry &lt;script&gt;alert("xss")&lt;/script&gt; &gt; 5');
@@ -63,6 +63,22 @@ test('formatInvoiceMessage formats header, table, and duplicate alert', () => {
   // Price comparison
   assert.match(msg, /Сверка с предыдущими ценами:/);
   assert.match(msg, /🔺 <b>Говядина мякоть<\/b>: <b>600 ₽\/кг<\/b> \(\+50 ₽ \/ \+9\.1% к 01\.11\.2026\)/);
+});
+
+test('Telegram card preserves fractional quantities and kopecks in split totals', () => {
+  const msg = formatInvoiceMessage(5, {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [
+      { name: 'Лук', qty: 0.125, price: 99.95, sum: 12.49, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'Перчатки', qty: 1, price: 20.25, sum: 20.25, unit: 'уп', warehouse: 'household' }
+    ]
+  }, {
+    isDuplicate: false, priceComparisons: [], totalPriceDelta: 0, mathDiscrepancy: false, discrepancyDiff: 0
+  });
+  assert.match(msg, /0,125 кг\s+99,95\s+12,49/);
+  assert.match(msg, /Подытог Кухня:\s*12,49/);
+  assert.match(msg, /Подытог Хоз склад:\s*20,25/);
+  assert.match(msg, /ОБЩИЙ ИТОГ:\s*32,74/);
 });
 
 test('formatInvoiceMessage formats large invoices cleanly and detects math discrepancy', () => {
@@ -138,6 +154,20 @@ test('formatDailyStats handles empty and filled reports', () => {
   });
   assert.match(withManySuppliers, /<blockquote expandable>/);
   assert.match(withManySuppliers, /Молочный комбинат/);
+});
+
+test('Telegram daily reports keep totals visible with a long supplier list', () => {
+  const suppliers = Array.from({ length: 130 }, (_, index) => ({
+    supplier: `Поставщик с длинным названием & филиал ${index}`, count: 1, total: 25.5
+  }));
+  const report = formatDailyStats({
+    date: '08.12.2026', totalInvoices: 130, totalSpend: 3315, kitchenSpend: 3315,
+    householdSpend: 0, supplierCount: suppliers.length, suppliers
+  });
+  assert.ok(report.length <= 4096);
+  assert.match(report, /Общая сумма закупок/);
+  assert.match(report, /Ещё поставщиков: \d+/);
+  assert.match(report, /<\/blockquote>/);
 });
 
 test('formatInvoiceMessage wraps multiple price comparisons in expandable blockquote', () => {

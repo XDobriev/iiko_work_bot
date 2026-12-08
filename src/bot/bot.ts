@@ -3,18 +3,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config, backupAdminId } from '../config.js';
 import { getDatabase } from '../db/database.js';
+import { invoiceVersion } from '../db/invoices.repo.js';
 import { DailyBackup } from '../db/backup.js';
 import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
-import { formatDailyStats, escapeHtml } from './formatter.js';
+import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
+import { clampTelegramHtml, formatDailyStats, escapeHtml } from './formatter.js';
 import { ModelUsageStat } from '../types/index.js';
 import {
   createEditKeyboard,
   createInvoiceKeyboard,
+  createIikoReviewKeyboard,
+  createPhotoKeyboard,
   downloadTelegramFile,
   editAppliedText,
   editPromptText,
+  privateWebAppUrl,
   renderSyncOutcome,
-  updateTelegramInvoiceCard
+  updateTelegramInvoiceCard,
+  withEditableBlock
 } from './invoice-card.js';
 import {
   checkConfiguredModels,
@@ -60,14 +66,76 @@ async function safeAction(
   }
 }
 
-/** Invoice a chat message edits: active edit session, else the replied-to card. */
+/** Invoice a chat message edits: the replied-to card or the current chat's edit session. */
 function resolveEditTarget(workflow: InvoiceWorkflow, ctx: Context): number | null {
   const reply = ctx.message?.reply_to_message;
   return workflow.resolveEditTarget({
     userId: ctx.from?.id || 0,
     chatId: ctx.chat?.id || 0,
-    replyTo: reply ? { messageId: reply.message_id, text: reply.text || reply.caption } : undefined
+    replyTo: reply ? {
+      messageId: reply.message_id,
+      text: reply.from?.id === ctx.me.id ? reply.text || reply.caption : undefined
+    } : undefined
   });
+}
+
+async function openSavedInvoice(ctx: Context, workflow: InvoiceWorkflow, number: string): Promise<void> {
+  const invoiceId = /^\d+$/.test(number) ? Number(number) : NaN;
+  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1) {
+    await ctx.reply('Укажите номер накладной, например /invoice 42.');
+    return;
+  }
+
+  const card = workflow.getInvoiceCard(invoiceId);
+  const chat = ctx.chat;
+  if (!card || !chat) {
+    await ctx.reply('Накладная в этом чате не найдена.');
+    return;
+  }
+  const invoice = card.domain.invoice;
+  const sameChat = invoice.telegram_chat_id === chat.id;
+  const unbound = !invoice.telegram_chat_id && chat.type === 'private'
+    && (!invoice.telegram_user_id || invoice.telegram_user_id === ctx.from?.id);
+  if (!sameChat && !unbound) {
+    await ctx.reply('Накладная в этом чате не найдена.');
+    return;
+  }
+
+  if (workflow.isSyncInProgress(invoiceId)) {
+    await ctx.reply('Накладная отправляется в iiko. Дождитесь результата.');
+    return;
+  }
+  if (invoice.status === 'rejected' || invoice.status === 'synced') {
+    const status = invoice.status === 'rejected'
+      ? '❌ <b>Отклонена</b>'
+      : `✅ <b>Документ в iiko:</b> ${escapeHtml(invoice.iiko_document_id || 'создан')}`;
+    await ctx.reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
+      parse_mode: 'HTML', reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto)
+    });
+    return;
+  }
+
+  const needsReview = invoice.status === 'needs_review';
+  const review = needsReview
+    ? renderSyncOutcome(card.cardText, { success: false, requiresReview: true, documentNumber: invoice.iiko_document_id || undefined })
+    : undefined;
+  const message = await ctx.reply(review?.cardText || card.cardText, {
+    parse_mode: 'HTML',
+    reply_markup: needsReview
+      ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto) : undefined)
+      : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chat.id), workflow.canUndo(invoiceId),
+        invoiceVersion(invoice.raw_json))
+  });
+  workflow.updateInvoiceTelegramMessage(invoiceId, chat.id, message.message_id);
+  const latest = workflow.getInvoiceCard(invoiceId);
+  if (latest?.domain.invoice.raw_json !== invoice.raw_json) {
+    await updateTelegramInvoiceCard(ctx, workflow, invoiceId);
+  }
+  if (invoice.card_message_id && invoice.card_message_id !== message.message_id) {
+    await ctx.api.editMessageReplyMarkup(chat.id, invoice.card_message_id, {
+      reply_markup: new InlineKeyboard()
+    }).catch(() => {});
+  }
 }
 
 // --- Callback action handlers ---
@@ -79,7 +147,8 @@ async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId
     return;
   }
 
-  const keyboard = createInvoiceKeyboard(invoiceId, !!res.hasPhoto, undefined, workflow.canUndo(invoiceId));
+  const keyboard = createInvoiceKeyboard(invoiceId, !!res.hasPhoto, privateWebAppUrl(ctx.chat?.id),
+    workflow.canUndo(invoiceId), workflow.getInvoiceVersion(invoiceId) || undefined);
   try {
     await ctx.editMessageText(res.cardText, {
       parse_mode: 'HTML',
@@ -94,83 +163,105 @@ async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId
 
 async function handleViewPhoto(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
   const localPath = workflow.getPhotoPath(invoiceId);
-  if (localPath) {
-    await ctx.replyWithPhoto(new InputFile(localPath), {
-      caption: `🖼 <b>Оригинал фото к накладной #${invoiceId}</b>`,
-      parse_mode: 'HTML'
-    });
-    await ctx.answerCallbackQuery();
+  const fileId = workflow.getInvoiceCard(invoiceId)?.domain.invoice.photo_file_id;
+  if (!localPath && !fileId) {
+    await ctx.answerCallbackQuery({ text: 'Фото для этой накладной не найдено' });
     return;
   }
 
-  const card = workflow.getInvoiceCard(invoiceId);
-  if (card?.domain.invoice.photo_file_id) {
-    await ctx.replyWithPhoto(card.domain.invoice.photo_file_id, {
-      caption: `🖼 <b>Оригинал фото к накладной #${invoiceId}</b>`,
-      parse_mode: 'HTML'
-    });
-    await ctx.answerCallbackQuery();
-    return;
+  await ctx.answerCallbackQuery().catch(() => {});
+  const options = { caption: `🖼 <b>Оригинал фото к накладной #${invoiceId}</b>`, parse_mode: 'HTML' as const };
+  const candidates = [localPath ? new InputFile(localPath) : null, fileId];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      await ctx.replyWithPhoto(candidate, options);
+      return;
+    } catch (err) {
+      console.warn(`[Bot] Не удалось показать фото накладной #${invoiceId}:`, err);
+    }
   }
 
-  await ctx.answerCallbackQuery({ text: 'Фото для этой накладной не найдено' });
+  await ctx.reply(`Не удалось открыть оригинал накладной #${invoiceId}. Попробуйте ещё раз позже.`);
 }
 
 async function handleConfirm(
   ctx: Context,
   workflow: InvoiceWorkflow,
-  invoiceId: number
+  invoiceId: number,
+  expectedVersion?: string
 ): Promise<void> {
-  workflow.deleteEditSession(ctx.from?.id || 0);
-
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card) {
     await ctx.answerCallbackQuery({ text: 'Накладная не найдена' });
     return;
   }
 
-  await ctx.answerCallbackQuery({ text: 'Отправляю в iiko...' });
-  try {
-    await ctx.editMessageReplyMarkup({
-      reply_markup: new InlineKeyboard().text('⏳ Создаю документ в iikoWeb...', `busy:${invoiceId}`)
-    });
-  } catch {}
+  const { status, raw_json } = card.domain.invoice;
+  if ((status === 'pending' || status === 'confirmed') && expectedVersion !== invoiceVersion(raw_json)) {
+    await ctx.answerCallbackQuery({ text: 'Накладная изменилась. Сверьте актуальную карточку и подтвердите ещё раз.' });
+    if (!await updateTelegramInvoiceCard(ctx, workflow, invoiceId)) await openSavedInvoice(ctx, workflow, String(invoiceId));
+    return;
+  }
 
-  const result = await workflow.confirmAndSync(invoiceId);
-  const view = renderSyncOutcome(card.cardText, result);
+  const [result] = await Promise.all([
+    workflow.confirmAndSync(invoiceId),
+    showSyncProgress(ctx, invoiceId)
+  ]);
+  if (result.success || result.partial || result.alreadySynced || result.rejected || result.requiresReview) {
+    finishInvoiceSession(ctx, workflow, invoiceId);
+  }
+  const view = renderSyncOutcome(workflow.getInvoiceCard(invoiceId)?.cardText || card.cardText, result);
   await safeReact(ctx, view.react);
 
   if (view.cardText) {
+    const replyMarkup = view.reviewButton && result.reviewToken
+      ? createIikoReviewKeyboard(invoiceId, result.reviewToken, card.hasPhoto)
+      : createPhotoKeyboard(invoiceId, card.hasPhoto);
     try {
-      await ctx.editMessageText(view.cardText, { parse_mode: 'HTML', reply_markup: undefined });
+      await ctx.editMessageText(view.cardText, { parse_mode: 'HTML', reply_markup: replyMarkup });
     } catch {
       // The card could not be edited (too old or deleted): send the same result as a new message
       try {
-        await ctx.reply(view.cardText, { parse_mode: 'HTML' });
+        await ctx.reply(view.cardText, { parse_mode: 'HTML', reply_markup: replyMarkup });
       } catch {
+        if (view.reviewButton) {
+          await ctx.reply('Проверьте наличие черновика в iikoWeb. Возобновить отправку можно только после проверки.', {
+            reply_markup: replyMarkup
+          });
+          return;
+        }
         const doc = result.documentNumber || result.documentNumbers?.kitchen || '—';
         const status = result.success
           ? `✅ <b>Накладная #${invoiceId} создана в iiko.</b>`
           : `⚠️ <b>Накладная #${invoiceId} частично создана в iiko.</b>`;
         await ctx.reply(`${status}\nНомер накладной: <code>${escapeHtml(doc)}</code>`, {
-          parse_mode: 'HTML'
+          parse_mode: 'HTML', reply_markup: replyMarkup
         });
       }
     }
   } else if (!view.leaveMarkup) {
-    const fresh = view.keepButtons ? workflow.getInvoiceCard(invoiceId) : null;
-    try {
+    if (view.keepButtons) {
+      if (!await updateTelegramInvoiceCard(ctx, workflow, invoiceId)) {
+        await openSavedInvoice(ctx, workflow, String(invoiceId)).catch(() => {});
+      }
+    } else {
       await ctx.editMessageReplyMarkup({
-        reply_markup: view.keepButtons
-          ? createInvoiceKeyboard(invoiceId, fresh ? fresh.hasPhoto : true, undefined, workflow.canUndo(invoiceId))
-          : undefined
-      });
-    } catch {}
+        reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto) || new InlineKeyboard()
+      }).catch(() => {});
+    }
   }
 
   if (view.reply) {
     await ctx.reply(view.reply, { parse_mode: 'HTML' });
   }
+}
+
+async function showSyncProgress(ctx: Context, invoiceId: number): Promise<void> {
+  await ctx.answerCallbackQuery({ text: 'Проверяю накладную перед отправкой...' }).catch(() => {});
+  await ctx.editMessageReplyMarkup({
+    reply_markup: new InlineKeyboard().text('⏳ Отправляю в iikoWeb...', `busy:${invoiceId}`)
+  }).catch(() => {});
 }
 
 async function handleReject(
@@ -185,20 +276,41 @@ async function handleReject(
     return;
   }
 
-  const userId = ctx.from?.id || 0;
-  workflow.deleteEditSession(userId);
+  finishInvoiceSession(ctx, workflow, invoiceId);
   await safeReact(ctx, '🗑');
   await ctx.answerCallbackQuery({ text: 'Накладная отклонена' });
 
   const baseText = card ? card.cardText : (ctx.callbackQuery?.message?.text ? escapeHtml(ctx.callbackQuery.message.text) : '');
+  const replyMarkup = createPhotoKeyboard(invoiceId, card?.hasPhoto);
   try {
-    await ctx.editMessageText(`${baseText}\n\n❌ <b>Накладная отклонена.</b>`, {
+    await ctx.editMessageText(`${clampTelegramHtml(baseText, 3500)}\n\n❌ <b>Накладная отклонена.</b>`, {
       parse_mode: 'HTML',
-      reply_markup: undefined
+      reply_markup: replyMarkup
     });
   } catch {
-    await ctx.reply(`❌ <b>Накладная #${invoiceId} отклонена.</b>`, { parse_mode: 'HTML' });
+    await ctx.reply(`❌ <b>Накладная #${invoiceId} отклонена.</b>`, { parse_mode: 'HTML', reply_markup: replyMarkup });
   }
+}
+
+async function handleIikoReview(ctx: Context, bot: Bot, workflow: InvoiceWorkflow, invoiceId: number, token?: string): Promise<void> {
+  if (!token || !workflow.allowIikoRetry(invoiceId, token)) {
+    await ctx.answerCallbackQuery({ text: 'Эта проверка устарела. Откройте актуальную карточку.' });
+    return;
+  }
+  await ctx.answerCallbackQuery({ text: 'Повтор разрешён. Нажмите «Создать в iiko», чтобы отправить накладную.' });
+  if (!await updateTelegramInvoiceCard(bot, workflow, invoiceId)) await openSavedInvoice(ctx, workflow, String(invoiceId));
+}
+
+async function requestIikoDocumentNumber(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, token: string) {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (invoice?.status !== 'needs_review' || token !== invoice.iiko_attempt_token || workflow.isSyncInProgress(invoiceId)) {
+    await ctx.answerCallbackQuery({ text: 'Эта проверка устарела. Откройте актуальную карточку.' });
+    return;
+  }
+  await ctx.answerCallbackQuery();
+  return ctx.reply(`Ответьте на это сообщение номером черновика из iikoWeb для накладной #${invoiceId}.`, {
+    reply_markup: { force_reply: true, input_field_placeholder: invoice.iiko_document_id || 'Номер черновика' }
+  });
 }
 
 async function handleUndo(
@@ -226,11 +338,11 @@ async function handleUndo(
   if (clickedMsgId && cardMsgId && clickedMsgId !== cardMsgId && res.editableText) {
     try {
       await ctx.editMessageText(
-        `↩️ <b>Правка отменена!</b> Карточка накладной #${invoiceId} возвращена к предыдущему состоянию.\n\n` +
-        `Текущий состав:\n<pre><code>${escapeHtml(res.editableText)}</code></pre>`,
+        withEditableBlock(`↩️ <b>Правка отменена!</b> Накладная #${invoiceId} возвращена к предыдущему состоянию.`,
+          res.editableText, 'Текущий состав'),
         {
           parse_mode: 'HTML',
-          reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
+          reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
         }
       );
     } catch {}
@@ -250,11 +362,16 @@ async function handleEditStart(
     return;
   }
 
+  if (['rejected', 'synced', 'needs_review'].includes(card.domain.invoice.status)) {
+    await ctx.answerCallbackQuery({ text: 'Редактирование этой накладной недоступно.' });
+    return;
+  }
+
   const promptMsg = await ctx.reply(
     editPromptText(invoiceId, card.editableText),
     {
       parse_mode: 'HTML',
-      reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
+      reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
     }
   );
 
@@ -272,7 +389,7 @@ async function handleEditStart(
   await ctx.answerCallbackQuery({ text: 'Режим редактирования открыт' });
 }
 
-async function handleDeletePicker(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
+async function handleDeletePicker(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, notice?: string): Promise<void> {
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card || card.domain.data.items.length === 0) {
     await ctx.answerCallbackQuery({ text: 'В накладной нет строк для удаления' });
@@ -280,8 +397,9 @@ async function handleDeletePicker(ctx: Context, workflow: InvoiceWorkflow, invoi
   }
 
   const kb = new InlineKeyboard();
+  const version = invoiceVersion(card.domain.invoice.raw_json);
   card.domain.data.items.forEach((item, idx) => {
-    kb.text(`🗑 #${idx + 1} ${item.name.slice(0, 16)} (${item.qty} * ${item.price})`, `del_item:${invoiceId}:${idx}`).row();
+    kb.text(`🗑 #${idx + 1} ${item.name.slice(0, 16)} (${item.qty} * ${item.price})`, `del_item:${invoiceId}:${idx}:${version}`).row();
   });
   kb.text('🔙 Назад', `edit_refresh:${invoiceId}`);
 
@@ -291,7 +409,7 @@ async function handleDeletePicker(ctx: Context, workflow: InvoiceWorkflow, invoi
       reply_markup: kb
     });
   } catch {}
-  await ctx.answerCallbackQuery();
+  await ctx.answerCallbackQuery(notice ? { text: notice } : undefined);
 }
 
 async function handleDeleteItem(
@@ -299,8 +417,18 @@ async function handleDeleteItem(
   workflow: InvoiceWorkflow,
   invoiceId: number,
   itemIdx: number,
-  bot?: Bot
+  version: string | undefined,
+  bot: Bot
 ): Promise<void> {
+  const card = workflow.getInvoiceCard(invoiceId);
+  if (!card) {
+    await ctx.answerCallbackQuery({ text: 'Накладная не найдена' });
+    return;
+  }
+  if (version !== invoiceVersion(card.domain.invoice.raw_json)) {
+    await handleDeletePicker(ctx, workflow, invoiceId, 'Список устарел. Выберите строку в обновлённом списке.');
+    return;
+  }
   const res = workflow.deleteItem(invoiceId, itemIdx);
   if (!res.success || !res.removedItem || !res.editableText) {
     await ctx.answerCallbackQuery({ text: res.error || 'Ошибка удаления позиции' });
@@ -308,32 +436,19 @@ async function handleDeleteItem(
   }
 
   // Update main card message in-place
-  if (bot) {
-    await updateTelegramInvoiceCard(bot, workflow, invoiceId, res.cardText, !!res.hasPhoto);
-  } else {
-    const userId = ctx.from?.id || 0;
-    const session = workflow.getEditSession(userId);
-    if (session?.cardMessageId && session?.chatId && res.cardText) {
-      try {
-        await ctx.api.editMessageText(session.chatId, session.cardMessageId, res.cardText, {
-          parse_mode: 'HTML',
-          reply_markup: createInvoiceKeyboard(invoiceId, !!res.hasPhoto, undefined, workflow.canUndo(invoiceId))
-        });
-      } catch {}
-    }
-  }
+  await updateTelegramInvoiceCard(bot, workflow, invoiceId, res.cardText, !!res.hasPhoto);
 
   try {
     await ctx.editMessageText(
-      `🗑 Позиция <b>«${escapeHtml(res.removedItem.name)}»</b> удалена.\n\n` +
-      `Текущий состав накладной:\n<pre><code>${escapeHtml(res.editableText)}</code></pre>`,
+      withEditableBlock(`🗑 Позиция <b>«${escapeHtml(res.removedItem.name)}»</b> удалена.`,
+        res.editableText, 'Текущий состав накладной'),
       {
         parse_mode: 'HTML',
-        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
+        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
       }
     );
   } catch {}
-  await ctx.answerCallbackQuery({ text: `Удалено: ${res.removedItem.name}` });
+  await ctx.answerCallbackQuery({ text: 'Позиция удалена' });
 }
 
 async function handleEditRefresh(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
@@ -348,16 +463,23 @@ async function handleEditRefresh(ctx: Context, workflow: InvoiceWorkflow, invoic
       editPromptText(invoiceId, card.editableText, false),
       {
         parse_mode: 'HTML',
-        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
+        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
       }
     );
   } catch {}
   await ctx.answerCallbackQuery();
 }
 
-async function handleFinishEdit(ctx: Context, workflow: InvoiceWorkflow): Promise<void> {
+function finishInvoiceSession(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): void {
   const userId = ctx.from?.id || 0;
-  workflow.deleteEditSession(userId);
+  const session = workflow.getEditSession(userId);
+  if (session?.invoiceId === invoiceId && session.chatId === ctx.chat?.id) {
+    workflow.deleteEditSession(userId);
+  }
+}
+
+async function handleFinishEdit(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
+  finishInvoiceSession(ctx, workflow, invoiceId);
   try {
     await ctx.editMessageText(
       `✅ <b>Редактирование завершено.</b> Карточка накладной обновлена выше и готова к созданию в iiko.`,
@@ -497,20 +619,41 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       const keyboard = createInvoiceKeyboard(
         result.invoiceId,
         result.hasPhoto,
-        undefined,
-        workflow.canUndo(result.invoiceId)
+        privateWebAppUrl(task.chatId),
+        workflow.canUndo(result.invoiceId),
+        result.version
       );
-      const userId = task.userId || 0;
-      workflow.deleteEditSession(userId);
-
       await safeBotReact(bot, task.chatId, task.messageId, '⚡');
       const sentMsg = await bot.api.sendMessage(task.chatId, result.cardText, {
         parse_mode: 'HTML',
         reply_markup: keyboard
       });
       workflow.updateInvoiceTelegramMessage(result.invoiceId, task.chatId, sentMsg.message_id);
+      if (result.version && result.version !== workflow.getInvoiceVersion(result.invoiceId)) {
+        await updateTelegramInvoiceCard(bot, workflow, result.invoiceId);
+      }
     }
   });
+
+  const activeInputs = new Set<string>();
+  async function receiveOnce(ctx: Context, processMessage: () => Promise<void>): Promise<void> {
+    const chatId = ctx.chat?.id;
+    const messageId = ctx.message?.message_id;
+    if (!chatId || !messageId) return processMessage();
+    const key = `${chatId}:${messageId}`;
+    if (activeInputs.has(key)) return;
+    activeInputs.add(key);
+    try {
+      const saved = workflow.findInvoiceByTelegramInput(chatId, messageId);
+      if (saved) {
+        if (!saved.card_message_id) await openSavedInvoice(ctx, workflow, String(saved.id));
+        return;
+      }
+      await processMessage();
+    } finally {
+      activeInputs.delete(key);
+    }
+  }
 
   // Access control middleware
   bot.use(async (ctx, next) => {
@@ -549,16 +692,23 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       '1. Отправь фото накладной или голосовое сообщение с продиктованным заказом.\n' +
       '2. Нейросеть распознает наименования, цены, количества и склад.\n' +
       '3. Бот сверит цены с предыдущими закупками из базы данных и предупредит о подорожании или дубликатах.\n' +
-      '4. Нажми кнопку <b>[✅ Создать в iiko]</b> для проведения документа.\n\n' +
+      '4. Проверь накладную и нажми <b>«✅ Создать в iiko»</b>. Бот создаст черновик, который можно провести в iikoWeb.\n\n' +
       '<b>Команды:</b>\n' +
       '/today — сводка расходов за сегодня\n' +
       '/history — последние 10 накладных\n' +
+      '/invoice 42 — открыть накладную по номеру\n' +
       '/export — выгрузить CSV файл для бухгалтера\n' +
       '/models — статус и проверка моделей Gemini\n' +
       '/app — Telegram Mini App редактор накладных\n' +
       '/help — справка по возможностям',
       { parse_mode: 'HTML' }
     );
+  });
+
+  bot.command('invoice', ctx => openSavedInvoice(ctx, workflow, ctx.match.trim()));
+  bot.hears(/^\/invoice_(\d+)(?:@(\w+))?$/i, async (ctx, next) => {
+    if (ctx.match[2] && ctx.match[2].toLowerCase() !== ctx.me.username.toLowerCase()) return next();
+    await openSavedInvoice(ctx, workflow, ctx.match[1]);
   });
 
   // /help command
@@ -592,7 +742,15 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
   // /app or /webapp command
   bot.command(['app', 'webapp'], async (ctx) => {
-    const webappUrl = config.webapp.url;
+    if (!config.webapp.enabled) {
+      await ctx.reply('Редактор Mini App отключён. Правки можно отправить в чат с ботом.');
+      return;
+    }
+    if (ctx.chat.type !== 'private') {
+      await ctx.reply('Откройте /app в личном чате с ботом. Здесь можно править накладную текстом или голосом.');
+      return;
+    }
+    const webappUrl = privateWebAppUrl(ctx.chat.id);
     if (webappUrl && webappUrl.startsWith('https://')) {
       const kb = new InlineKeyboard().webApp('📱 Открыть редактор накладных', webappUrl);
       await ctx.reply(
@@ -647,10 +805,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       let statusIcon = '⏳';
       if (inv.status === 'synced') statusIcon = '✅';
       else if (inv.status === 'rejected') statusIcon = '❌';
+      else if (inv.status === 'needs_review') statusIcon = '⚠️';
 
       const docInfo = inv.iiko_document_id ? ` (iiko #${escapeHtml(inv.iiko_document_id)})` : '';
       lines.push(
-        `${statusIcon} <b>#${inv.id}</b> | ${escapeHtml(inv.date)} | <b>${escapeHtml(inv.supplier)}</b> | ${Math.round(inv.total_calculated)} ₽${docInfo}`
+        `${statusIcon} <b>#${inv.id}</b> | ${escapeHtml(inv.date)} | <b>${escapeHtml(inv.supplier)}</b> | ${inv.total_calculated.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽${docInfo}`
       );
     }
 
@@ -662,10 +821,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     const csvContent = reports.exportCsv(200);
     const bom = '\uFEFF';
     const buffer = Buffer.from(bom + csvContent, 'utf-8');
-    const today = new Date().toISOString().slice(0, 10);
+    const today = invoiceDateInMoscow();
 
     await ctx.replyWithDocument(new InputFile(buffer, `invoices_${today}.csv`), {
-      caption: `📁 <b>Выгрузка накладных для Excel/1C</b> (до 200 записей).`,
+      caption: '📁 <b>Выгрузка накладных для Excel/1С</b> (позиции из 200 последних накладных).',
       parse_mode: 'HTML'
     });
   });
@@ -689,7 +848,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
   });
 
   // Photo handler with sequential queue
-  bot.on('message:photo', async (ctx) => {
+  bot.on('message:photo', ctx => receiveOnce(ctx, async () => {
     await safeReact(ctx, '👀');
     await safeAction(ctx, 'upload_photo');
 
@@ -697,10 +856,14 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       const photo = ctx.message.photo[ctx.message.photo.length - 1];
       const photoBuffer = await downloadTelegramFile(ctx.api, photo.file_id, 'фото');
       console.log(`[Photo] Получено фото от @${ctx.from?.username || ctx.from?.id}: ${photo.file_id}, размер: ${(photoBuffer.length / 1024).toFixed(1)} КБ`);
+      const userId = ctx.from?.id;
+      if (userId && workflow.getEditSession(userId)?.chatId === ctx.chat.id) {
+        workflow.deleteEditSession(userId);
+      }
 
       await invoiceQueue.enqueuePhoto({
         chatId: ctx.chat.id,
-        userId: ctx.from?.id,
+        userId,
         messageId: ctx.message.message_id,
         photoBuffer,
         photoFileId: photo.file_id,
@@ -713,10 +876,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       console.error('Ошибка добавления фото в очередь:', err);
       await ctx.reply(`❌ <b>Ошибка:</b> ${escapeHtml(err.message || String(err))}`, { parse_mode: 'HTML' });
     }
-  });
+  }));
 
   // Voice handler
-  bot.on('message:voice', async (ctx) => {
+  bot.on('message:voice', ctx => receiveOnce(ctx, async () => {
     const editInvoiceId = resolveEditTarget(workflow, ctx);
 
     if (editInvoiceId) {
@@ -731,7 +894,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
         const audioBuf = await downloadTelegramFile(ctx.api, ctx.message.voice.file_id, 'аудио');
         const res = await workflow.applyVoiceEdit(editInvoiceId, audioBuf, 'audio/ogg');
 
-        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id);
+        await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
 
         if (!res.success || !res.editableText) {
           await ctx.reply(
@@ -739,21 +902,21 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
             `<i>Попробуйте наговорить ещё раз или отправьте текстовую команду (например: <code>1: 15 * 600</code>).</i>`,
             {
               parse_mode: 'HTML',
-              reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId))
+              reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId), privateWebAppUrl(ctx.chat?.id))
             }
           );
           return;
         }
 
         // Update real card using domain.invoice.card_message_id
-        await updateTelegramInvoiceCard(bot, workflow, editInvoiceId, res.cardText, !!res.hasPhoto);
+        const cardUpdated = await updateTelegramInvoiceCard(bot, workflow, editInvoiceId, res.cardText, !!res.hasPhoto);
 
         await safeReact(ctx, '⚡');
         await ctx.reply(
-          editAppliedText(editInvoiceId, res.message, res.editableText),
+          editAppliedText(editInvoiceId, res.message, res.editableText, cardUpdated),
           {
             parse_mode: 'HTML',
-            reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId))
+            reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId), privateWebAppUrl(ctx.chat?.id))
           }
         );
         return;
@@ -794,9 +957,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       console.error('Ошибка постановки голоса в очередь:', err);
       await ctx.reply(`❌ <b>Ошибка:</b> ${escapeHtml(err.message || String(err))}`, { parse_mode: 'HTML' });
     }
-  });
+  }));
 
   const inFlightCallbacks = new Set<string>();
+  const reviewReplies = new Map<number, { invoiceId: number; token: string; chatId: number; promptId: number }>();
 
   // Callback query dispatcher
   bot.on('callback_query:data', async (ctx) => {
@@ -808,7 +972,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       return handleModelsOverviewCallback(ctx, reports);
     }
 
-    const [action, idStr, extra] = data.split(':');
+    const [action, idStr, extra, version] = data.split(':');
     const invoiceId = parseInt(idStr, 10);
 
     if (action === 'busy') {
@@ -843,7 +1007,16 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
         case 'undo':
           return await handleUndo(ctx, workflow, invoiceId, bot);
         case 'confirm':
-          return await handleConfirm(ctx, workflow, invoiceId);
+          return await handleConfirm(ctx, workflow, invoiceId, extra);
+        case 'retry_reviewed':
+          return await handleIikoReview(ctx, bot, workflow, invoiceId, extra);
+        case 'review_found': {
+          const prompt = await requestIikoDocumentNumber(ctx, workflow, invoiceId, extra || '');
+          if (prompt && ctx.chat) {
+            reviewReplies.set(ctx.from.id, { invoiceId, token: extra, chatId: ctx.chat.id, promptId: prompt.message_id });
+          }
+          return;
+        }
         case 'reject':
           return await handleReject(ctx, workflow, invoiceId);
         case 'edit':
@@ -852,12 +1025,12 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
           return await handleDeletePicker(ctx, workflow, invoiceId);
         case 'del_item': {
           const itemIdx = parseInt(extra, 10);
-          return await handleDeleteItem(ctx, workflow, invoiceId, itemIdx, bot);
+          return await handleDeleteItem(ctx, workflow, invoiceId, itemIdx, version, bot);
         }
         case 'edit_refresh':
           return await handleEditRefresh(ctx, workflow, invoiceId);
         case 'finish_edit':
-          return await handleFinishEdit(ctx, workflow);
+          return await handleFinishEdit(ctx, workflow, invoiceId);
         default:
           await ctx.answerCallbackQuery({ text: 'Неизвестная команда' });
       }
@@ -868,6 +1041,23 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
   // Text message handler for active edit sessions or direct replies
   bot.on('message:text', async (ctx, next) => {
+    const pendingReview = reviewReplies.get(ctx.from.id);
+    if (pendingReview?.chatId === ctx.chat.id && ctx.message.reply_to_message?.message_id === pendingReview.promptId) {
+      const number = ctx.message.text.trim().replace(/^№\s*/, '');
+      if (!number || number.length > 64 || /[\x00-\x1f]/.test(number)
+        || !workflow.confirmIikoDraftFound(pendingReview.invoiceId, pendingReview.token, number)) {
+        await ctx.reply('Не удалось записать номер. Сверьте его с iikoWeb и проверьте статус в актуальной карточке.');
+        return;
+      }
+      reviewReplies.delete(ctx.from.id);
+      const previousCard = workflow.getInvoiceCard(pendingReview.invoiceId)?.domain.invoice.card_message_id;
+      if (previousCard) {
+        await ctx.api.editMessageReplyMarkup(ctx.chat.id, previousCard, { reply_markup: new InlineKeyboard() }).catch(() => {});
+      }
+      await openSavedInvoice(ctx, workflow, String(pendingReview.invoiceId));
+      return;
+    }
+
     if (ctx.message.text.startsWith('/')) {
       return next();
     }
@@ -884,7 +1074,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
 
       if (isEditCommand) {
         await ctx.reply(
-          '⚠️ Сессия редактирования не найдена или была сброшена после перезапуска бота.\n' +
+          '⚠️ В этом чате не выбрана накладная для редактирования.\n' +
           'Пожалуйста, нажмите кнопку <b>«🎙 Наговорить / Написать правку»</b> под карточкой накладной или ответьте (Reply) на карточку накладной.',
           { parse_mode: 'HTML' }
         );
@@ -902,20 +1092,20 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
         `⚠️ <b>Не удалось применить правку:</b>\n\n${escapeHtml(res.message)}`,
         {
           parse_mode: 'HTML',
-          reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
+          reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
         }
       );
       return;
     }
 
     // Update real card using domain.invoice.card_message_id
-    await updateTelegramInvoiceCard(bot, workflow, invoiceId, res.cardText, !!res.hasPhoto);
+    const cardUpdated = await updateTelegramInvoiceCard(bot, workflow, invoiceId, res.cardText, !!res.hasPhoto);
 
     await ctx.reply(
-      editAppliedText(invoiceId, res.message, res.editableText),
+      editAppliedText(invoiceId, res.message, res.editableText, cardUpdated),
       {
         parse_mode: 'HTML',
-        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId))
+        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
       }
     );
   });

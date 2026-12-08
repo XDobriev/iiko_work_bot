@@ -1,5 +1,7 @@
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { classifyItemWarehouse, isHouseholdItemName, normalizeClassifierText } from './warehouse-classifier.js';
+import { invoiceDateInMoscow, normalizeInvoiceDate } from './invoice-date.js';
+import { roundMoney } from './invoice-rules.js';
 
 export interface ParseEditResult {
   success: boolean;
@@ -7,6 +9,8 @@ export interface ParseEditResult {
   message: string;
   isDeterministicError?: boolean;
 }
+
+const dateCommand = /^дата\s*[:\-–]\s*(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})$/i;
 
 /**
  * Safely evaluates math expressions like "4*6.5", "1250/5", "10+2.5", "3*0.38"
@@ -112,7 +116,7 @@ export function evaluateMath(raw: string): number | null {
   try {
     const val = parseExpression();
     if (pos !== tokens.length) return null;
-    return isNaN(val) || !isFinite(val) ? null : Math.round(val * 1000) / 1000;
+    return Number.isFinite(val) ? Number(val.toPrecision(15)) : null;
   } catch {
     return null;
   }
@@ -138,7 +142,7 @@ export function parseQuantityAndUnit(raw: string): { qty: number; unit?: string 
     const mathVal = evaluateMath(gramMatch[1]);
     if (mathVal !== null && mathVal > 0) {
       // Auto-convert grams to kg
-      return { qty: Math.round((mathVal / 1000) * 1000) / 1000, unit: 'кг' };
+      return { qty: mathVal / 1000, unit: 'кг' };
     }
   }
 
@@ -157,7 +161,7 @@ export function parseQuantityAndUnit(raw: string): { qty: number; unit?: string 
         else if (unit.startsWith('л') || unit === 'l') unit = 'л';
         else if (unit.startsWith('ящ')) unit = 'ящ';
         else if (unit.startsWith('г') || unit === 'g') {
-          return { qty: Math.round((mathVal / 1000) * 1000) / 1000, unit: 'кг' };
+          return { qty: mathVal / 1000, unit: 'кг' };
         }
       }
       return { qty: mathVal, unit };
@@ -200,18 +204,43 @@ export function extractNameAndWarehouse(
 export function formatEditableInvoice(data: InvoiceData): string {
   const lines: string[] = [];
   lines.push(`Поставщик: ${data.supplier || 'Не указан'}`);
-  lines.push(`Дата: ${data.date || new Date().toISOString().slice(0, 10)}`);
+  lines.push(`Дата: ${data.date || invoiceDateInMoscow()}`);
   lines.push(`Склад: ${data.warehouse === 'household' ? 'Хоз' : 'Кухня'}`);
 
   data.items.forEach((item, index) => {
     const unitStr = item.unit ? ` ${item.unit}` : '';
-    const whTag = (item.warehouse && item.warehouse !== data.warehouse)
+    const automaticWarehouse = classifyItemWarehouse(item.name, undefined, data.warehouse);
+    const whTag = (item.warehouse && item.warehouse !== automaticWarehouse)
       ? ` [${item.warehouse === 'household' ? 'хоз' : 'кухня'}]`
       : '';
     lines.push(`${index + 1}. ${item.name}${whTag}: ${item.qty}${unitStr} * ${item.price}`);
   });
 
   return lines.join('\n');
+}
+
+function updateItemName(item: InvoiceItem, rawName: string): void {
+  const { name, warehouse } = extractNameAndWarehouse(rawName);
+  if (name !== item.name) {
+    item.name = name;
+    delete item.iiko_product_name;
+    delete item.iiko_product_id;
+    delete item.iikoMapping;
+    if (warehouse) item.warehouse = warehouse;
+  } else if (warehouse && name !== rawName.trim()) {
+    item.warehouse = warehouse;
+  }
+}
+
+function parseTemplateQuantity(raw: string, previousUnit?: string): ReturnType<typeof parseQuantityAndUnit> {
+  if (previousUnit && raw.endsWith(` ${previousUnit}`)) {
+    const quantity = raw.slice(0, -previousUnit.length - 1).trim();
+    if (/^(?:\d+[.,]?\d*|[.,]\d+)(?:e[+-]?\d+)?$/i.test(quantity)) {
+      const qty = Number(quantity.replace(',', '.'));
+      if (Number.isFinite(qty)) return { qty, unit: previousUnit };
+    }
+  }
+  return parseQuantityAndUnit(raw);
 }
 
 /**
@@ -226,10 +255,11 @@ export function formatEditableInvoice(data: InvoiceData): string {
 export function splitNameAndQuantity(str: string): { name?: string; qtyStr: string } {
   const trimmed = str.trim();
 
-  // If there's an explicit separator like ':' or '-' or '–'
-  const colonMatch = trimmed.match(/^(.+?)[\s]*[:\-–]\s*([\d(].*)$/);
-  if (colonMatch) {
-    return { name: colonMatch[1].trim(), qtyStr: colonMatch[2].trim() };
+  // The template uses a colon after the entire name. A dash in a bare formula is subtraction.
+  const separated = trimmed.match(/^(.+):\s*([\d(].*)$/)
+    || trimmed.match(/^(.*?\p{L}.*?)\s*[-–]\s*([\d(].*)$/u);
+  if (separated) {
+    return { name: separated[1].trim(), qtyStr: separated[2].trim() };
   }
 
   // If there are words before digits (e.g. "Оливки 1 бан" or "Томаты черри 4*6.5кг" or "Расходники [хоз] 1")
@@ -289,8 +319,11 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
       return { success: true, data: updated, message: `Поставщик изменен на «${updated.supplier}».` };
     }
 
-    const dateMatch = single.match(/^дата\s*[:\-–]\s*([\d.]+)/i);
+    const dateMatch = single.match(dateCommand);
     if (dateMatch) {
+      if (!normalizeInvoiceDate(dateMatch[1])) {
+        return { success: false, isDeterministicError: true, message: `Проверьте дату «${dateMatch[1]}».` };
+      }
       updated.date = dateMatch[1].trim();
       return { success: true, data: updated, message: `Дата изменена на «${updated.date}».` };
     }
@@ -357,7 +390,7 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
 
         if (rawName && parsedQty && totalSum !== null && parsedQty.qty > 0) {
           const { name, warehouse: itemWh } = extractNameAndWarehouse(rawName, updated.warehouse || 'kitchen');
-          const price = Math.round((totalSum / parsedQty.qty) * 100) / 100;
+          const price = totalSum / parsedQty.qty;
           const unit = parsedQty.unit || 'шт';
           updated.items.push({ name, qty: parsedQty.qty, price, sum: totalSum, unit, warehouse: itemWh });
           return {
@@ -378,7 +411,7 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
           const parsedQty = parseQuantityAndUnit(qtyStr);
           if (rawName && parsedQty && parsedQty.qty > 0) {
             const { name, warehouse: itemWh } = extractNameAndWarehouse(rawName, updated.warehouse || 'kitchen');
-            const sum = Math.round(parsedQty.qty * price * 100) / 100;
+            const sum = roundMoney(parsedQty.qty * price);
             const unit = parsedQty.unit || 'шт';
             updated.items.push({ name, qty: parsedQty.qty, price, sum, unit, warehouse: itemWh });
             return {
@@ -400,7 +433,7 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
           const parsedQty = parseQuantityAndUnit(qtyStr);
           if (rawName && parsedQty && parsedQty.qty > 0) {
             const { name, warehouse: itemWh } = extractNameAndWarehouse(rawName, updated.warehouse || 'kitchen');
-            const sum = Math.round(parsedQty.qty * price * 100) / 100;
+            const sum = roundMoney(parsedQty.qty * price);
             const unit = parsedQty.unit || 'шт';
             updated.items.push({ name, qty: parsedQty.qty, price, sum, unit, warehouse: itemWh });
             return {
@@ -445,13 +478,9 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
 
         if (parsedQty && totalSum !== null && parsedQty.qty > 0) {
           if (name && name.length > 1) {
-            const extracted = extractNameAndWarehouse(name);
-            updated.items[idx].name = extracted.name;
-            if (extracted.warehouse) {
-              updated.items[idx].warehouse = extracted.warehouse;
-            }
+            updateItemName(updated.items[idx], name);
           }
-          const price = Math.round((totalSum / parsedQty.qty) * 100) / 100;
+          const price = totalSum / parsedQty.qty;
           updated.items[idx].qty = parsedQty.qty;
           updated.items[idx].price = price;
           updated.items[idx].sum = totalSum;
@@ -480,15 +509,11 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
 
           if (parsedQty && parsedQty.qty > 0) {
             if (name && name.length > 1) {
-              const extracted = extractNameAndWarehouse(name);
-              updated.items[idx].name = extracted.name;
-              if (extracted.warehouse) {
-                updated.items[idx].warehouse = extracted.warehouse;
-              }
+              updateItemName(updated.items[idx], name);
             }
             updated.items[idx].qty = parsedQty.qty;
             updated.items[idx].price = price;
-            updated.items[idx].sum = Math.round(parsedQty.qty * price * 100) / 100;
+            updated.items[idx].sum = roundMoney(parsedQty.qty * price);
             if (parsedQty.unit) {
               updated.items[idx].unit = parsedQty.unit;
             }
@@ -514,15 +539,11 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
 
           if (parsedQty && parsedQty.qty > 0) {
             if (name && name.length > 1) {
-              const extracted = extractNameAndWarehouse(name);
-              updated.items[idx].name = extracted.name;
-              if (extracted.warehouse) {
-                updated.items[idx].warehouse = extracted.warehouse;
-              }
+              updateItemName(updated.items[idx], name);
             }
             updated.items[idx].qty = parsedQty.qty;
             updated.items[idx].price = price;
-            updated.items[idx].sum = Math.round(parsedQty.qty * price * 100) / 100;
+            updated.items[idx].sum = roundMoney(parsedQty.qty * price);
             if (parsedQty.unit) {
               updated.items[idx].unit = parsedQty.unit;
             }
@@ -547,7 +568,7 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
 
   // 2. Full or multi-line text paste
   const newItems: InvoiceItem[] = [];
-  let foundAnyItem = false;
+  const unrecognized: string[] = [];
 
   for (const line of lines) {
     // Check metadata in multi-line paste
@@ -556,8 +577,11 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
       updated.supplier = sMatch[1].trim();
       continue;
     }
-    const dMatch = line.match(/^дата\s*[:\-–]\s*([\d.]+)/i);
+    const dMatch = line.match(dateCommand);
     if (dMatch) {
+      if (!normalizeInvoiceDate(dMatch[1])) {
+        return { success: false, isDeterministicError: true, message: `Проверьте дату «${dMatch[1]}».` };
+      }
       updated.date = dMatch[1].trim();
       continue;
     }
@@ -569,7 +593,9 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     }
 
     // Strip leading index if present (e.g. "1. " or "1) ")
-    const lineWithoutNum = line.replace(/^\d+[\s.:)]+\s*/, '').trim();
+    const numbered = line.match(/^(\d+)[\s.:)]+\s*(.+)$/);
+    const original = numbered ? current.items[Number(numbered[1]) - 1] : undefined;
+    const lineWithoutNum = numbered?.[2] || line;
 
     // Check if line has "= total" syntax: e.g. "Оливки: 1 бан = 180" or "Сыр: 1.2 = 600"
     const equalIdx = lineWithoutNum.lastIndexOf('=');
@@ -577,12 +603,14 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
       const left = lineWithoutNum.slice(0, equalIdx).trim();
       const totalSum = evaluateMath(lineWithoutNum.slice(equalIdx + 1));
       const { name, qtyStr } = splitNameAndQuantity(left);
-      const parsedQty = parseQuantityAndUnit(qtyStr);
+      const parsedQty = parseTemplateQuantity(qtyStr, original?.unit);
 
       if (name && parsedQty && totalSum !== null && parsedQty.qty > 0) {
         const { name: cleanName, warehouse: itemWh } = extractNameAndWarehouse(name, updated.warehouse || 'kitchen');
-        const price = Math.round((totalSum / parsedQty.qty) * 100) / 100;
+        const previous = original?.name === cleanName ? original : undefined;
+        const price = totalSum / parsedQty.qty;
         newItems.push({
+          ...previous,
           name: cleanName,
           qty: parsedQty.qty,
           price,
@@ -590,7 +618,6 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
           unit: parsedQty.unit || 'шт',
           warehouse: itemWh || 'kitchen'
         });
-        foundAnyItem = true;
         continue;
       }
     }
@@ -606,25 +633,34 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
       const price = evaluateMath(right);
       if (price !== null) {
         const { name, qtyStr } = splitNameAndQuantity(left);
-        const parsedQty = parseQuantityAndUnit(qtyStr);
-        if (name && parsedQty && parsedQty.qty > 0) {
+        const parsedQty = parseTemplateQuantity(qtyStr, original?.unit);
+        if (name && parsedQty) {
           const { name: cleanName, warehouse: itemWh } = extractNameAndWarehouse(name, updated.warehouse || 'kitchen');
+          const previous = original?.name === cleanName ? original : undefined;
           newItems.push({
+            ...previous,
             name: cleanName,
             qty: parsedQty.qty,
             price,
-            sum: Math.round(parsedQty.qty * price * 100) / 100,
+            sum: roundMoney(parsedQty.qty * price),
             unit: parsedQty.unit || 'шт',
             warehouse: itemWh || 'kitchen'
           });
-          foundAnyItem = true;
           continue;
         }
       }
     }
+    unrecognized.push(line);
   }
 
-  if (foundAnyItem && newItems.length > 0) {
+  if (unrecognized.length && (newItems.length || unrecognized.some(line => /^\d+[.)]\s/.test(line)))) {
+    return {
+      success: false,
+      isDeterministicError: true,
+      message: `Не удалось разобрать строку «${unrecognized[0].slice(0, 120)}». Исправьте её и отправьте весь список снова.`
+    };
+  }
+  if (newItems.length > 0) {
     updated.items = newItems;
     return {
       success: true,

@@ -9,7 +9,7 @@ import { GeminiAutopilot, AutopilotPlan } from '../src/gemini/model-selection.js
 import { InvoiceQueue } from '../src/bot/invoice-queue.js';
 import { InvoiceWorkflow, ProcessInvoiceResult } from '../src/workflow/invoice-workflow.js';
 import {
-  startWebAppServer,
+  createWebAppRequestHandler,
   validateTelegramInitData,
   extractTelegramInitData
 } from '../src/webapp/server.js';
@@ -17,6 +17,7 @@ import { escapeHtml, clampTelegramHtml, formatInvoiceMessage } from '../src/bot/
 import { evaluateMath } from '../src/workflow/edit-commands.js';
 import { InvoiceData } from '../src/types/index.js';
 import { config } from '../src/config.js';
+import { webAppFetch } from './helpers/webapp-request.js';
 
 // --- Test Helper: Telegram initData Generator ---
 function generateTestInitData(botToken: string, user: { id: number; first_name?: string }, authDate?: number): string {
@@ -101,6 +102,7 @@ test('P1.1: InvoicesRepository updateInvoiceData rolls back on failure without c
     date: '16.11.2026',
     supplier: 'Тест',
     warehouse: 'kitchen',
+    total_written: null,
     items: [{ name: 'Сыр', qty: 2, price: 500, sum: 1000, unit: 'кг' }]
   };
   const { invoiceId } = repo.saveInvoice(data);
@@ -249,6 +251,7 @@ test('P1.4: InvoiceQueue separates recognition errors from presentation delivery
           date: '16.11.2026',
           supplier: 'Тест',
           warehouse: 'kitchen',
+          total_written: null,
           items: [{ name: 'Мясо', qty: 5, price: 500, sum: 2500, unit: 'кг' }]
         },
         comparison: {} as any,
@@ -285,8 +288,8 @@ test('P1.4: InvoiceQueue separates recognition errors from presentation delivery
 
   // Verify: User is informed that invoice 777 was successfully saved
   const successSavedNotice = sentMessages.some(m =>
-    m.includes('Накладная #777 успешно распознана и сохранена') &&
-    m.includes('возникла ошибка при отправке карточки в чат')
+    m.includes('Накладная #777 сохранена') &&
+    m.includes('/invoice 777')
   );
   assert.equal(successSavedNotice, true, 'User must be informed invoice was saved and given command to view');
 });
@@ -321,7 +324,7 @@ test('P1.5: validateTelegramInitData validates HMAC-SHA256 signature correctly',
   assert.match(expiredResult.error || '', /expired/);
 });
 
-test('P1.5: startWebAppServer blocks unauthorized API requests when requireAuth is enabled', async () => {
+test('P1.5: WebApp blocks unauthorized API requests when requireAuth is enabled', async () => {
   const memDb = getDatabase(':memory:');
   const repo = new InvoicesRepository(memDb);
   const workflow = new InvoiceWorkflow({ repo });
@@ -331,63 +334,58 @@ test('P1.5: startWebAppServer blocks unauthorized API requests when requireAuth 
     date: '16.11.2026',
     supplier: 'Тест Поставщик',
     warehouse: 'kitchen',
+    total_written: null,
     items: [{ name: 'Продукт', qty: 1, price: 100, sum: 100, unit: 'шт' }]
   });
 
-  const webapp = startWebAppServer(workflow, 0, {
+  const request = webAppFetch(createWebAppRequestHandler(workflow, {
     requireAuth: true,
     botToken: testToken
-  });
+  }));
 
-  try {
-    const baseUrl = `http://localhost:${webapp.port}`;
+  // 1. Health check is public
+  const healthRes = await request(`/health`);
+  assert.equal(healthRes.status, 200);
 
-    // 1. Health check is public
-    const healthRes = await fetch(`${baseUrl}/health`);
-    assert.equal(healthRes.status, 200);
+  // 2. /api/invoice/:id without auth headers fails with 401
+  const noAuthRes = await request(`/api/invoice/${invoiceId}`);
+  assert.equal(noAuthRes.status, 401);
+  const noAuthJson = await noAuthRes.json() as { success: boolean; message: string };
+  assert.equal(noAuthJson.success, false);
+  assert.match(noAuthJson.message, /отсутствует initData/);
 
-    // 2. /api/invoice/:id without auth headers fails with 401
-    const noAuthRes = await fetch(`${baseUrl}/api/invoice/${invoiceId}`);
-    assert.equal(noAuthRes.status, 401);
-    const noAuthJson = await noAuthRes.json() as { success: boolean; message: string };
-    assert.equal(noAuthJson.success, false);
-    assert.match(noAuthJson.message, /отсутствует initData/);
-
-    // 3. /api/invoice/:id with invalid auth fails with 401
-    const badAuthRes = await fetch(`${baseUrl}/api/invoice/${invoiceId}`, {
-      headers: {
-        'Authorization': 'tma auth_date=123&hash=invalid_hash'
-      }
-    });
-    assert.equal(badAuthRes.status, 401);
-
-    // 4. /api/invoice/:id with valid initData succeeds with 200
-    const allowedUserId = config.telegram.allowedUserIds.length > 0
-      ? config.telegram.allowedUserIds[0]
-      : 12345;
-    const validInitData = generateTestInitData(testToken, { id: allowedUserId });
-    const goodAuthRes = await fetch(`${baseUrl}/api/invoice/${invoiceId}`, {
-      headers: {
-        'Authorization': `tma ${validInitData}`
-      }
-    });
-    assert.equal(goodAuthRes.status, 200);
-    const goodJson = await goodAuthRes.json() as { success: boolean; invoiceId: number };
-    assert.equal(goodJson.success, true);
-    assert.equal(goodJson.invoiceId, invoiceId);
-
-    // 5. /api/invoice/:id with unauthorized user ID returns 403 when allowedUserIds is set
-    if (config.telegram.allowedUserIds.length > 0) {
-      const disallowedInitData = generateTestInitData(testToken, { id: 999999999 });
-      const forbiddenRes = await fetch(`${baseUrl}/api/invoice/${invoiceId}`, {
-        headers: {
-          'Authorization': `tma ${disallowedInitData}`
-        }
-      });
-      assert.equal(forbiddenRes.status, 403);
+  // 3. /api/invoice/:id with invalid auth fails with 401
+  const badAuthRes = await request(`/api/invoice/${invoiceId}`, {
+    headers: {
+      'Authorization': 'tma auth_date=123&hash=invalid_hash'
     }
-  } finally {
-    await webapp.stop();
+  });
+  assert.equal(badAuthRes.status, 401);
+
+  // 4. /api/invoice/:id with valid initData succeeds with 200
+  const allowedUserId = config.telegram.allowedUserIds.length > 0
+    ? config.telegram.allowedUserIds[0]
+    : 12345;
+  const validInitData = generateTestInitData(testToken, { id: allowedUserId });
+  const goodAuthRes = await request(`/api/invoice/${invoiceId}`, {
+    headers: {
+      'Authorization': `tma ${validInitData}`
+    }
+  });
+  assert.equal(goodAuthRes.status, 200);
+  const goodJson = await goodAuthRes.json() as { success: boolean; invoiceId: number };
+  assert.equal(goodJson.success, true);
+  assert.equal(goodJson.invoiceId, invoiceId);
+
+  // 5. /api/invoice/:id with unauthorized user ID returns 403 when allowedUserIds is set
+  if (config.telegram.allowedUserIds.length > 0) {
+    const disallowedInitData = generateTestInitData(testToken, { id: 999999999 });
+    const forbiddenRes = await request(`/api/invoice/${invoiceId}`, {
+      headers: {
+        'Authorization': `tma ${disallowedInitData}`
+      }
+    });
+    assert.equal(forbiddenRes.status, 403);
   }
 });
 
@@ -502,25 +500,21 @@ test('P1.5: CORS preflight allows X-Telegram-Init-Data and Content-Type', async 
   const memDb = getDatabase(':memory:');
   const repo = new InvoicesRepository(memDb);
   const workflow = new InvoiceWorkflow({ repo });
-  const webapp = startWebAppServer(workflow, 0);
+  const request = webAppFetch(createWebAppRequestHandler(workflow));
 
-  try {
-    const res = await fetch(`http://localhost:${webapp.port}/api/invoice/latest`, {
-      method: 'OPTIONS',
-      headers: {
-        'Origin': 'https://web.telegram.org',
-        'Access-Control-Request-Method': 'POST',
-        'Access-Control-Request-Headers': 'Content-Type, X-Telegram-Init-Data, Authorization'
-      }
-    });
+  const res = await request(`/api/invoice/latest`, {
+    method: 'OPTIONS',
+    headers: {
+      'Origin': 'https://web.telegram.org',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'Content-Type, X-Telegram-Init-Data, Authorization'
+    }
+  });
 
-    assert.equal(res.status, 204);
-    const allowHeaders = res.headers.get('Access-Control-Allow-Headers') || '';
-    assert.ok(allowHeaders.includes('X-Telegram-Init-Data'), 'CORS must allow X-Telegram-Init-Data header');
-    assert.ok(allowHeaders.includes('Authorization'), 'CORS must allow Authorization header');
-  } finally {
-    await webapp.stop();
-  }
+  assert.equal(res.status, 204);
+  const allowHeaders = res.headers.get('Access-Control-Allow-Headers') || '';
+  assert.ok(allowHeaders.includes('X-Telegram-Init-Data'), 'CORS must allow X-Telegram-Init-Data header');
+  assert.ok(allowHeaders.includes('Authorization'), 'CORS must allow Authorization header');
 });
 
 test('P1.5: validateTelegramInitData rejects initData with missing auth_date', () => {
@@ -542,40 +536,36 @@ test('P1.5: validateTelegramInitData rejects initData with missing auth_date', (
   assert.match(res.error || '', /auth_date parameter missing/);
 });
 
-test('P1.5: startWebAppServer rejects initData with no user when allowedUserIds is configured', async () => {
+test('P1.5: WebApp rejects initData with no user when allowedUserIds is configured', async () => {
   const memDb = getDatabase(':memory:');
   const repo = new InvoicesRepository(memDb);
   const workflow = new InvoiceWorkflow({ repo });
   const testToken = '11223344:TEST_BOT_TOKEN';
 
-  const webapp = startWebAppServer(workflow, 0, {
+  const request = webAppFetch(createWebAppRequestHandler(workflow, {
     requireAuth: true,
     botToken: testToken,
     allowedUserIds: [999999]
+  }));
+
+  // Generate valid initData but without user object
+  const date = Math.floor(Date.now() / 1000);
+  const params: Record<string, string> = {
+    auth_date: String(date),
+    query_id: 'AAHdF6IQAAAAAN0XohD9e8_y'
+  };
+  const entries = Object.entries(params).sort((a, b) => a[0].localeCompare(b[0]));
+  const dataCheckString = entries.map(([k, v]) => `${k}=${v}`).join('\n');
+  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(testToken).digest();
+  const hash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
+  const urlParams = new URLSearchParams(params);
+  urlParams.set('hash', hash);
+
+  const res = await request(`/api/invoice/latest`, {
+    headers: {
+      'Authorization': `tma ${urlParams.toString()}`
+    }
   });
 
-  try {
-    // Generate valid initData but without user object
-    const date = Math.floor(Date.now() / 1000);
-    const params: Record<string, string> = {
-      auth_date: String(date),
-      query_id: 'AAHdF6IQAAAAAN0XohD9e8_y'
-    };
-    const entries = Object.entries(params).sort((a, b) => a[0].localeCompare(b[0]));
-    const dataCheckString = entries.map(([k, v]) => `${k}=${v}`).join('\n');
-    const secretKey = crypto.createHmac('sha256', 'WebAppData').update(testToken).digest();
-    const hash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
-    const urlParams = new URLSearchParams(params);
-    urlParams.set('hash', hash);
-
-    const res = await fetch(`http://localhost:${webapp.port}/api/invoice/latest`, {
-      headers: {
-        'Authorization': `tma ${urlParams.toString()}`
-      }
-    });
-
-    assert.equal(res.status, 403, 'Must return 403 Forbidden when allowedUserIds is set and user is missing');
-  } finally {
-    await webapp.stop();
-  }
+  assert.equal(res.status, 403, 'Must return 403 Forbidden when allowedUserIds is set and user is missing');
 });

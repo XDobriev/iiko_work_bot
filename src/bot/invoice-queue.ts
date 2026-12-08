@@ -35,7 +35,6 @@ export interface InvoiceQueueOptions {
   interTaskDelayMs?: number; // default: 2500ms (RPM protection)
   progressIntervalMs?: number; // default: 4000ms (Telegram UI tick)
   onInvoiceReady?: (task: InvoiceQueueTask, result: ProcessInvoiceResult) => Promise<void>;
-  onInvoiceError?: (task: InvoiceQueueTask, error: any) => Promise<void>;
 }
 
 /**
@@ -53,7 +52,6 @@ export class InvoiceQueue {
   private interTaskDelayMs: number;
   private progressIntervalMs: number;
   private onInvoiceReady?: (task: InvoiceQueueTask, result: ProcessInvoiceResult) => Promise<void>;
-  private onInvoiceError?: (task: InvoiceQueueTask, error: any) => Promise<void>;
 
   constructor(options: InvoiceQueueOptions) {
     this.workflow = options.workflow;
@@ -61,7 +59,6 @@ export class InvoiceQueue {
     this.interTaskDelayMs = options.interTaskDelayMs ?? 2500;
     this.progressIntervalMs = options.progressIntervalMs ?? 4000;
     this.onInvoiceReady = options.onInvoiceReady;
-    this.onInvoiceError = options.onInvoiceError;
   }
 
   getQueueLength(): number {
@@ -270,6 +267,7 @@ export class InvoiceQueue {
           photoFileId: task.photoFileId,
           caption: task.caption,
           userId: task.userId,
+          chatId: task.chatId,
           messageId: task.messageId,
           onProgress: (_p: RecognizerProgress) => {
             lastHeartbeatTime = Date.now();
@@ -280,6 +278,7 @@ export class InvoiceQueue {
           audioBuffer: task.audioBuffer!,
           mimeType: task.audioMimeType,
           userId: task.userId,
+          chatId: task.chatId,
           messageId: task.messageId,
           onProgress: (_p: RecognizerProgress) => {
             lastHeartbeatTime = Date.now();
@@ -291,21 +290,9 @@ export class InvoiceQueue {
       clearInterval(progressTimer);
       console.error(`[InvoiceQueue] ❌ Ошибка распознавания накладной #${task.batchIndex}:`, recogErr);
 
-      if (task.statusMessageId) {
-        const errorMsg = `❌ <b>Ошибка распознавания:</b> ${escapeHtml(recogErr.message || String(recogErr))}`;
-        await this.safeEditMessage(task.chatId, task.statusMessageId, errorMsg);
-      } else {
-        try {
-          await this.api.sendMessage(
-            task.chatId,
-            `❌ <b>Ошибка распознавания:</b> ${escapeHtml(recogErr.message || String(recogErr))}`,
-            { parse_mode: 'HTML' }
-          );
-        } catch {}
-      }
-
-      if (this.onInvoiceError) {
-        await this.onInvoiceError(task, recogErr);
+      const errorMsg = `❌ <b>Ошибка распознавания:</b> ${escapeHtml(recogErr.message || String(recogErr))}`;
+      if (!task.statusMessageId || !await this.safeEditMessage(task.chatId, task.statusMessageId, errorMsg)) {
+        await this.api.sendMessage(task.chatId, errorMsg, { parse_mode: 'HTML' }).catch(() => {});
       }
 
       task.reject(recogErr);
@@ -330,27 +317,25 @@ export class InvoiceQueue {
       console.error(`[InvoiceQueue] ⚠️ Ошибка отправки карточки накладной #${result.invoiceId} в Telegram:`, deliveryErr);
 
       const warningMsg =
-        `⚠️ <b>Накладная #${result.invoiceId} успешно распознана и сохранена</b>, но возникла ошибка при отправке карточки в чат: ${escapeHtml(deliveryErr.message || String(deliveryErr))}\n\n` +
-        `Вы можете открыть накладную через команду /invoice_${result.invoiceId} или в Mini App.`;
+        `⚠️ <b>Накладная #${result.invoiceId} сохранена.</b> Не удалось отправить её карточку.\n\n` +
+        `Чтобы открыть карточку, отправьте <code>/invoice ${result.invoiceId}</code> в этом чате.`;
 
       try {
         await this.api.sendMessage(task.chatId, warningMsg, { parse_mode: 'HTML' });
       } catch {}
 
-      if (this.onInvoiceError) {
-        await this.onInvoiceError(task, deliveryErr);
-      }
-
       task.reject(deliveryErr);
     }
   }
 
-  private async safeEditMessage(chatId: number, messageId: number, text: string): Promise<void> {
+  private async safeEditMessage(chatId: number, messageId: number, text: string): Promise<boolean> {
     try {
       await this.api.editMessageText(chatId, messageId, text, { parse_mode: 'HTML' });
+      return true;
     } catch (err: any) {
-      if (err?.message?.includes('message is not modified')) return;
+      if (err?.message?.includes('message is not modified')) return true;
       console.warn(`[InvoiceQueue] safeEditMessage (${messageId}):`, err?.message || err);
+      return false;
     }
   }
 

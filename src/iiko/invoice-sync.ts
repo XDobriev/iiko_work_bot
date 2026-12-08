@@ -6,7 +6,8 @@ import {
   CatalogProduct,
   MatchStatus,
   ProductCatalogMatcher,
-  ProductSuggestion
+  ProductSuggestion,
+  metricUnitFactor
 } from './matcher.js';
 import { IikoDraft, IikoDraftLine, IikoDraftResult, IikoTransport } from './transport.js';
 import { isLocalStandInId } from './stand-in-ids.js';
@@ -29,6 +30,9 @@ export interface NomenclatureAnalysisResult {
 export interface SyncInvoiceResult {
   success: boolean;
   alreadySynced?: boolean;
+  rejected?: boolean;
+  requiresReview?: boolean;
+  reviewToken?: string;
   inProgress?: boolean;
   /** Human-readable document reference, as stored in invoices.iiko_document_id. */
   documentNumber?: string;
@@ -95,7 +99,7 @@ export class IikoInvoiceSync {
     const matcher = new ProductCatalogMatcher(await this.getProducts(), this.repo);
     const unmatchedNames: string[] = [];
     const analyzed = items.map((it, index) => {
-      const a = matcher.analyzeItem(it.name, it.unit, it.iiko_product_name);
+      const a = matcher.analyzeItem(it.name, it.unit, it.iiko_product_name, false);
       if (a.status !== 'matched' || !a.match) unmatchedNames.push(it.name);
       return {
         index,
@@ -134,7 +138,24 @@ export class IikoInvoiceSync {
     const domain = this.repo.getInvoice(invoiceId);
     if (!domain) return { success: false, message: 'Накладная не найдена в базе' };
     if (domain.invoice.status === 'synced') {
-      return { success: false, alreadySynced: true, message: 'Накладная уже была создана в iiko!' };
+      return {
+        success: false, alreadySynced: true,
+        documentNumber: domain.invoice.iiko_document_id || undefined,
+        message: 'Накладная уже была создана в iiko!'
+      };
+    }
+    if (domain.invoice.status === 'rejected') {
+      return { success: false, rejected: true, message: 'Накладная отклонена. Отправка в iiko недоступна.' };
+    }
+    if (domain.invoice.status === 'needs_review') {
+      return {
+        success: false, requiresReview: true, documentNumber: domain.invoice.iiko_document_id || undefined,
+        reviewToken: domain.invoice.iiko_attempt_token || undefined,
+        message: 'Предыдущая отправка требует проверки в iikoWeb.'
+      };
+    }
+    if (domain.data.items.length === 0) {
+      return { success: false, message: 'В накладной нет позиций. Добавьте хотя бы одну строку перед отправкой в iiko.' };
     }
 
     // Only the real iiko catalog: the local stand-in has fake ids and would poison product_mappings.
@@ -151,11 +172,15 @@ export class IikoInvoiceSync {
     if ('blocked' in planned) return planned.blocked;
     const { drafts, unitWarnings, isSplit } = planned;
     const warnings = unitWarnings.length ? unitWarnings : undefined;
+    const attemptToken = this.repo.reserveForIiko(invoiceId, domain.invoice.raw_json);
+    if (!attemptToken) {
+      return { success: false, message: 'Статус накладной изменился. Откройте актуальную карточку.' };
+    }
 
     if (!isSplit) {
-      const res = await this.transport.createDraft(drafts[0].draft);
+      const res = await this.createDraft(drafts[0].draft);
       if (!res.success) {
-        return { success: false, unitWarnings: warnings, message: res.message || 'Ошибка отправки в iiko' };
+        return this.firstDraftFailed(invoiceId, attemptToken, res, warnings);
       }
       this.repo.updateInvoiceStatus(invoiceId, 'synced', res.documentNumber);
       return {
@@ -169,27 +194,35 @@ export class IikoInvoiceSync {
     }
 
     const [kitchenDraft, householdDraft] = drafts.map(d => d.draft);
-    const kitchen = await this.transport.createDraft(kitchenDraft);
+    const kitchen = await this.createDraft(kitchenDraft);
     if (!kitchen.success) {
-      return {
-        success: false,
-        unitWarnings: warnings,
-        message: `Ошибка отправки накладной «Кухня» в iiko: ${kitchen.message}`
-      };
+      return this.firstDraftFailed(invoiceId, attemptToken, {
+        ...kitchen, message: `Ошибка отправки накладной «Кухня» в iiko: ${kitchen.message || 'Неизвестная ошибка'}`
+      }, warnings);
     }
 
-    const household = await this.transport.createDraft(householdDraft);
+    // Keep the kitchen reference even if the process stops during the household request.
+    const unconfirmed = `🍽 Кухня: ${kitchen.documentNumber || '—'} (Хоз склад: результат не подтверждён)`;
+    this.repo.updateInvoiceStatus(invoiceId, 'synced', unconfirmed);
+    const household = await this.createDraft(householdDraft);
     if (!household.success) {
-      // Record the kitchen draft so a retry does not create it twice.
-      this.repo.updateInvoiceStatus(invoiceId, 'synced', formatSplitDocumentLabel(kitchen.documentNumber, null));
+      if (!household.requiresReview) {
+        this.repo.updateInvoiceStatus(invoiceId, 'synced', formatSplitDocumentLabel(kitchen.documentNumber, null));
+      } else if (household.documentNumber) {
+        this.repo.updateInvoiceStatus(invoiceId, 'synced', `${unconfirmed}, проверьте №${household.documentNumber}`);
+      }
+      const summary = household.requiresReview
+        ? 'результат отправки «Хоз склад» требует проверки'
+        : 'отправка «Хоз склад» завершилась ошибкой';
       return {
         success: false,
         partial: true,
+        requiresReview: household.requiresReview,
         documentNumber: kitchen.documentNumber,
-        documentNumbers: { kitchen: kitchen.documentNumber },
+        documentNumbers: { kitchen: kitchen.documentNumber, household: household.documentNumber },
         isSplit: true,
         unitWarnings: warnings,
-        message: `Накладная «Кухня» успешно создана в iiko (#${kitchen.documentNumber || '—'}), но отправка «Хоз склад» завершилась ошибкой: ${household.message}. Статус зафиксирован, чтобы избежать дублирования кухни.`
+        message: `Накладная «Кухня» успешно создана в iiko (#${kitchen.documentNumber || '—'}), ${summary}: ${household.message || 'Ошибка отправки'}`
       };
     }
 
@@ -206,6 +239,27 @@ export class IikoInvoiceSync {
     };
   }
 
+  private async createDraft(draft: IikoDraft): Promise<IikoDraftResult> {
+    try {
+      return await this.transport.createDraft(draft);
+    } catch (err) {
+      console.warn('[iiko] Не удалось получить результат отправки:', err);
+      return { success: false, requiresReview: true, message: 'Нет подтверждения от iiko. Проверьте документы в iikoWeb.' };
+    }
+  }
+
+  private firstDraftFailed(invoiceId: number, attemptToken: string, draft: IikoDraftResult, unitWarnings?: string[]): SyncInvoiceResult {
+    this.repo.updateInvoiceStatus(invoiceId, draft.requiresReview ? 'needs_review' : 'pending', draft.documentNumber);
+    return {
+      success: false,
+      requiresReview: draft.requiresReview,
+      reviewToken: draft.requiresReview ? attemptToken : undefined,
+      documentNumber: draft.documentNumber,
+      unitWarnings,
+      message: draft.message || 'Ошибка отправки в iiko'
+    };
+  }
+
   /**
    * Matches every line once and splits by warehouse. Blocks when any line is unmatched
    * (only when a catalog is available at all — without one, the transport decides).
@@ -219,13 +273,24 @@ export class IikoInvoiceSync {
     for (const item of data.items) {
       const line: IikoDraftLine = { name: item.name, qty: item.qty, price: item.price, sum: lineSum(item) };
       if (matcher) {
-        const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name);
+        const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name, false);
         const match = analysis.match;
         if (analysis.status !== 'matched' || !match) {
           unmatched.push(item.name);
           continue;
         }
         if (match.unitMismatch && match.unitWarning) unitWarnings.push(match.unitWarning);
+        const factor = metricUnitFactor(item.unit, match.product.unit);
+        if (factor !== 1) {
+          line.qty = Number((item.qty * factor).toPrecision(15));
+          line.price = Number((item.price / factor).toPrecision(15));
+          unitWarnings.push(`«${item.name}» для iiko: ${item.qty} ${item.unit} → ${line.qty} ${match.product.unit}, сумма сохранена.`);
+        }
+        if (![line.qty, line.price, line.sum].every(Number.isFinite)) {
+          return {
+            blocked: { success: false, message: `Проверьте количество и цену позиции «${item.name}». Значения слишком велики для iiko.` }
+          };
+        }
         if (match.source === 'mapping' || match.source === 'exact' || match.score >= 0.88) {
           matcher.saveMapping(item.name, match.product);
         }

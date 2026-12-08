@@ -234,12 +234,6 @@
       margin-bottom: 8px;
       border: 1px solid var(--border-color);
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 2px 6px rgba(0, 0, 0, 0.2);
-      transition: transform 0.15s ease, opacity 0.15s ease;
-    }
-
-    .item-card.removing {
-      opacity: 0;
-      transform: scale(0.95);
     }
 
     .item-card-header {
@@ -719,8 +713,9 @@
             <option value="">Другие накладные...</option>
           </select>
         </div>
-        <div id="status-badge" class="badge-status">Черновик</div>
+        <div id="status-badge" class="badge-status">Загрузка…</div>
       </div>
+      <p id="iiko-document-status" class="form-label" style="text-transform: none; letter-spacing: normal;" hidden></p>
 
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
@@ -844,7 +839,9 @@
 
     // State
     const urlParams = new URLSearchParams(window.location.search);
-    let invoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
+    let invoiceId = null;
+    let isLoading = false;
+    let isReadOnly = true;
     let isDirty = false;
     let invoiceVersion = null; // sent back on save: the server refuses a save over newer changes
 
@@ -856,12 +853,10 @@
       total_written: null
     };
 
-    let knownSuppliers = [];
     let knownProducts = [];
     let catalogProducts = [];
+    const catalogByName = new Map();
     let existingMappings = [];
-    let recentInvoices = [];
-    let serverMatcherAnalysis = null;
 
     function normalizeName(str) {
       return String(str || '')
@@ -893,6 +888,10 @@
       return row[b.length];
     }
 
+    function findCatalogProduct(name) {
+      return name ? catalogByName.get(normalizeName(name)) : undefined;
+    }
+
     // Auto-detect best iiko catalog match and suggestions for an item
     function analyzeItemMatch(rawName, explicitVal) {
       if (!rawName || !rawName.trim()) {
@@ -902,32 +901,34 @@
       const clean = normalizeName(rawName);
 
       // 1. Explicit user selection or pre-set mapping
-      if (explicitVal && explicitVal.trim()) {
+      const found = findCatalogProduct(explicitVal?.trim());
+      const mustChooseAgain = !!explicitVal?.trim() && !found;
+      if (found) {
         return {
           status: 'matched',
-          matchedName: explicitVal.trim(),
+          matchedName: found.name,
           suggestions: []
         };
       }
 
       // 2. Check existing mapping table from database
       const m = existingMappings.find(x => x.raw_name && (x.raw_name.toLowerCase() === rawName.trim().toLowerCase() || normalizeName(x.raw_name) === clean));
-      if (m && m.iiko_product_name) {
+      const mapped = m && ((m.iiko_product_id && catalogProducts.find(p => p.id === m.iiko_product_id))
+        || findCatalogProduct(m.iiko_product_name));
+      if (mapped && !mustChooseAgain) {
         return {
           status: 'matched',
-          matchedName: m.iiko_product_name,
+          matchedName: mapped.name,
           suggestions: []
         };
       }
 
-      // Get list of catalog product objects { id, name }
-      const allProducts = (catalogProducts.length > 0)
-        ? catalogProducts.map(p => typeof p === 'string' ? { id: '', name: p } : p)
-        : knownProducts.map(p => ({ id: '', name: p }));
-
       // 3. Exact normalized product match in catalog
-      const exact = allProducts.find(p => normalizeName(p.name) === clean);
+      const exact = catalogByName.get(clean);
       if (exact) {
+        if (mustChooseAgain) {
+          return { status: 'needs_selection', matchedName: '', suggestions: [exact] };
+        }
         return {
           status: 'matched',
           matchedName: exact.name,
@@ -942,7 +943,7 @@
       }
 
       const scored = [];
-      for (const prod of allProducts) {
+      for (const prod of catalogProducts) {
         const prodNorm = normalizeName(prod.name);
         const pTokens = tokenize(prod.name);
         if (pTokens.length === 0) continue;
@@ -1003,7 +1004,7 @@
         };
       }
 
-      if (top3.length > 0 && top3[0].score >= 0.88) {
+      if (!mustChooseAgain && top3.length > 0 && top3[0].score >= 0.88) {
         return {
           status: 'matched',
           matchedName: top3[0].name,
@@ -1048,7 +1049,7 @@
       if (analysis.status === 'matched' && !item.iikoMapping && analysis.matchedName) {
         item.iikoMapping = analysis.matchedName;
         item.iiko_product_name = analysis.matchedName;
-        const found = catalogProducts.find(p => (typeof p === 'object' && p.name === analysis.matchedName) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(analysis.matchedName));
+        const found = findCatalogProduct(analysis.matchedName);
         if (found && typeof found === 'object' && found.id) {
           item.iiko_product_id = found.id;
         }
@@ -1103,7 +1104,7 @@
       if (!invoiceData.items[index]) return;
       invoiceData.items[index].iikoMapping = name;
       invoiceData.items[index].iiko_product_name = name;
-      const found = catalogProducts.find(p => (typeof p === 'object' && p.name === name) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(name));
+      const found = findCatalogProduct(name);
       if (found && typeof found === 'object' && found.id) {
         invoiceData.items[index].iiko_product_id = found.id;
       }
@@ -1118,7 +1119,7 @@
       const clean = val.trim();
       invoiceData.items[index].iikoMapping = clean;
       invoiceData.items[index].iiko_product_name = clean || undefined;
-      const found = catalogProducts.find(p => (typeof p === 'object' && p.name === clean) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(clean));
+      const found = findCatalogProduct(clean);
       if (found && typeof found === 'object' && found.id) {
         invoiceData.items[index].iiko_product_id = found.id;
       } else {
@@ -1140,7 +1141,7 @@
       if (analysis.status === 'matched' && !item.iikoMapping && analysis.matchedName) {
         item.iikoMapping = analysis.matchedName;
         item.iiko_product_name = analysis.matchedName;
-        const found = catalogProducts.find(p => (typeof p === 'object' && p.name === analysis.matchedName) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(analysis.matchedName));
+        const found = findCatalogProduct(analysis.matchedName);
         if (found && typeof found === 'object' && found.id) {
           item.iiko_product_id = found.id;
         }
@@ -1215,19 +1216,27 @@
       }
     }
 
+    function clearDirty() {
+      isDirty = false;
+      try { tg?.disableClosingConfirmation?.(); } catch {}
+    }
+
     // Helper: Show toast
+    let toastTimer;
     function showToast(text, icon = '✅') {
       const toast = document.getElementById('toast');
       document.getElementById('toast-icon').innerText = icon;
       document.getElementById('toast-text').innerText = text;
       toast.classList.add('show');
-      setTimeout(() => {
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
         toast.classList.remove('show');
       }, 2500);
     }
 
+    const moneyFormatter = new Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 2 });
     function roundMoney(amount) {
-      return Math.round(amount * 100) / 100;
+      return Number(moneyFormatter.format(amount));
     }
 
     // Synchronize all input values from the DOM back into invoiceData.items
@@ -1257,7 +1266,7 @@
           const mVal = mappingInput.value.trim();
           invoiceData.items[index].iikoMapping = mVal;
           invoiceData.items[index].iiko_product_name = mVal || undefined;
-          const found = catalogProducts.find(p => (typeof p === 'object' && p.name === mVal) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(mVal));
+          const found = findCatalogProduct(mVal);
           if (found && typeof found === 'object' && found.id) {
             invoiceData.items[index].iiko_product_id = found.id;
           }
@@ -1323,7 +1332,7 @@
     }
 
     // Render items list
-    function renderItems() {
+    function renderItems(status, iikoDocument) {
       const container = document.getElementById('items-list');
       container.innerHTML = '';
       document.getElementById('items-count').innerText = invoiceData.items.length;
@@ -1337,10 +1346,12 @@
         const priceVal = Number(item.price) || 0;
         const sumVal = roundMoney(item.sum || qtyVal * priceVal);
 
-        const units = ['кг', 'шт', 'л', 'г', 'уп', 'бан', 'бут', 'порц'];
-        const unitOptions = units.map(u =>
-          `<option value="${u}" ${item.unit === u ? 'selected' : ''}>${u}</option>`
-        ).join('');
+      const units = ['кг', 'шт', 'л', 'г', 'уп', 'бан', 'бут', 'порц'];
+      const currentUnit = item.unit || 'шт';
+      if (!units.includes(currentUnit)) units.push(currentUnit);
+      const unitOptions = units.map(u =>
+        `<option value="${escapeHtml(u)}" ${currentUnit === u ? 'selected' : ''}>${escapeHtml(u)}</option>`
+      ).join('');
 
         const itemWh = item.warehouse || (isHouseholdName(item.name) ? 'household' : (invoiceData.warehouse || 'kitchen'));
         item.warehouse = itemWh;
@@ -1386,13 +1397,20 @@
         container.appendChild(card);
       });
 
+      if (status) renderInvoiceStatus(status, iikoDocument);
       calculateTotals();
     }
 
     function onItemNameInput(index, val) {
       markDirty();
-      if (!invoiceData.items[index]) return;
-      invoiceData.items[index].name = val;
+      const item = invoiceData.items[index];
+      if (!item) return;
+      if (normalizeName(item.name) !== normalizeName(val)) {
+        item.iikoMapping = '';
+        item.iiko_product_name = undefined;
+        item.iiko_product_id = undefined;
+      }
+      item.name = val;
       updateItemMatcherBox(index);
       calculateTotals();
     }
@@ -1405,14 +1423,12 @@
     }
 
     function stepQty(index, delta) {
+      const input = document.querySelector(`#item-card-${index} .stepper-input`);
+      if (!input) return;
       haptic('light');
-      markDirty();
-      syncItemsFromDom();
-      let current = parseFloat(invoiceData.items[index].qty) || 0;
-      current = Math.max(0, current + delta);
-      current = Math.round(current * 100) / 100;
-      invoiceData.items[index].qty = current;
-      renderItems();
+      const quantity = Math.max(0, (input.valueAsNumber || 0) + delta);
+      input.value = String(Number(quantity.toPrecision(15)));
+      onItemQtyInput(index, input.value);
     }
 
     function onItemUnitChange(index, val) {
@@ -1442,17 +1458,8 @@
       haptic('warning');
       markDirty();
       syncItemsFromDom();
-      const card = document.getElementById(`item-card-${index}`);
-      if (card) {
-        card.classList.add('removing');
-        setTimeout(() => {
-          invoiceData.items.splice(index, 1);
-          renderItems();
-        }, 160);
-      } else {
-        invoiceData.items.splice(index, 1);
-        renderItems();
-      }
+      invoiceData.items.splice(index, 1);
+      renderItems();
     }
 
     function addItem() {
@@ -1471,12 +1478,7 @@
       });
       renderItems();
 
-      setTimeout(() => {
-        const inputs = document.querySelectorAll('.item-name-input');
-        if (inputs.length > 0) {
-          inputs[inputs.length - 1].focus();
-        }
-      }, 50);
+      document.querySelector(`#item-card-${invoiceData.items.length - 1} .item-name-input`)?.focus();
     }
 
     function calculateTotals() {
@@ -1508,7 +1510,7 @@
       }
 
       // Update Telegram MainButton
-      if (tg?.MainButton) {
+      if (tg?.MainButton && !isReadOnly) {
         tg.MainButton.setText(`💾 СОХРАНИТЬ В БОТ (${totalVal.toLocaleString('ru-RU')} ₽)`);
         tg.MainButton.show();
       }
@@ -1563,26 +1565,28 @@
     let isSaving = false;
 
     async function saveInvoice() {
+      if (isLoading || isSaving || isReadOnly) return;
       if (!invoiceId) {
         showToast('Накладная не выбрана', '⚠️');
         return;
       }
-      if (isSaving) return; // double tap: one request is already on its way
       isSaving = true;
+      document.querySelector('.container').inert = true;
+      const closesOnSave = !!tg?.initData && typeof tg.close === 'function';
       let saved = false;
       try {
         saved = await saveInvoiceNow();
       } finally {
-        // After a successful save inside Telegram the Mini App closes: ignore taps until then.
-        // In a plain browser (no tg.close) the page stays open, so saving must stay possible.
-        if (!saved || typeof tg?.close !== 'function') isSaving = false;
+        if (!saved || !closesOnSave) {
+          isSaving = false;
+          document.querySelector('.container').inert = false;
+        }
       }
     }
 
     async function saveInvoiceNow() {
       let ok = false;
 
-      haptic('success');
       syncItemsFromDom();
 
       invoiceData.supplier = document.getElementById('supplier-input').value.trim() || 'Не указан';
@@ -1594,13 +1598,9 @@
         const val = (it.iikoMapping || it.iiko_product_name || '').trim();
         it.iikoMapping = val;
         it.iiko_product_name = val || undefined;
-        if (val) {
-          const found = catalogProducts.find(p => (typeof p === 'object' && p.name === val) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(val));
-          if (found && typeof found === 'object' && found.id) {
-            it.iiko_product_id = found.id;
-          }
-        }
-        if (it.name && val && it.saveMapping !== false) {
+        const found = findCatalogProduct(val);
+        if (found && typeof found === 'object' && found.id) it.iiko_product_id = found.id;
+        if (it.name && found && it.saveMapping !== false) {
           mappingsToSave.push({
             rawName: it.name,
             iikoProductName: val,
@@ -1634,21 +1634,12 @@
         if (res.ok) {
           const saved = await res.json().catch(() => ({}));
           if (saved.version) invoiceVersion = saved.version;
-          isDirty = false;
-          try {
-            if (typeof tg?.disableClosingConfirmation === 'function') {
-              tg.disableClosingConfirmation();
-            }
-          } catch (e) {}
-
+          clearDirty();
+          haptic('success');
           showToast('Сохранено в базу!', '✅');
           ok = true;
 
-          setTimeout(() => {
-            if (tg && typeof tg.close === 'function') {
-              tg.close();
-            }
-          }, 800);
+          if (tg?.initData && typeof tg.close === 'function') setTimeout(() => tg.close(), 800);
         } else {
           const err = await res.json().catch(() => ({}));
           showToast(err.message || 'Ошибка сохранения', '⚠️');
@@ -1683,16 +1674,44 @@
 
     // Switch invoice from header dropdown
     function switchInvoice(newId) {
-      if (!newId) return;
-      invoiceId = parseInt(newId, 10);
-      const url = new URL(window.location.href);
-      url.searchParams.set('invoiceId', String(invoiceId));
-      window.history.replaceState({}, '', url.toString());
-      loadInvoiceData(invoiceId);
+      const picker = document.getElementById('invoice-picker');
+      picker.value = String(invoiceId);
+      if (!newId || Number(newId) === invoiceId || isLoading || isSaving) return;
+      const load = () => loadInvoiceData(Number(newId));
+      if (!isDirty) return load();
+
+      const question = 'Перейти к другой накладной без сохранения правок?';
+      if (tg?.initData && typeof tg.showConfirm === 'function') {
+        try {
+          tg.showConfirm(question, confirmed => { if (confirmed) load(); });
+          return;
+        } catch {}
+      }
+      if (window.confirm(question)) load();
+    }
+
+    function renderInvoiceStatus(status, iikoDocument) {
+      const labels = {
+        synced: 'Создана в iiko', rejected: 'Отклонена',
+        needs_review: 'Проверьте в iikoWeb', unavailable: 'Недоступна'
+      };
+      isReadOnly = Object.hasOwn(labels, status);
+      const partial = status === 'synced' && iikoDocument?.includes('(Хоз склад:');
+      document.getElementById('status-badge').innerText = partial ? 'Частично отправлена' : labels[status] || 'Черновик';
+      const documentStatus = document.getElementById('iiko-document-status');
+      documentStatus.textContent = iikoDocument ? `iiko: ${iikoDocument}` : '';
+      documentStatus.hidden = !iikoDocument;
+      document.querySelectorAll('.input-row input, .warehouse-toggle button, #items-list :is(button,input,select), .btn-add-item, .btn-save-main')
+        .forEach(control => { control.disabled = isReadOnly; });
+      if (isReadOnly) tg?.MainButton?.hide();
     }
 
     // Load invoice data
     async function loadInvoiceData(id) {
+      if (isLoading || isSaving) return;
+      isLoading = true;
+      const container = document.querySelector('.container');
+      container.inert = true;
       try {
         const url = id ? `/api/invoice/${id}` : '/api/invoice/latest';
         const res = await fetch(url, {
@@ -1703,34 +1722,30 @@
         });
         if (res.ok) {
           const json = await res.json();
-          if (json.invoiceId) {
-            invoiceId = json.invoiceId;
-            document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
-          }
-          if (json.data) {
-            invoiceData = json.data;
+          invoiceId = json.invoiceId;
+          invoiceData = json.data;
+          document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
+          if (id) {
+            const pageUrl = new URL(window.location.href);
+            pageUrl.searchParams.set('invoiceId', String(invoiceId));
+            window.history.replaceState({}, '', pageUrl.toString());
           }
           invoiceVersion = json.version || null;
           if (Array.isArray(json.suppliers)) {
-            knownSuppliers = json.suppliers;
             const suppList = document.getElementById('suppliers-list');
-            suppList.innerHTML = knownSuppliers.map(s => `<option value="${escapeHtml(s)}">`).join('');
+            suppList.innerHTML = json.suppliers.map(s => `<option value="${escapeHtml(s)}">`).join('');
           }
-          if (Array.isArray(json.catalogProducts) && json.catalogProducts.length > 0) {
-            catalogProducts = json.catalogProducts;
-            const prodList = document.getElementById('products-list');
-            prodList.innerHTML = catalogProducts.map(p => {
-              const name = typeof p === 'string' ? p : p.name;
-              return `<option value="${escapeHtml(name)}">`;
-            }).join('');
-          } else if (Array.isArray(json.knownItems)) {
-            knownProducts = json.knownItems;
-            const prodList = document.getElementById('products-list');
-            prodList.innerHTML = knownProducts.map(p => `<option value="${escapeHtml(p)}">`).join('');
+          catalogProducts = (json.catalogProducts || []).map(product =>
+            typeof product === 'string' ? { name: product, id: '' } : product
+          );
+          catalogByName.clear();
+          for (const product of catalogProducts) {
+            const name = normalizeName(product.name);
+            if (!catalogByName.has(name)) catalogByName.set(name, product);
           }
-          if (json.matcherAnalysis) {
-            serverMatcherAnalysis = json.matcherAnalysis;
-          }
+          knownProducts = json.knownItems || [];
+          const names = catalogProducts.length ? catalogProducts.map(product => product.name) : knownProducts;
+          document.getElementById('products-list').innerHTML = names.map(name => `<option value="${escapeHtml(name)}">`).join('');
           if (Array.isArray(json.householdRoots)) {
             householdRoots = json.householdRoots;
           }
@@ -1738,9 +1753,8 @@
             existingMappings = json.mappings;
           }
           if (Array.isArray(json.recentInvoices) && json.recentInvoices.length > 1) {
-            recentInvoices = json.recentInvoices;
             const picker = document.getElementById('invoice-picker');
-            picker.innerHTML = recentInvoices.map(inv =>
+            picker.innerHTML = json.recentInvoices.map(inv =>
               `<option value="${inv.id}" ${inv.id === invoiceId ? 'selected' : ''}>#${inv.id} (${escapeHtml(inv.supplier)} - ${roundMoney(inv.total).toLocaleString('ru-RU')} ₽)</option>`
             ).join('');
             picker.style.display = 'inline-block';
@@ -1749,20 +1763,25 @@
           document.getElementById('supplier-input').value = invoiceData.supplier || '';
           document.getElementById('date-input').value = invoiceData.date || '';
           renderWarehouse();
-          isDirty = false;
-          renderItems();
+          clearDirty();
+          renderItems(json.status, json.iikoDocument);
         } else {
           const errJson = await res.json().catch(() => ({}));
-          document.getElementById('invoice-id-display').innerText = `#?`;
+          if (!invoiceId) renderInvoiceStatus('unavailable');
           showToast(errJson.message || 'Накладная не найдена', '⚠️');
         }
       } catch (err) {
         console.warn('Ошибка загрузки данных накладной:', err);
+        if (!invoiceId) renderInvoiceStatus('unavailable');
+        showToast('Не удалось загрузить накладную. Проверьте соединение и откройте редактор снова.', '⚠️');
+      } finally {
+        isLoading = false;
+        container.inert = false;
       }
     }
 
     // Initial load
-    loadInvoiceData(invoiceId);
+    loadInvoiceData(parseInt(urlParams.get('invoiceId') || '', 10) || null);
   </script>
 </body>
 </html>

@@ -3,6 +3,7 @@ import { AddressInfo } from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
 import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
@@ -160,7 +161,7 @@ export function createWebAppRequestHandler(
 ) {
   const htmlPath = resolveHtmlPath();
 
-  return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     // Enable CORS
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -186,7 +187,7 @@ export function createWebAppRequestHandler(
     if (pathname === '/' || pathname === '/webapp' || pathname === '/index.html') {
       if (htmlPath && fs.existsSync(htmlPath)) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        fs.createReadStream(htmlPath).pipe(res);
+        await pipeline(fs.createReadStream(htmlPath), res);
       } else {
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Шаблон Telegram Mini App не найден на диске.');
@@ -275,8 +276,13 @@ export function createWebAppRequestHandler(
         }
 
         sendJson(res, 200, { success: true, message: saved.message, data: saved.data, cardText: saved.cardText, version: saved.version });
-      } catch (err: any) {
-        sendJson(res, 400, { success: false, message: err.message || 'Ошибка обработки данных' });
+      } catch (err) {
+        if (err instanceof RequestBodyTooLarge) {
+          sendJson(res, 413, { success: false, message: err.message });
+          return;
+        }
+        if (!(err instanceof SyntaxError)) throw err;
+        sendJson(res, 400, { success: false, message: 'Не удалось прочитать данные накладной' });
       }
       return;
     }
@@ -298,7 +304,7 @@ export function createWebAppRequestHandler(
         workflow.saveProductMapping(body.rawName, body.iikoProductName, body.iikoProductId);
         sendJson(res, 200, { success: true });
       } catch (err: any) {
-        sendJson(res, 400, { success: false, message: err.message || 'Ошибка сохранения сопоставления' });
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: err.message || 'Ошибка сохранения сопоставления' });
       }
       return;
     }
@@ -306,6 +312,19 @@ export function createWebAppRequestHandler(
     // 404 Fallback
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Endpoint not found' }));
+  };
+
+  return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    try {
+      await handleRequest(req, res);
+    } catch (err) {
+      console.warn('[WebApp] Ошибка обработки запроса:', err);
+      if (res.headersSent || res.destroyed) {
+        res.destroy();
+      } else {
+        sendJson(res, 500, { success: false, message: 'Не удалось обработать запрос. Попробуйте ещё раз.' });
+      }
+    }
   };
 }
 
@@ -347,17 +366,24 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body));
 }
 
+class RequestBodyTooLarge extends Error {}
+
 function readRequestBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      // Safeguard max 5MB payload
-      if (body.length > 5 * 1024 * 1024) {
-        reject(new Error('Размер тела запроса превышает лимит'));
+    const chunks: Buffer[] = [];
+    const limit = 5 * 1024 * 1024;
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      if (size > limit) return;
+      size += chunk.length;
+      if (size > limit) {
+        chunks.length = 0;
+        reject(new RequestBodyTooLarge('Размер запроса превышает 5 МБ'));
+        return;
       }
+      chunks.push(chunk);
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => { if (size <= limit) resolve(Buffer.concat(chunks, size).toString('utf8')); });
     req.on('error', reject);
   });
 }

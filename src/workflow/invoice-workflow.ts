@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
-import { InvoicesRepository, ProductMappingInput, invoiceVersion } from '../db/invoices.repo.js';
+import { InvoicesRepository, ProductMappingInput, SaveInvoiceMeta, invoiceVersion } from '../db/invoices.repo.js';
 import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
 import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
@@ -41,6 +41,7 @@ export interface ProcessInvoiceResult {
   cardText: string;
   localPhotoPath?: string;
   hasPhoto: boolean;
+  version?: string;
 }
 
 export interface InvoiceCard {
@@ -64,6 +65,8 @@ export interface EditorReferences {
 /** Everything the Mini App editor shows for one invoice. */
 export interface EditorView extends EditorReferences {
   invoiceId: number;
+  status: InvoiceStatus;
+  iikoDocument?: string;
   data: InvoiceData;
   comparison: HistoricalComparison;
   recentInvoices: ReturnType<InvoicesRepository['getRecentInvoicesWithData']>;
@@ -135,6 +138,7 @@ export class InvoiceWorkflow {
   async processPhotoInvoice(input: {
     photoBuffer: Buffer;
     userId?: number;
+    chatId?: number;
     messageId?: number;
     photoFileId?: string;
     caption?: string;
@@ -150,6 +154,7 @@ export class InvoiceWorkflow {
 
     const { invoiceId, comparison } = await this.ingest(data, {
       userId: input.userId,
+      chatId: input.chatId,
       messageId: input.messageId,
       photoFileId: input.photoFileId
     });
@@ -170,7 +175,8 @@ export class InvoiceWorkflow {
       comparison,
       cardText: this.presenter.formatCard(invoiceId, data, comparison),
       localPhotoPath,
-      hasPhoto: true
+      hasPhoto: true,
+      version: invoiceVersion(JSON.stringify(data))
     };
   }
 
@@ -178,6 +184,7 @@ export class InvoiceWorkflow {
     audioBuffer: Buffer;
     mimeType?: string;
     userId?: number;
+    chatId?: number;
     messageId?: number;
     userHint?: string;
     onProgress?: (progress: RecognizerProgress) => void;
@@ -189,21 +196,24 @@ export class InvoiceWorkflow {
       onProgress: input.onProgress
     });
 
-    const { invoiceId, comparison } = await this.ingest(data, { userId: input.userId, messageId: input.messageId });
+    const { invoiceId, comparison } = await this.ingest(data, {
+      userId: input.userId, chatId: input.chatId, messageId: input.messageId
+    });
 
     return {
       invoiceId,
       data,
       comparison,
       cardText: this.presenter.formatVoiceCard(invoiceId, data, comparison),
-      hasPhoto: false
+      hasPhoto: false,
+      version: invoiceVersion(JSON.stringify(data))
     };
   }
 
   /** Pre-fills confident catalog matches, compares with history and stores a new pending invoice. */
   private async ingest(
     data: InvoiceData,
-    meta: { userId?: number; messageId?: number; photoFileId?: string }
+    meta: SaveInvoiceMeta
   ): Promise<{ invoiceId: number; comparison: HistoricalComparison }> {
     await this.prefillCatalogMatches(data);
     const comparison = this.repo.compareWithHistory(data);
@@ -218,7 +228,7 @@ export class InvoiceWorkflow {
       const matcher = new ProductCatalogMatcher(products, this.repo);
       for (const item of data.items) {
         if (item.iiko_product_name) continue;
-        const analysis = matcher.analyzeItem(item.name, item.unit);
+        const analysis = matcher.analyzeItem(item.name, item.unit, undefined, false);
         if (analysis.status === 'matched' && analysis.match) {
           item.iiko_product_name = analysis.match.product.name;
           item.iiko_product_id = analysis.match.product.id;
@@ -324,6 +334,8 @@ export class InvoiceWorkflow {
     const analysis = await this.iikoSync.analyzeNomenclature(domain.data.items);
     return {
       invoiceId: id,
+      status: domain.invoice.status,
+      iikoDocument: domain.invoice.iiko_document_id || undefined,
       data: domain.data,
       comparison: this.repo.compareWithHistory(domain.data, 'beyni', id),
       ...(await this.editorReferences()),
@@ -352,6 +364,14 @@ export class InvoiceWorkflow {
     return this.iikoSync.sync(invoiceId);
   }
 
+  allowIikoRetry(invoiceId: number, token: string): boolean {
+    return !this.isSyncInProgress(invoiceId) && this.repo.allowIikoRetry(invoiceId, token);
+  }
+
+  confirmIikoDraftFound(invoiceId: number, token: string, documentNumber: string): boolean {
+    return !this.isSyncInProgress(invoiceId) && this.repo.confirmIikoDraftFound(invoiceId, token, documentNumber);
+  }
+
   rejectInvoice(invoiceId: number): { success: boolean; error?: string } {
     if (this.isSyncInProgress(invoiceId)) {
       return { success: false, error: 'Накладная сейчас отправляется в iiko. Отклонение заблокировано.' };
@@ -360,6 +380,9 @@ export class InvoiceWorkflow {
     if (!domain) return { success: false, error: 'Накладная не найдена' };
     if (domain.invoice.status === 'synced') {
       return { success: false, error: 'Накладная уже была создана в iiko и не может быть отклонена.' };
+    }
+    if (domain.invoice.status === 'needs_review') {
+      return { success: false, error: 'Накладная ждёт проверки в iikoWeb. Отклонение пока недоступно.' };
     }
     return { success: this.repo.updateInvoiceStatus(invoiceId, 'rejected') };
   }
@@ -381,7 +404,8 @@ export class InvoiceWorkflow {
 
   getPhotoPath(invoiceId: number): string | null {
     const domain = this.repo.getInvoice(invoiceId);
-    if (domain?.invoice.local_photo_path && fs.existsSync(domain.invoice.local_photo_path)) {
+    if (!domain?.invoice.local_photo_path && !domain?.invoice.photo_file_id) return null;
+    if (domain.invoice.local_photo_path && fs.existsSync(domain.invoice.local_photo_path)) {
       return domain.invoice.local_photo_path;
     }
     const p = path.resolve(this.photosDir, `${invoiceId}.jpg`);
@@ -389,7 +413,7 @@ export class InvoiceWorkflow {
   }
 
   private hasPhoto(domain: InvoiceDomainRecord): boolean {
-    return Boolean(domain.invoice.photo_file_id || domain.invoice.local_photo_path || this.getPhotoPath(domain.invoice.id));
+    return Boolean(domain.invoice.photo_file_id || this.getPhotoPath(domain.invoice.id));
   }
 
   saveEditSession(userId: number, session: {
@@ -410,29 +434,36 @@ export class InvoiceWorkflow {
   }
 
   /**
-   * Which invoice a chat message edits: the user's active edit session first, then the
-   * card being replied to (looked up by its stored message id), then — for replies to
-   * older messages such as edit prompts — the "#N" in the replied text.
+   * Replies target the referenced card or edit prompt. A session is only a fallback in its own chat.
    */
   resolveEditTarget(input: {
     userId: number;
     chatId: number;
     replyTo?: { messageId: number; text?: string };
   }): number | null {
+    if (input.replyTo) {
+      const byCard = this.repo.findInvoiceIdByCardMessage(input.chatId, input.replyTo.messageId);
+      if (byCard) return byCard;
+
+      const match = input.replyTo.text?.match(/накладн(?:ая|ой) #(\d+)/i);
+      const invoice = match ? this.repo.getInvoice(Number(match[1]))?.invoice : undefined;
+      if (invoice && (!invoice.telegram_chat_id || invoice.telegram_chat_id === input.chatId)) return invoice.id;
+    }
+
     const session = this.repo.getEditSession(input.userId);
-    if (session) return session.invoiceId;
-    if (!input.replyTo) return null;
-
-    const byCard = this.repo.findInvoiceIdByCardMessage(input.chatId, input.replyTo.messageId);
-    if (byCard) return byCard;
-
-    const match = (input.replyTo.text || '').match(/накладн(?:ая|ой) #(\d+)/i);
-    const id = match ? parseInt(match[1], 10) : NaN;
-    return Number.isInteger(id) && this.repo.getInvoice(id) ? id : null;
+    return session?.chatId === input.chatId ? session.invoiceId : null;
   }
 
   updateInvoiceTelegramMessage(invoiceId: number, chatId: number, cardMessageId: number): boolean {
     return this.repo.updateInvoiceTelegramMessage(invoiceId, chatId, cardMessageId);
+  }
+
+  findInvoiceByTelegramInput(chatId: number, messageId: number) {
+    return this.repo.findInvoiceByTelegramInput(chatId, messageId);
+  }
+
+  getInvoiceVersion(invoiceId: number): string | null {
+    return this.repo.getInvoiceVersion(invoiceId);
   }
 
   getLatestInvoice(status?: InvoiceStatus): InvoiceDomainRecord | null {

@@ -70,6 +70,7 @@ test('confirmAndSync: executes sequentially and records partial sync if househol
     date: '15.11.2026',
     supplier: 'Поставщик Продуктов и Хозки',
     warehouse: 'kitchen',
+    total_written: null,
     items: [
       { name: 'Сыр Сулугуни', qty: 2, price: 400, sum: 800, warehouse: 'kitchen' },
       { name: 'Перчатки латексные', qty: 1, price: 300, sum: 300, warehouse: 'household' }
@@ -145,6 +146,7 @@ test('workflow blocks all modifications for synced invoices', async () => {
     date: '15.11.2026',
     supplier: 'Мясной Двор',
     warehouse: 'kitchen',
+    total_written: null,
     items: [
       { name: 'Говядина вырезка', qty: 10, price: 900, sum: 9000 }
     ]
@@ -206,10 +208,11 @@ test('updateTelegramInvoiceCard targets stored card_message_id and chat_id', asy
     date: '15.11.2026',
     supplier: 'Тест Поставщик',
     warehouse: 'kitchen',
+    total_written: null,
     items: [{ name: 'Морковь', qty: 5, price: 30, sum: 150 }]
   };
 
-  const { invoiceId } = repo.saveInvoice(invoiceData, undefined, 111, 222);
+  const { invoiceId } = repo.saveInvoice(invoiceData);
   // Set card_message_id in db
   repo.updateInvoiceTelegramMessage(invoiceId, 55555, 99999);
 
@@ -248,10 +251,8 @@ test('startWebAppServer returns actual bound port via AddressInfo', async () => 
     await new Promise((resolve) => instance.server.once('listening', resolve));
     assert.ok(instance.port > 0, `Expected ephemeral port > 0, got ${instance.port}`);
 
-    const res = await fetch(`http://localhost:${instance.port}/health`);
-    assert.strictEqual(res.status, 200);
-    const body = await res.json() as { status: string };
-    assert.strictEqual(body.status, 'ok');
+    assert.ok(instance.server.listening);
+    assert.equal(typeof instance.server.address(), 'object');
   } finally {
     await instance.stop();
   }

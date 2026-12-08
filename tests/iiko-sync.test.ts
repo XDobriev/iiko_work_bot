@@ -6,6 +6,7 @@ import { IikoInvoiceSync } from '../src/iiko/invoice-sync.js';
 import { InMemoryIikoTransport, InMemoryIikoTransportOptions, IikoDraft } from '../src/iiko/transport.js';
 import { CatalogProduct } from '../src/iiko/matcher.js';
 import { InvoiceData } from '../src/types/index.js';
+import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 
 function setup(products: CatalogProduct[], options: InMemoryIikoTransportOptions = {}) {
   const repo = new InvoicesRepository(getDatabase(':memory:'));
@@ -39,6 +40,26 @@ function tomatoes(): InvoiceData {
     items: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
   };
 }
+
+test('rejected and empty invoices do not reach the iiko transport', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const transport = new InMemoryIikoTransport({ demo: true });
+  const workflow = new InvoiceWorkflow({ repo, iiko: transport });
+  const invoice: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 10, sum: 10 }]
+  };
+  const rejected = repo.saveInvoice(invoice).invoiceId;
+  const empty = repo.saveInvoice({ ...invoice, items: [] }).invoiceId;
+  assert.equal(workflow.rejectInvoice(rejected).success, true);
+
+  assert.match((await workflow.confirmAndSync(rejected)).message || '', /отклонена/);
+  assert.match((await workflow.confirmAndSync(empty)).message || '', /нет позиций/);
+  assert.equal((await workflow.applyHybridEdit(rejected, '1: 2 * 10')).success, false);
+  assert.equal(repo.getInvoice(rejected)?.invoice.status, 'rejected');
+  assert.equal(repo.getInvoice(empty)?.invoice.status, 'pending');
+  assert.equal(transport.drafts.length, 0);
+});
 
 test('single-warehouse invoice: one draft, invoice marked synced, retry is idempotent', async () => {
   const { repo, transport, sync } = setup([{ id: 'p1', name: 'Томаты', unit: 'кг' }]);
@@ -125,6 +146,28 @@ test('mixed invoice is split into kitchen then household drafts with aligned lin
   assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, res.documentNumber);
 });
 
+test('iiko draft converts known metric units without changing line amounts', async () => {
+  const { repo, transport, sync } = setup([
+    { id: 'salt', name: 'Соль', unit: 'кг' },
+    { id: 'oil', name: 'Масло', unit: 'л' },
+    { id: 'spice', name: 'Приправа', unit: 'г' }
+  ]);
+  const { invoiceId } = repo.saveInvoice({
+    ...tomatoes(),
+    items: [
+      { name: 'Соль', qty: 375, unit: 'г', price: 0.5, sum: 187.5 },
+      { name: 'Масло', qty: 250, unit: 'мл', price: 0.8, sum: 200 },
+      { name: 'Приправа', qty: 0.125, unit: 'кг', price: 960, sum: 120 }
+    ]
+  });
+  const result = await sync.sync(invoiceId);
+  assert.equal(result.success, true);
+  assert.deepEqual(transport.drafts[0].lines.map(line => [line.qty, line.price, line.sum]),
+    [[0.375, 500, 187.5], [0.25, 800, 200], [125, 0.96, 120]]);
+  assert.equal(result.unitWarnings?.length, 3);
+  assert.equal(repo.getInvoiceData(invoiceId)?.items[0].qty, 375);
+});
+
 test('household failure after kitchen success is recorded as partial and not retried', async () => {
   const { repo, transport, sync } = setup(catalog, {
     failDraft: (draft: IikoDraft) =>
@@ -144,6 +187,29 @@ test('household failure after kitchen success is recorded as partial and not ret
   const retry = await sync.sync(invoiceId);
   assert.equal(retry.alreadySynced, true);
   assert.equal(transport.drafts.length, 1, 'kitchen draft must not be duplicated');
+});
+
+test('split sync records the kitchen draft before the household request and keeps it after a thrown error', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const { invoiceId } = repo.saveInvoice(mixed);
+  let recordedBeforeHousehold: string | null | undefined;
+  const transport = new InMemoryIikoTransport({
+    products: catalog,
+    beforeDraft: draft => {
+      if (draft.data.warehouse !== 'household') return;
+      recordedBeforeHousehold = repo.getInvoice(invoiceId)?.invoice.iiko_document_id;
+      throw new Error('Connection interrupted');
+    }
+  });
+  const first = await new IikoInvoiceSync(transport, repo).sync(invoiceId).catch(() => undefined);
+  assert.match(recordedBeforeHousehold || '', /Кухня: DOC-0001/);
+  assert.equal(first?.partial, true);
+  assert.match(first?.message || '', /проверьте документы/i);
+
+  const afterRestart = await new IikoInvoiceSync(transport, repo).sync(invoiceId);
+  assert.equal(afterRestart.alreadySynced, true);
+  assert.match(afterRestart.documentNumber || '', /DOC-0001/);
+  assert.equal(transport.drafts.length, 1);
 });
 
 test('kitchen failure leaves the invoice pending for a retry', async () => {
@@ -316,51 +382,99 @@ function mockIiko(t: any, overrides: Record<string, (body: any) => Response> = {
   return writes;
 }
 
-async function draftWithMock(t: any, overrides: Record<string, (body: any) => Response>) {
+async function draftWithMock(t: any, overrides: Record<string, (body: any) => Response>, data = tomatoes()) {
   const { IikoClient } = await import('../src/iiko/client.js');
   const writes = mockIiko(t, overrides);
   const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
-  const res = await client.createDraft({ data: tomatoes(), lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }] });
+  const res = await client.createDraft({ data, lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }] });
   return { res, paths: writes.map(w => w.path), writes };
 }
 
 const networkDown = () => { throw new TypeError('fetch failed'); };
+const invalidLines = () => Response.json({ error: true, errorMessage: 'Неверная единица измерения' }, { status: 422 });
+
+test('IikoClient preserves the ISO date entered on the invoice', async t => {
+  const { res, writes } = await draftWithMock(t, {}, { ...tomatoes(), date: '2025-02-05' });
+  assert.equal(res.success, true);
+  assert.equal(writes.find(write => write.path === '/api/documents/create')?.body.dateIncoming, '2025-02-05T09:00:00+03:00');
+});
+
+test('IikoClient asks for a correction when the invoice date is impossible', async t => {
+  const { res, paths } = await draftWithMock(t, {}, { ...tomatoes(), date: '31.02.2026' });
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /дат[ау].*31\.02\.2026/i);
+  assert.ok(!paths.includes('/api/documents/create'));
+});
+
+test('IikoClient stops before creating a draft if the destination warehouse is missing', async t => {
+  const { res, paths } = await draftWithMock(t, {
+    'GET /api/documents/storage/list': () => Response.json({
+      data: [{ id: 'household', name: 'Хоз склад' }]
+    })
+  });
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /склад.*Кухня.*не найден/i);
+  assert.ok(!paths.includes('/api/documents/create'));
+});
+
+test('IikoClient stops before creating a draft if the warehouse name is ambiguous', async t => {
+  const { res, paths } = await draftWithMock(t, {
+    'GET /api/documents/storage/list': () => Response.json({
+      data: [
+        { id: 'k1', name: 'Кухня Горячий цех' },
+        { id: 'k2', name: 'Кухня Холодный цех' }
+      ]
+    })
+  });
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /несколько складов.*Кухня/i);
+  assert.ok(!paths.includes('/api/documents/create'));
+});
+
+test('IikoClient stops before creating a draft if iiko omits a product template', async t => {
+  const { res, paths } = await draftWithMock(t, {
+    'POST /api/documents/product/ids': () => Response.json([])
+  });
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /Томаты/);
+  assert.ok(!paths.includes('/api/documents/create'));
+});
 
 test('IikoClient.createDraft deletes the unfinished draft when saving the lines fails', async (t) => {
-  const { res, paths, writes } = await draftWithMock(t, { 'POST /api/documents/save/draft-9': networkDown });
+  const { res, paths, writes } = await draftWithMock(t, { 'POST /api/documents/save/draft-9': invalidLines });
   assert.equal(res.success, false);
   assert.deepEqual(paths, ['/api/auth/login', '/api/documents/product/ids', '/api/documents/create', '/api/documents/save/draft-9', '/api/documents/update_status/draft-9']);
   assert.deepEqual(writes.at(-1)!.body, { status: 'DELETED', type: 'INCOMING_INVOICE' });
-  assert.equal(res.message, 'Нет связи с iiko. Незавершённый черновик №0009 в iiko удалён');
+  assert.equal(res.message, 'iiko (422): Неверная единица измерения. Незавершённый черновик №0009 в iiko удалён');
 });
 
 test('IikoClient.createDraft hides the API path and document id when iiko rejects the lines', async (t) => {
   const { res } = await draftWithMock(t, {
-    'POST /api/documents/save/draft-9': () => Response.json({ error: true, errorMessage: 'Неверная единица измерения' }, { status: 500 })
+    'POST /api/documents/save/draft-9': invalidLines
   });
   assert.equal(res.success, false);
   assert.doesNotMatch(res.message || '', /draft-9|\/api\//);
-  assert.equal(res.message, 'iiko (500): Неверная единица измерения. Незавершённый черновик №0009 в iiko удалён');
+  assert.equal(res.message, 'iiko (422): Неверная единица измерения. Незавершённый черновик №0009 в iiko удалён');
 });
 
 test('IikoClient.createDraft omits the number of a draft iiko created without one', async (t) => {
   const { res } = await draftWithMock(t, {
     'POST /api/documents/create': () => Response.json({ data: { id: 'draft-9', documentNumber: '' } }),
-    'POST /api/documents/save/draft-9': () => { throw new TypeError('fetch failed'); }
+    'POST /api/documents/save/draft-9': invalidLines
   });
-  assert.equal(res.message, 'Нет связи с iiko. Незавершённый черновик в iiko удалён');
+  assert.equal(res.message, 'iiko (422): Неверная единица измерения. Незавершённый черновик в iiko удалён');
 });
 
 test('IikoClient.createDraft reports a create answer without a document id in Russian', async (t) => {
   const { res, paths } = await draftWithMock(t, { 'POST /api/documents/create': () => Response.json({ data: null }) });
   assert.equal(res.success, false);
-  assert.equal(res.message, 'iiko не вернул номер созданного документа');
+  assert.match(res.message || '', /^iiko не вернул номер созданного документа.*проверьте/is);
   assert.ok(!paths.some(p => p.includes('update_status')));
 });
 
 test('IikoClient.createDraft names the leftover draft by number when the cleanup also fails', async (t) => {
   const { res } = await draftWithMock(t, {
-    'POST /api/documents/save/draft-9': networkDown,
+    'POST /api/documents/save/draft-9': invalidLines,
     'POST /api/documents/update_status/draft-9': networkDown
   });
   assert.equal(res.success, false);
@@ -373,6 +487,133 @@ test('IikoClient.createDraft does not try a cleanup when nothing was created', a
   assert.equal(res.success, false);
   assert.ok(!paths.includes('/api/documents/create'));
   assert.ok(!paths.some(p => p.includes('update_status')));
+});
+
+test('IikoClient asks staff to verify drafts if the create request loses its response', async t => {
+  const { res, paths } = await draftWithMock(t, { 'POST /api/documents/create': networkDown });
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /проверьте.*«Документы».*повтор/i);
+  assert.equal(paths.filter(path => path === '/api/documents/create').length, 1);
+  assert.ok(!paths.some(path => path.includes('update_status')));
+});
+
+test('a lost save response keeps the known draft for review without deleting or resending it', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const writes = mockIiko(t, {
+    'GET /api/documents/product/short_list': () => Response.json([{ id: 'p1', name: 'Томаты', unit: 'кг' }]),
+    'POST /api/documents/save/draft-9': networkDown
+  });
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({
+    repo, iiko: new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' })
+  });
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+
+  const result = await workflow.confirmAndSync(invoiceId);
+  assert.equal(result.requiresReview, true);
+  assert.equal(result.documentNumber, '0009');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'needs_review');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '0009');
+  assert.ok(!writes.some(write => write.path.includes('update_status')));
+
+  assert.equal((await workflow.confirmAndSync(invoiceId)).requiresReview, true);
+  assert.equal(writes.filter(write => write.path === '/api/documents/create').length, 1);
+  assert.ok(result.reviewToken);
+  assert.equal(workflow.confirmIikoDraftFound(invoiceId, result.reviewToken, '0009'), true);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
+});
+
+test('a gateway response during save leaves the draft available for review', async t => {
+  const { res, paths } = await draftWithMock(t, {
+    'POST /api/documents/save/draft-9': () => new Response('<html>gateway timeout</html>', { status: 504 })
+  });
+  assert.equal(res.requiresReview, true);
+  assert.equal(res.documentNumber, '0009');
+  assert.doesNotMatch(res.message || '', /<html>|draft-9|\/api\//);
+  assert.ok(!paths.some(path => path.includes('update_status')));
+});
+
+test('a lost create response survives a restart and requires explicit review before any retry', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  let attempts = 0;
+  const writes = mockIiko(t, {
+    'GET /api/documents/product/short_list': () => Response.json([{ id: 'p1', name: 'Томаты', unit: 'кг' }]),
+    'POST /api/documents/create': () => {
+      if (++attempts === 1) return networkDown();
+      return Response.json({ data: { id: 'draft-9', documentNumber: '0009' } });
+    }
+  });
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const makeWorkflow = () => new InvoiceWorkflow({
+    repo, iiko: new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' })
+  });
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+  const interrupted = await makeWorkflow().confirmAndSync(invoiceId);
+  assert.equal(interrupted.requiresReview, true);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'needs_review');
+
+  const restarted = makeWorkflow();
+  assert.equal((await restarted.confirmAndSync(invoiceId)).requiresReview, true);
+  assert.equal(attempts, 1);
+  assert.equal((await restarted.applyHybridEdit(invoiceId, '1: 2 * 50')).success, false);
+  assert.equal(restarted.rejectInvoice(invoiceId).success, false);
+  assert.ok(interrupted.reviewToken);
+  assert.equal(restarted.allowIikoRetry(invoiceId, interrupted.reviewToken), true);
+  assert.equal(attempts, 1);
+
+  assert.equal((await restarted.confirmAndSync(invoiceId)).success, true);
+  assert.equal(attempts, 2);
+  assert.equal(writes.filter(write => write.path === '/api/documents/save/draft-9').length, 1);
+});
+
+test('older review confirmations cannot release a newer attempt', () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+  const raw = repo.getInvoice(invoiceId)?.invoice.raw_json;
+  const first = repo.reserveForIiko(invoiceId, raw);
+  assert.ok(first);
+  assert.equal(repo.allowIikoRetry(invoiceId, first), true);
+  const next = repo.reserveForIiko(invoiceId, raw);
+  assert.ok(next);
+  assert.notEqual(next, first);
+  assert.equal(repo.allowIikoRetry(invoiceId, first), false);
+  assert.equal(repo.confirmIikoDraftFound(invoiceId, first, '0009'), false);
+  assert.equal(repo.confirmIikoDraftFound(invoiceId, next, '0009'), true);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '0009');
+});
+
+test('another workflow updating lines while the catalog loads invalidates the outgoing draft', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+  const products = [{ id: 'p1', name: 'Томаты', unit: 'кг' }];
+  const transport = new InMemoryIikoTransport({ products });
+  const editor = new InvoiceWorkflow({ repo, iiko: transport });
+  const originalGetProducts = transport.getProducts.bind(transport);
+  transport.getProducts = async () => {
+    assert.equal(editor.applyTextEdit(invoiceId, '1: 2 * 100').success, true);
+    return originalGetProducts();
+  };
+  const result = await new IikoInvoiceSync(transport, repo).sync(invoiceId);
+  assert.equal(result.success, false);
+  assert.equal(transport.drafts.length, 0);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'pending');
+  assert.equal(repo.getInvoiceData(invoiceId)?.items[0].qty, 2);
+});
+
+test('IikoClient caps waiting for requests and explains an iiko timeout', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  let requestSignal: AbortSignal | undefined;
+  t.mock.method(globalThis, 'fetch', async (_input: string, init?: RequestInit) => {
+    requestSignal = init?.signal || undefined;
+    throw new DOMException('Timed out', 'TimeoutError');
+  });
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const res = await client.createDraft({
+    data: tomatoes(), lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }]
+  });
+  assert.ok(requestSignal instanceof AbortSignal);
+  assert.match(res.message || '', /iiko не ответил вовремя/);
 });
 
 test('split sync: a failed household save reports partial success without promising a retry', async (t) => {
@@ -393,7 +634,7 @@ test('split sync: a failed household save reports partial success without promis
       case 'GET /api/stores/list': return Response.json({ stores: [{ id: 'store' }] });
       case 'POST /api/documents/create': created++; return Response.json({ data: { id: `d${created}`, documentNumber: `000${created}` } });
       case 'POST /api/documents/save/d1': return Response.json({ error: false });
-      case 'POST /api/documents/save/d2': throw new TypeError('fetch failed');
+      case 'POST /api/documents/save/d2': return invalidLines();
       case 'POST /api/documents/update_status/d2': return Response.json({ error: false });
     }
     throw new Error(`unexpected ${key}`);

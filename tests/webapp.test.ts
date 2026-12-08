@@ -1,11 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
-import { startWebAppServer } from '../src/webapp/server.js';
+import { createWebAppRequestHandler } from '../src/webapp/server.js';
+import { webAppFetch } from './helpers/webapp-request.js';
 import { InvoiceData } from '../src/types/index.js';
+
+test('Mini App preserves UTF-8 text across HTTP chunks and rejects oversized saves', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo });
+  const data: InvoiceData = {
+    date: '08.12.2026', supplier: 'Фермеры', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 90, sum: 90 }]
+  };
+  const { invoiceId } = repo.saveInvoice(data);
+  const request = webAppFetch(createWebAppRequestHandler(workflow));
+  const path = `/api/invoice/${invoiceId}`;
+  const edited = { ...data, supplier: 'Чистая ферма' };
+  const utf8 = Buffer.from(JSON.stringify(edited), 'utf8');
+  const cut = utf8.indexOf(Buffer.from('Ч', 'utf8')) + 1;
+  assert.ok(cut > 1);
+  const saved = await request(path, { method: 'POST', body: [utf8.subarray(0, cut), utf8.subarray(cut)] });
+  assert.equal(saved.status, 200);
+  assert.equal(repo.getInvoiceData(invoiceId)?.supplier, 'Чистая ферма');
+
+  const tooLarge = await request(path, { method: 'POST', body: Buffer.alloc(5 * 1024 * 1024 + 1, 0x20) });
+  assert.equal(tooLarge.status, 413);
+  assert.equal(repo.getInvoiceData(invoiceId)?.supplier, 'Чистая ферма');
+
+  const invalidTotal = await request(path, {
+    method: 'POST',
+    body: JSON.stringify({ ...edited, items: [{ name: 'Лук', qty: 1e200, price: 1e200, sum: 0 }] })
+  });
+  assert.equal(invalidTotal.status, 400);
+  assert.equal(repo.getInvoiceData(invoiceId)?.items[0].sum, 90);
+});
+
+test('Mini App returns an HTTP error when the invoice cannot be loaded and still serves subsequent requests', async t => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo });
+  t.mock.method(workflow, 'editorView', async () => { throw new Error('test data source unavailable'); });
+  const request = webAppFetch(createWebAppRequestHandler(workflow));
+
+  const failed = await request('/api/invoice/latest');
+  assert.equal(failed.status, 500);
+  assert.doesNotMatch(await failed.text(), /test data source unavailable/);
+  assert.equal((await request('/health')).status, 200);
+});
 
 test('WebApp Server: end-to-end API, static serving, and CORS', async () => {
   // Use in-memory SQLite database initialized with full schema
@@ -28,148 +70,140 @@ test('WebApp Server: end-to-end API, static serving, and CORS', async () => {
 
   const { invoiceId } = repo.saveInvoice(initialData);
 
-  // Start webapp on random free port with onInvoiceUpdated callback
-  let updatedInvoiceIdFromCallback: number | null = null;
-  let callbackCardText: string | null = null;
+  // Pass requests through the same HTTP handler used by the server.
+  const updates: Array<{ invoiceId: number; cardText: string }> = [];
 
-  const webapp = startWebAppServer(workflow, 0, {
+  const request = webAppFetch(createWebAppRequestHandler(workflow, {
     onInvoiceUpdated: (invId, cardText) => {
-      updatedInvoiceIdFromCallback = invId;
-      callbackCardText = cardText;
+      updates.push({ invoiceId: invId, cardText });
     }
+  }));
+
+  // 1. Health Check
+  const healthRes = await request(`/health`);
+  assert.equal(healthRes.status, 200);
+  const healthJson = await healthRes.json() as { status: string };
+  assert.equal(healthJson.status, 'ok');
+
+  // 2. CORS Preflight
+  const corsRes = await request(`/api/invoice/${invoiceId}`, { method: 'OPTIONS' });
+  assert.equal(corsRes.status, 204);
+  assert.equal(corsRes.headers.get('access-control-allow-origin'), '*');
+
+  // 3. Static WebApp HTML
+  const htmlRes = await request(`/webapp`);
+  assert.equal(htmlRes.status, 200);
+  const htmlText = await htmlRes.text();
+  assert.ok(htmlText.includes('telegram-web-app.js'), 'HTML should contain telegram-web-app script');
+  assert.ok(htmlText.includes('Редактор накладной'), 'HTML should contain editor title');
+  assert.ok(htmlText.includes('disableVerticalSwipes'), 'HTML should configure disableVerticalSwipes');
+  assert.ok(htmlText.includes('iiko-matcher-box'), 'HTML should contain iiko matcher UI box');
+
+  // 4. GET /api/invoice/latest
+  const latestRes = await request(`/api/invoice/latest`);
+  assert.equal(latestRes.status, 200);
+  const latestJson = await latestRes.json() as { success: boolean; invoiceId: number; data: InvoiceData };
+  assert.equal(latestJson.success, true);
+  assert.equal(latestJson.invoiceId, invoiceId);
+
+  // 5. GET /api/invoices/recent
+  const recentRes = await request(`/api/invoices/recent`);
+  assert.equal(recentRes.status, 200);
+  const recentJson = await recentRes.json() as { success: boolean; invoices: Array<{ id: number }> };
+  assert.equal(recentJson.success, true);
+  assert.ok(recentJson.invoices.some(inv => inv.id === invoiceId));
+
+  // 6. GET /api/invoice/:id
+  const invRes = await request(`/api/invoice/${invoiceId}`);
+  assert.equal(invRes.status, 200);
+  const invJson = await invRes.json() as {
+    success: boolean;
+    data: InvoiceData;
+    knownItems: string[];
+    recentInvoices: Array<{ id: number }>;
+    catalogProducts: any[];
+    matcherAnalysis: any;
+  };
+  assert.equal(invJson.success, true);
+  assert.equal(invJson.data.supplier, 'ООО Мясокомбинат');
+  assert.equal(invJson.data.items.length, 2);
+  assert.ok(Array.isArray(invJson.recentInvoices));
+  assert.ok(Array.isArray(invJson.catalogProducts));
+  assert.ok(invJson.matcherAnalysis);
+  assert.ok(Array.isArray(invJson.matcherAnalysis.items));
+
+  // 6.1. GET /api/match-item
+  const matchItemRes = await request(`/api/match-item?name=Говядина`);
+  assert.equal(matchItemRes.status, 200);
+  const matchItemJson = await matchItemRes.json() as { success: boolean; analysis: any };
+  assert.equal(matchItemJson.success, true);
+  assert.ok(matchItemJson.analysis);
+  assert.ok(matchItemJson.analysis.status);
+
+  // 7. POST /api/invoice/:id (Edit via WebApp)
+  const updatedData: InvoiceData = {
+    date: '14.11.2026',
+    supplier: 'ООО Мясокомбинат Люкс',
+    warehouse: 'household',
+    items: [
+      { name: 'Говядина вырезка', qty: 6, price: 950, sum: 5700, unit: 'кг' },
+      { name: 'Специи', qty: 2, price: 150, sum: 300, unit: 'уп' }
+    ],
+    total_written: 6000
+  };
+
+  const editRes = await request(`/api/invoice/${invoiceId}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      data: updatedData,
+      mappings: [
+        { rawName: 'Говядина вырезка', iikoProductName: 'Говядина (вырезка охл)', iikoProductId: 'iiko-gov-01' }
+      ]
+    })
   });
 
-  try {
-    const baseUrl = `http://localhost:${webapp.port}`;
+  assert.equal(editRes.status, 200);
+  const editJson = await editRes.json() as { success: boolean; data: InvoiceData };
+  assert.equal(editJson.success, true);
+  assert.equal(editJson.data.warehouse, 'household');
+  assert.equal(editJson.data.items.length, 2);
 
-    // 1. Health Check
-    const healthRes = await fetch(`${baseUrl}/health`);
-    assert.equal(healthRes.status, 200);
-    const healthJson = await healthRes.json() as { status: string };
-    assert.equal(healthJson.status, 'ok');
+  // Verify onInvoiceUpdated callback was fired!
+  assert.equal(updates[0]?.invoiceId, invoiceId);
+  assert.match(updates[0]?.cardText || '', /Хоз склад/);
 
-    // 2. CORS Preflight
-    const corsRes = await fetch(`${baseUrl}/api/invoice/${invoiceId}`, { method: 'OPTIONS' });
-    assert.equal(corsRes.status, 204);
-    assert.equal(corsRes.headers.get('access-control-allow-origin'), '*');
+  // Verify persisted in SQLite
+  const verifyDomain = repo.getInvoice(invoiceId);
+  assert.ok(verifyDomain);
+  assert.equal(verifyDomain.data.supplier, 'ООО Мясокомбинат Люкс');
+  assert.equal(verifyDomain.data.warehouse, 'household');
+  assert.equal(verifyDomain.invoice.total_calculated, 6000);
 
-    // 3. Static WebApp HTML
-    const htmlRes = await fetch(`${baseUrl}/webapp`);
-    assert.equal(htmlRes.status, 200);
-    const htmlText = await htmlRes.text();
-    assert.ok(htmlText.includes('telegram-web-app.js'), 'HTML should contain telegram-web-app script');
-    assert.ok(htmlText.includes('Редактор накладной'), 'HTML should contain editor title');
-    assert.ok(htmlText.includes('disableVerticalSwipes'), 'HTML should configure disableVerticalSwipes');
-    assert.ok(htmlText.includes('iiko-matcher-box'), 'HTML should contain iiko matcher UI box');
+  // Verify mapping was saved
+  const mapping = repo.findProductMapping('Говядина вырезка');
+  assert.ok(mapping);
+  assert.equal(mapping.iikoProductName, 'Говядина (вырезка охл)');
 
-    // 4. GET /api/invoice/latest
-    const latestRes = await fetch(`${baseUrl}/api/invoice/latest`);
-    assert.equal(latestRes.status, 200);
-    const latestJson = await latestRes.json() as { success: boolean; invoiceId: number; data: InvoiceData };
-    assert.equal(latestJson.success, true);
-    assert.equal(latestJson.invoiceId, invoiceId);
+  // 8. GET /api/products
+  const prodRes = await request(`/api/products`);
+  assert.equal(prodRes.status, 200);
+  const prodJson = await prodRes.json() as { success: boolean; mappings: Array<{ raw_name: string }> };
+  assert.equal(prodJson.success, true);
+  assert.ok(prodJson.mappings.some(m => m.raw_name === 'Говядина вырезка'));
 
-    // 5. GET /api/invoices/recent
-    const recentRes = await fetch(`${baseUrl}/api/invoices/recent`);
-    assert.equal(recentRes.status, 200);
-    const recentJson = await recentRes.json() as { success: boolean; invoices: Array<{ id: number }> };
-    assert.equal(recentJson.success, true);
-    assert.ok(recentJson.invoices.some(inv => inv.id === invoiceId));
-
-    // 6. GET /api/invoice/:id
-    const invRes = await fetch(`${baseUrl}/api/invoice/${invoiceId}`);
-    assert.equal(invRes.status, 200);
-    const invJson = await invRes.json() as {
-      success: boolean;
-      data: InvoiceData;
-      knownItems: string[];
-      recentInvoices: Array<{ id: number }>;
-      catalogProducts: any[];
-      matcherAnalysis: any;
-    };
-    assert.equal(invJson.success, true);
-    assert.equal(invJson.data.supplier, 'ООО Мясокомбинат');
-    assert.equal(invJson.data.items.length, 2);
-    assert.ok(Array.isArray(invJson.recentInvoices));
-    assert.ok(Array.isArray(invJson.catalogProducts));
-    assert.ok(invJson.matcherAnalysis);
-    assert.ok(Array.isArray(invJson.matcherAnalysis.items));
-
-    // 6.1. GET /api/match-item
-    const matchItemRes = await fetch(`${baseUrl}/api/match-item?name=Говядина`);
-    assert.equal(matchItemRes.status, 200);
-    const matchItemJson = await matchItemRes.json() as { success: boolean; analysis: any };
-    assert.equal(matchItemJson.success, true);
-    assert.ok(matchItemJson.analysis);
-    assert.ok(matchItemJson.analysis.status);
-
-    // 7. POST /api/invoice/:id (Edit via WebApp)
-    const updatedData: InvoiceData = {
-      date: '14.11.2026',
-      supplier: 'ООО Мясокомбинат Люкс',
-      warehouse: 'household',
-      items: [
-        { name: 'Говядина вырезка', qty: 6, price: 950, sum: 5700, unit: 'кг' },
-        { name: 'Специи', qty: 2, price: 150, sum: 300, unit: 'уп' }
-      ],
-      total_written: 6000
-    };
-
-    const editRes = await fetch(`${baseUrl}/api/invoice/${invoiceId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        data: updatedData,
-        mappings: [
-          { rawName: 'Говядина вырезка', iikoProductName: 'Говядина (вырезка охл)', iikoProductId: 'iiko-gov-01' }
-        ]
-      })
-    });
-
-    assert.equal(editRes.status, 200);
-    const editJson = await editRes.json() as { success: boolean; data: InvoiceData };
-    assert.equal(editJson.success, true);
-    assert.equal(editJson.data.warehouse, 'household');
-    assert.equal(editJson.data.items.length, 2);
-
-    // Verify onInvoiceUpdated callback was fired!
-    assert.equal(updatedInvoiceIdFromCallback, invoiceId);
-    assert.ok(callbackCardText && callbackCardText.includes('Хоз склад'));
-
-    // Verify persisted in SQLite
-    const verifyDomain = repo.getInvoice(invoiceId);
-    assert.ok(verifyDomain);
-    assert.equal(verifyDomain.data.supplier, 'ООО Мясокомбинат Люкс');
-    assert.equal(verifyDomain.data.warehouse, 'household');
-    assert.equal(verifyDomain.invoice.total_calculated, 6000);
-
-    // Verify mapping was saved
-    const mapping = repo.findProductMapping('Говядина вырезка');
-    assert.ok(mapping);
-    assert.equal(mapping.iikoProductName, 'Говядина (вырезка охл)');
-
-    // 8. GET /api/products
-    const prodRes = await fetch(`${baseUrl}/api/products`);
-    assert.equal(prodRes.status, 200);
-    const prodJson = await prodRes.json() as { success: boolean; mappings: Array<{ raw_name: string }> };
-    assert.equal(prodJson.success, true);
-    assert.ok(prodJson.mappings.some(m => m.raw_name === 'Говядина вырезка'));
-
-    // 9. POST /api/mapping
-    const mapRes = await fetch(`${baseUrl}/api/mapping`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        rawName: 'Кинза свежая',
-        iikoProductName: 'Кинза зелень',
-        iikoProductId: 'iiko-kinza-12'
-      })
-    });
-    assert.equal(mapRes.status, 200);
-    const verifyKinza = repo.findProductMapping('Кинза свежая');
-    assert.ok(verifyKinza);
-    assert.equal(verifyKinza.iikoProductName, 'Кинза зелень');
-  } finally {
-    await webapp.stop();
-  }
+  // 9. POST /api/mapping
+  const mapRes = await request(`/api/mapping`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      rawName: 'Кинза свежая',
+      iikoProductName: 'Кинза зелень',
+      iikoProductId: 'iiko-kinza-12'
+    })
+  });
+  assert.equal(mapRes.status, 200);
+  const verifyKinza = repo.findProductMapping('Кинза свежая');
+  assert.ok(verifyKinza);
+  assert.equal(verifyKinza.iikoProductName, 'Кинза зелень');
 });

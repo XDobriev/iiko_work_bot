@@ -43,6 +43,7 @@ function createMockWorkflow(processingDelayMs = 20, shouldFailId?: number) {
     date: '16.11.2026',
     supplier: 'Бойня Тест',
     warehouse: 'kitchen',
+    total_written: null,
     items: [{ name: 'Мясо', qty: 10, price: 500, sum: 5000, unit: 'кг' }]
   };
 
@@ -68,7 +69,7 @@ function createMockWorkflow(processingDelayMs = 20, shouldFailId?: number) {
       return {
         invoiceId: currentId,
         data: mockData,
-        comparison: { previousInvoicesCount: 0, priceChanges: [], duplicateDetected: false },
+        comparison: emptyComparison,
         cardText: `Накладная #${currentId}`,
         hasPhoto: true
       };
@@ -89,7 +90,7 @@ function createMockWorkflow(processingDelayMs = 20, shouldFailId?: number) {
       return {
         invoiceId: currentId,
         data: mockData,
-        comparison: { previousInvoicesCount: 0, priceChanges: [], duplicateDetected: false },
+        comparison: emptyComparison,
         cardText: `🎙 Голосовая накладная #${currentId}`,
         hasPhoto: false
       };
@@ -98,6 +99,10 @@ function createMockWorkflow(processingDelayMs = 20, shouldFailId?: number) {
 
   return { workflow, processedTasks };
 }
+
+const emptyComparison: ProcessInvoiceResult['comparison'] = {
+  isDuplicate: false, priceComparisons: [], totalPriceDelta: 0, mathDiscrepancy: false, discrepancyDiff: 0
+};
 
 test('InvoiceQueue executes tasks strictly sequentially (concurrency: 1) with FIFO order', async () => {
   const { api, calls } = createMockTelegramApi();
@@ -239,6 +244,17 @@ test('InvoiceQueue supports voice recognition tasks in same queue pipeline', asy
   assert.strictEqual(deleteCalls.length, 2);
 });
 
+test('InvoiceQueue falls back to a new message when it cannot edit the recognition error', async () => {
+  const { api, calls } = createMockTelegramApi();
+  const { workflow } = createMockWorkflow(1, 1);
+  api.editMessageText = async () => { throw new Error('progress message was deleted'); };
+  const queue = new InvoiceQueue({ workflow, api });
+
+  await assert.rejects(queue.enqueuePhoto({ chatId: 300, messageId: 1, photoBuffer: Buffer.from('photo1') }),
+    /Сбой обработки накладной/);
+  assert.ok(calls.some(call => call.type === 'send' && call.text?.includes('Ошибка распознавания')));
+});
+
 test('InvoiceQueue handles task #1 failure cleanly and continues subsequent tasks', async () => {
   const { api, calls } = createMockTelegramApi();
   // Task 1 fails
@@ -333,7 +349,7 @@ test('InvoiceQueue prevents deadlock when Telegram sendMessage is slower than fa
       return {
         invoiceId: id,
         data: {} as any,
-        comparison: { previousInvoicesCount: 0, priceChanges: [], duplicateDetected: false },
+        comparison: emptyComparison,
         cardText: `Invoice #${id}`,
         hasPhoto: true
       };
@@ -386,7 +402,7 @@ test('InvoiceQueue guarantees strict FIFO ordering even if Telegram network late
       return {
         invoiceId: 1,
         data: {} as any,
-        comparison: { previousInvoicesCount: 0, priceChanges: [], duplicateDetected: false },
+        comparison: emptyComparison,
         cardText: 'Card',
         hasPhoto: true
       };

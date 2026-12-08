@@ -7,14 +7,20 @@ import { classifyItemWarehouse } from './warehouse-classifier.js';
  * No I/O here — persistence happens in InvoicesRepository.commitEdit.
  */
 
+const moneyFormatter = new Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 2 });
+
+export function roundMoney(amount: number): number {
+  return Number(moneyFormatter.format(amount));
+}
+
 /** Sum of a single line: the stored sum when present, otherwise qty × price. */
 export function lineSum(item: Pick<InvoiceItem, 'qty' | 'price' | 'sum'>): number {
-  return item.sum || (item.qty || 0) * (item.price || 0);
+  return roundMoney(item.sum || (item.qty || 0) * (item.price || 0));
 }
 
 /** Calculated total of all lines, rounded to kopecks. */
 export function invoiceTotal(data: Pick<InvoiceData, 'items'>): number {
-  return Math.round((data.items || []).reduce((acc, it) => acc + lineSum(it), 0) * 100) / 100;
+  return roundMoney((data.items || []).reduce((acc, it) => acc + lineSum(it), 0));
 }
 
 /** Enforces schema invariants: non-negative qty/price, recomputed sums, warehouse and unit per line. */
@@ -27,7 +33,7 @@ export function normalizeInvoiceData(data: InvoiceData): InvoiceData {
       ...item,
       qty,
       price,
-      sum: Math.round(qty * price * 100) / 100,
+      sum: roundMoney(qty * price),
       warehouse: item.warehouse || classifyItemWarehouse(item.name, undefined, fallbackWh),
       unit: item.unit || 'шт'
     };
