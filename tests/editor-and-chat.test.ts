@@ -126,7 +126,7 @@ test('Telegram editing keeps long invoice templates out of copyable text', () =>
     `${index + 1}. Позиция с длинным названием: 1 кг * 20`).join('\n');
   for (const text of [editPromptText(7, longInvoice), editAppliedText(7, 'Готово', longInvoice)]) {
     assert.ok(text.length <= 4096);
-    assert.match(text, /точечные команды|по номеру строки/);
+    assert.match(text, /Полный список позиций доступен в Mini App/);
     assert.doesNotMatch(text, /<pre><code>/);
   }
   assert.match(editPromptText(7, '1. Лук: 1 кг * 20'), /<pre><code>1\. Лук/);

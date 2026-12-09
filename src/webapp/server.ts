@@ -150,6 +150,7 @@ function resolveHtmlPath(): string | null {
 
 export interface WebAppServerOptions {
   onInvoiceUpdated?: (invoiceId: number, cardText: string, hasPhoto: boolean) => Promise<void> | void;
+  downloadInvoicePhoto?: (fileId: string) => Promise<Buffer>;
   botToken?: string;
   requireAuth?: boolean;
   allowedUserIds?: number[];
@@ -197,6 +198,7 @@ export function createWebAppRequestHandler(
 
     // 2.1. Authentication middleware for /api/* endpoints
     if (pathname.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
       const botToken = options?.botToken || config.telegram.token;
       const requireAuth = options?.requireAuth ?? false;
       const initData = extractTelegramInitData(req, parsedUrl);
@@ -230,13 +232,34 @@ export function createWebAppRequestHandler(
     // 3. GET /api/invoice/latest and GET /api/invoice/:id — editor view
     const invoiceMatch = pathname.match(/^\/api\/invoice\/(\d+)$/);
     if (req.method === 'GET' && (pathname === '/api/invoice/latest' || invoiceMatch)) {
-      const view = await workflow.editorView(invoiceMatch ? parseInt(invoiceMatch[1], 10) : 'latest');
+      const id = invoiceMatch ? Number(invoiceMatch[1]) : 'latest';
+      const view = parsedUrl.searchParams.get('includeReferences') === '0'
+        ? workflow.editorInvoice(id)
+        : await workflow.editorView(id);
       if (!view) {
         const message = invoiceMatch ? 'Накладная не найдена' : 'В базе пока нет накладных';
         sendJson(res, 404, { success: false, message });
         return;
       }
       sendJson(res, 200, { success: true, ...view });
+      return;
+    }
+
+    const photoMatch = pathname.match(/^\/api\/invoice\/(\d+)\/photo$/);
+    if (req.method === 'GET' && photoMatch) {
+      const id = Number(photoMatch[1]);
+      const photoPath = workflow.getPhotoPath(id);
+      let photo: Buffer | undefined = photoPath ? await fs.promises.readFile(photoPath).catch(() => undefined) : undefined;
+      if (!photo?.length && options?.downloadInvoicePhoto) {
+        const fileId = workflow.getPhotoFileId(id);
+        if (fileId) photo = await options.downloadInvoicePhoto(fileId);
+      }
+      if (!photo?.length) {
+        sendJson(res, 404, { success: false, message: 'Фото накладной не найдено' });
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff' });
+      res.end(photo);
       return;
     }
 
@@ -289,7 +312,7 @@ export function createWebAppRequestHandler(
 
     // 7. GET /api/products (autocomplete / catalog)
     if (pathname === '/api/products' && req.method === 'GET') {
-      sendJson(res, 200, { success: true, ...(await workflow.editorReferences({ knownItems: 100, suppliers: 50 })) });
+      sendJson(res, 200, { success: true, ...(await workflow.editorReferences(100)) });
       return;
     }
 

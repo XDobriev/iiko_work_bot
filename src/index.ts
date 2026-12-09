@@ -1,6 +1,7 @@
 import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
+import { downloadTelegramFile } from './bot/invoice-card.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -62,6 +63,7 @@ async function main() {
         requireAuth: config.webapp.requireAuth,
         botToken: config.telegram.token,
         allowedUserIds: config.telegram.allowedUserIds,
+        downloadInvoicePhoto: fileId => downloadTelegramFile(bot.api, fileId, 'фото'),
         onInvoiceUpdated: async (invoiceId, cardText, hasPhoto) => {
           await updateTelegramInvoiceCard(bot, workflow, invoiceId, cardText, hasPhoto);
         }

@@ -271,8 +271,42 @@ test('Telegram lists unfinished invoices from the current chat, opens cards and 
   repo.updateInvoiceStatus(recentDraft, 'synced', '0019');
   await bot.handleUpdate({ update_id: 5, message: { message_id: 5, date: 0, from: user, chat: groupChat, text: '/history',
     entities: [{ type: 'bot_command', offset: 0, length: 8 }] } });
-  assert.match(messages.at(-1)?.text || '', new RegExp(`/invoice_${recentDraft}\\b`));
-  assert.doesNotMatch(messages.at(-1)?.text || '', new RegExp(`/invoice_${recentOther}\\b`));
+  assert.doesNotMatch(messages.at(-1)?.text || '', /\/invoice_\d+/);
+  const historyButtons = messages.at(-1)?.reply_markup?.inline_keyboard.flat() || [];
+  assert.ok(historyButtons.some(button => button.text === `#${recentDraft}` && button.callback_data === `work_invoice:${recentDraft}`));
+  assert.ok(!historyButtons.some(button => button.callback_data === `work_invoice:${recentOther}`));
+  await click(`work_invoice:${recentDraft}`, 6);
+  assert.match(messages.at(-1)?.text || '', /Документ в iiko.*0019/s);
+});
+
+test('Telegram opens a group invoice editor via a private button without requiring a typed command', async t => {
+  const { bot, repo } = setup();
+  t.mock.property(config.webapp, 'url', 'https://webapp.test');
+  const invoiceId = repo.saveInvoice(intakeInvoice, { chatId: groupChat.id }).invoiceId;
+  const messages: Array<{ chat_id: number; reply_markup?: { inline_keyboard: Array<Array<{
+    text: string; callback_data?: string; web_app?: { url: string };
+  }>> } }> = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'sendMessage') messages.push(payload as typeof messages[number]);
+    return { ok: true, result: { message_id: 50 + messages.length } } as any;
+  });
+  const click = async (data: string, chat: typeof groupChat | typeof privateChat, updateId: number) => bot.handleUpdate({
+    update_id: updateId,
+    callback_query: {
+      id: `review-${updateId}`, from: user, chat_instance: 'group', data,
+      message: { message_id: 50, date: 0, from: botInfo, chat, text: 'Накладная' }
+    }
+  });
+  await click(`work_invoice:${invoiceId}`, groupChat, 1);
+  assert.ok(messages[0]?.reply_markup?.inline_keyboard.flat().some(button =>
+    button.text === 'Сверить и исправить' && button.callback_data === `open_editor:${invoiceId}`));
+  await click(`open_editor:${invoiceId}`, privateChat, 2);
+  assert.equal(messages.length, 1, 'cannot use another chat to request an editor link');
+  await click(`open_editor:${invoiceId}`, groupChat, 3);
+  assert.equal(messages[1]?.chat_id, user.id);
+  const link = messages[1]?.reply_markup?.inline_keyboard[0][0]?.web_app?.url;
+  assert.equal(link && new URL(link).searchParams.get('invoiceId'), String(invoiceId));
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.telegram_chat_id, groupChat.id);
 });
 
 test('Telegram starts a new invoice without carrying over the edit session in that chat', async () => {

@@ -34,6 +34,7 @@ export interface IikoDraftResult {
  */
 export interface IikoTransport {
   getProducts(): Promise<CatalogProduct[]>;
+  getSuppliers?(): Promise<Array<{ name: string }>>;
   createDraft(draft: IikoDraft): Promise<IikoDraftResult>;
   clearProductsCache?(): void;
 }

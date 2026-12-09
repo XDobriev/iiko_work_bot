@@ -46,6 +46,13 @@ export function normalizeIikoName(name: string): string {
     .trim();
 }
 
+export function findUniqueIikoName<T extends { name: string }>(entities: T[], name: string): T | undefined {
+  const wanted = normalizeIikoName(name);
+  if (!wanted || wanted === 'не указан') return undefined;
+  const matches = entities.filter(entity => normalizeIikoName(entity.name) === wanted);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 export function tokenizeName(name: string): string[] {
   const norm = normalizeIikoName(name);
   return norm

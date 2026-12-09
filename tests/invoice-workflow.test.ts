@@ -34,6 +34,26 @@ class MockRecognizer implements InvoiceRecognizer {
   }
 }
 
+test('photo intake uses canonical iiko suppliers and leaves unverified product names as recognized', async () => {
+  const data: InvoiceData = {
+    date: '08.12.2026', supplier: 'ООО «Ферма»', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук от фермера', qty: 1, price: 90, sum: 90 }]
+  };
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const transport = new InMemoryIikoTransport();
+  const workflow = new InvoiceWorkflow({ repo, iiko: transport, recognizer: new MockRecognizer(data) });
+  Object.assign(transport, { getSuppliers: async () => [{ id: 'farm', name: 'ООО Ферма' }] });
+  repo.saveInvoice(data);
+
+  const result = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('original') });
+  assert.equal(result.data.supplier, 'ООО Ферма');
+  assert.equal(result.data.items[0].iiko_product_name, undefined);
+  const references = await workflow.editorReferences();
+  assert.deepEqual(references.suppliers, ['ООО Ферма']);
+  assert.deepEqual(references.catalogProducts, []);
+  assert.ok(references.knownItems.includes(data.items[0].name));
+});
+
 test('the legacy filename fallback cannot attach an archived photo to a voice invoice', t => {
   const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-archive-test-'));
   t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));

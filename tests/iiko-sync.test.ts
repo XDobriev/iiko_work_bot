@@ -229,7 +229,7 @@ test('confident matches are remembered as product mappings', async () => {
   assert.equal(repo.findProductMapping('Томаты')?.iikoProductId, 'p1');
 });
 
-test('catalog falls back to local mappings when iiko is unavailable', async () => {
+test('catalog does not present local mappings or scanned names as iiko products when offline', async () => {
   const repo = new InvoicesRepository(getDatabase(':memory:'));
   repo.saveProductMapping('Лук', 'Лук репчатый', 'onion');
   const sync = new IikoInvoiceSync({
@@ -238,7 +238,7 @@ test('catalog falls back to local mappings when iiko is unavailable', async () =
   }, repo);
 
   const products = await sync.getProducts();
-  assert.deepEqual(products.map(p => p.id), ['onion']);
+  assert.deepEqual(products, []);
 });
 
 test('demo transport marks results as mock', async () => {
@@ -403,6 +403,17 @@ test('IikoClient asks for a correction when the invoice date is impossible', asy
   const { res, paths } = await draftWithMock(t, {}, { ...tomatoes(), date: '31.02.2026' });
   assert.equal(res.success, false);
   assert.match(res.message || '', /дат[ау].*31\.02\.2026/i);
+  assert.ok(!paths.includes('/api/documents/create'));
+});
+
+test('IikoClient only creates drafts for an unambiguous exact supplier name', async t => {
+  const { res, paths } = await draftWithMock(t, {
+    'GET /api/documents/suppliers/list': () => Response.json({
+      data: { farm: { id: 'farm', name: 'ООО Овощи Север' } }
+    })
+  }, { ...tomatoes(), supplier: 'Овощи' });
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /полное название/);
   assert.ok(!paths.includes('/api/documents/create'));
 });
 

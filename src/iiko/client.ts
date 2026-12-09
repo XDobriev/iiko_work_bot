@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { CatalogProduct, normalizeIikoName, tokenizeName } from './matcher.js';
+import { CatalogProduct, findUniqueIikoName, normalizeIikoName, tokenizeName } from './matcher.js';
 import { IikoDraft, IikoDraftResult, IikoTransport } from './transport.js';
 import { invoiceDateInMoscow, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 
@@ -284,7 +284,7 @@ export class IikoClient implements IikoTransport {
         this.getDefaultConceptionId()
       ]);
 
-      const supplier = this.findEntityByName(suppliers, invoice.supplier || '');
+      const supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
       if (!supplier) {
         return {
           success: false,

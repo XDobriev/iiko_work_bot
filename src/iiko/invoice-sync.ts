@@ -84,19 +84,27 @@ export class IikoInvoiceSync {
     this.transport.clearProductsCache?.();
   }
 
-  /** iiko catalog; falls back to products derived from local mappings and history when iiko is unavailable. */
+  /** Products verified against the iiko catalog, including its in-memory cache. */
   async getProducts(): Promise<CatalogProduct[]> {
     try {
-      const products = await this.transport.getProducts();
-      if (products.length > 0) return products;
+      return await this.transport.getProducts();
     } catch (err: any) {
-      console.warn('[IikoInvoiceSync] Номенклатура iiko недоступна, используем локальный кэш:', err?.message || err);
+      console.warn('[IikoInvoiceSync] Номенклатура iiko недоступна:', err?.message || err);
+      return [];
     }
-    return this.localCatalog();
   }
 
-  async analyzeNomenclature(items: InvoiceItem[]): Promise<NomenclatureAnalysisResult> {
-    const matcher = new ProductCatalogMatcher(await this.getProducts(), this.repo);
+  async getSuppliers(): Promise<Array<{ name: string }>> {
+    try {
+      return (await this.transport.getSuppliers?.()) ?? [];
+    } catch (err: any) {
+      console.warn('[IikoInvoiceSync] Справочник поставщиков iiko недоступен:', err?.message || err);
+      return [];
+    }
+  }
+
+  analyzeNomenclature(items: InvoiceItem[], products: CatalogProduct[]): NomenclatureAnalysisResult {
+    const matcher = new ProductCatalogMatcher(products, this.repo);
     const unmatchedNames: string[] = [];
     const analyzed = items.map((it, index) => {
       const a = matcher.analyzeItem(it.name, it.unit, it.iiko_product_name, false);
@@ -105,8 +113,8 @@ export class IikoInvoiceSync {
         index,
         name: it.name,
         status: a.status,
-        matchedName: a.match?.product.name || it.iiko_product_name,
-        matchedId: a.match?.product.id || it.iiko_product_id,
+        matchedName: a.match?.product.name,
+        matchedId: a.match?.product.id,
         suggestions: a.suggestions
       };
     });
@@ -340,24 +348,6 @@ export class IikoInvoiceSync {
       unitWarnings,
       drafts: [{ warehouse: target, draft: toDraft(target, data.items.map(it => ({ ...it, warehouse: target })), all) }]
     };
-  }
-
-  private localCatalog(): CatalogProduct[] {
-    const fallback: CatalogProduct[] = [];
-    const seen = new Set<string>();
-    for (const m of this.repo.getAllProductMappings()) {
-      const k = m.iiko_product_name.toLowerCase();
-      if (seen.has(k)) continue;
-      seen.add(k);
-      fallback.push({ id: m.iiko_product_id || `map-${m.id}`, name: m.iiko_product_name, unit: 'кг' });
-    }
-    for (const name of this.repo.getKnownItems(200)) {
-      const k = name.toLowerCase();
-      if (seen.has(k)) continue;
-      seen.add(k);
-      fallback.push({ id: `known-${fallback.length + 1}`, name, unit: 'кг' });
-    }
-    return fallback;
   }
 
   private serialized<T>(fn: () => Promise<T>): Promise<T> {

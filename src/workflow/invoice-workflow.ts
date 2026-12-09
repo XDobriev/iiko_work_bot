@@ -6,7 +6,7 @@ import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '
 import { IikoClient } from '../iiko/client.js';
 import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
 import { IikoInvoiceSync, NomenclatureItemAnalysis, SyncInvoiceResult } from '../iiko/invoice-sync.js';
-import { CatalogProduct, ItemMatchAnalysis, ProductCatalogMatcher } from '../iiko/matcher.js';
+import { CatalogProduct, findUniqueIikoName, ItemMatchAnalysis, ProductCatalogMatcher } from '../iiko/matcher.js';
 import {
   InvoiceData,
   InvoiceDataSchema,
@@ -63,16 +63,21 @@ export interface EditorReferences {
 }
 
 /** Everything the Mini App editor shows for one invoice. */
-export interface EditorView extends EditorReferences {
+export interface EditorInvoice {
   invoiceId: number;
   status: InvoiceStatus;
   iikoDocument?: string;
   data: InvoiceData;
   comparison: HistoricalComparison;
   recentInvoices: ReturnType<InvoicesRepository['getRecentInvoicesWithData']>;
-  matcherAnalysis: { items: NomenclatureItemAnalysis[]; hasUnmatched: boolean };
+  householdRoots: readonly string[];
+  hasPhoto: boolean;
   /** Send back on save: a save based on an outdated version is refused. */
   version: string;
+}
+
+export interface EditorView extends EditorInvoice, EditorReferences {
+  matcherAnalysis: { items: NomenclatureItemAnalysis[]; hasUnmatched: boolean };
 }
 
 export type EditorSaveResult =
@@ -227,8 +232,16 @@ export class InvoiceWorkflow {
   }
 
   private async prefillCatalogMatches(data: InvoiceData): Promise<void> {
+    // Keep an unavailable iiko instance from holding up the recognized invoice.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<[]>(resolve => { timer = setTimeout(() => resolve([]), 2000); });
     try {
-      const products = await this.iikoSync.getProducts();
+      const [products, suppliers] = await Promise.all([
+        Promise.race([this.iikoSync.getProducts(), deadline]),
+        Promise.race([this.iikoSync.getSuppliers(), deadline])
+      ]);
+      const supplier = findUniqueIikoName(suppliers, data.supplier || '');
+      if (supplier) data.supplier = supplier.name;
       if (products.length === 0) return;
       const matcher = new ProductCatalogMatcher(products, this.repo);
       for (const item of data.items) {
@@ -241,6 +254,8 @@ export class InvoiceWorkflow {
       }
     } catch {
       // Non-blocking: the invoice is still saved without pre-filled matches
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -317,18 +332,21 @@ export class InvoiceWorkflow {
       : { success: false, message: res.message };
   }
 
-  async editorReferences(limits = { knownItems: 80, suppliers: 40 }): Promise<EditorReferences> {
+  async editorReferences(knownItemsLimit = 80): Promise<EditorReferences> {
+    const [catalogProducts, suppliers] = await Promise.all([
+      this.iikoSync.getProducts(), this.iikoSync.getSuppliers()
+    ]);
     return {
-      catalogProducts: await this.iikoSync.getProducts(),
-      knownItems: this.repo.getKnownItems(limits.knownItems),
-      suppliers: this.repo.getKnownSuppliers(limits.suppliers),
+      catalogProducts,
+      knownItems: this.repo.getKnownItems(knownItemsLimit),
+      suppliers: suppliers.map(supplier => supplier.name),
       mappings: this.repo.getAllProductMappings(),
       householdRoots: HOUSEHOLD_KEYWORD_ROOTS
     };
   }
 
-  /** Editor view of one invoice, or of the latest pending (else latest) one when `invoiceId` is 'latest'. */
-  async editorView(invoiceId: number | 'latest'): Promise<EditorView | null> {
+  /** Loads saved invoice data without contacting iiko. */
+  editorInvoice(invoiceId: number | 'latest'): EditorInvoice | null {
     const id = invoiceId === 'latest'
       ? (this.repo.getLatestInvoice('pending') || this.repo.getLatestInvoice())?.invoice.id
       : invoiceId;
@@ -336,18 +354,25 @@ export class InvoiceWorkflow {
     const domain = this.repo.getInvoice(id);
     if (!domain) return null;
 
-    const analysis = await this.iikoSync.analyzeNomenclature(domain.data.items);
     return {
       invoiceId: id,
       status: domain.invoice.status,
       iikoDocument: domain.invoice.iiko_document_id || undefined,
       data: domain.data,
       comparison: this.repo.compareWithHistory(domain.data, 'beyni', id),
-      ...(await this.editorReferences()),
       recentInvoices: this.repo.getRecentInvoicesWithData(15),
-      matcherAnalysis: { items: analysis.items, hasUnmatched: analysis.hasUnmatched },
+      householdRoots: HOUSEHOLD_KEYWORD_ROOTS,
+      hasPhoto: this.hasPhoto(domain),
       version: invoiceVersion(domain.invoice.raw_json)
     };
+  }
+
+  async editorView(invoiceId: number | 'latest'): Promise<EditorView | null> {
+    const invoice = this.editorInvoice(invoiceId);
+    if (!invoice) return null;
+    const refs = await this.editorReferences();
+    const { items, hasUnmatched } = this.iikoSync.analyzeNomenclature(invoice.data.items, refs.catalogProducts);
+    return { ...invoice, ...refs, matcherAnalysis: { items, hasUnmatched } };
   }
 
   async matchItem(name: string, unit?: string, explicit?: string): Promise<ItemMatchAnalysis> {
@@ -415,6 +440,10 @@ export class InvoiceWorkflow {
     }
     const p = path.resolve(this.photosDir, `${invoiceId}.jpg`);
     return fs.existsSync(p) ? p : null;
+  }
+
+  getPhotoFileId(invoiceId: number): string | null {
+    return this.repo.getInvoice(invoiceId)?.invoice.photo_file_id || null;
   }
 
   private hasPhoto(domain: InvoiceDomainRecord): boolean {

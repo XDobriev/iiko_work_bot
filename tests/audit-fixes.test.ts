@@ -227,10 +227,14 @@ test('P1.3: GeminiAutopilot getPlan implements Stale-While-Revalidate when TTL e
 test('P1.4: InvoiceQueue separates recognition errors from presentation delivery errors', async () => {
   const sentMessages: string[] = [];
   const editedMessages: string[] = [];
+  const cardButtons: string[] = [];
 
   const mockApi = {
-    async sendMessage(_chatId: number, text: string) {
+    async sendMessage(_chatId: number, text: string, options?: { reply_markup?: { inline_keyboard: Array<Array<{ callback_data?: string }>> } }) {
       sentMessages.push(text);
+      for (const button of options?.reply_markup?.inline_keyboard.flat() || []) {
+        if (button.callback_data) cardButtons.push(button.callback_data);
+      }
       return { message_id: 555 };
     },
     async editMessageText(_chatId: number, _messageId: number, text: string) {
@@ -287,11 +291,8 @@ test('P1.4: InvoiceQueue separates recognition errors from presentation delivery
   assert.equal(falseRecogErr, false, 'Must NOT report false "Ошибка распознавания" when recognition succeeded');
 
   // Verify: User is informed that invoice 777 was successfully saved
-  const successSavedNotice = sentMessages.some(m =>
-    m.includes('Накладная #777 сохранена') &&
-    m.includes('/invoice 777')
-  );
-  assert.equal(successSavedNotice, true, 'User must be informed invoice was saved and given command to view');
+  assert.ok(sentMessages.some(m => m.includes('Накладная #777 сохранена') && !m.includes('/invoice')));
+  assert.ok(cardButtons.includes('work_invoice:777'), 'User has a button to reopen the saved invoice');
 });
 
 // -------------------------------------------------------------

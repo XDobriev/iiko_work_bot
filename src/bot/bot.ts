@@ -11,6 +11,7 @@ import { clampTelegramHtml, formatDailyStats, escapeHtml } from './formatter.js'
 import { ModelUsageStat } from '../types/index.js';
 import {
   createEditKeyboard,
+  createInvoiceEditorKeyboard,
   createInvoiceKeyboard,
   createIikoReviewKeyboard,
   createPhotoKeyboard,
@@ -171,7 +172,7 @@ async function sendSavedInvoiceCard(
       ? '❌ <b>Отклонена</b>'
       : `✅ <b>Документ в iiko:</b> ${escapeHtml(invoice.iiko_document_id || 'создан')}`;
     await reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
-      parse_mode: 'HTML', reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto)
+      parse_mode: 'HTML', reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto, chatId)
     });
     return;
   }
@@ -185,7 +186,7 @@ async function sendSavedInvoiceCard(
     reply_markup: needsReview
       ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto) : undefined)
       : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId),
-        invoiceVersion(invoice.raw_json))
+        invoiceVersion(invoice.raw_json), chatId)
   });
   workflow.updateInvoiceTelegramMessage(invoiceId, chatId, message.message_id);
   const latest = workflow.getInvoiceCard(invoiceId);
@@ -209,7 +210,7 @@ async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId
   }
 
   const keyboard = createInvoiceKeyboard(invoiceId, !!res.hasPhoto, privateWebAppUrl(ctx.chat?.id),
-    workflow.canUndo(invoiceId), workflow.getInvoiceVersion(invoiceId) || undefined);
+    workflow.canUndo(invoiceId), workflow.getInvoiceVersion(invoiceId) || undefined, ctx.chat?.id);
   try {
     await ctx.editMessageText(res.cardText, {
       parse_mode: 'HTML',
@@ -224,7 +225,7 @@ async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId
 
 async function handleViewPhoto(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
   const localPath = workflow.getPhotoPath(invoiceId);
-  const fileId = workflow.getInvoiceCard(invoiceId)?.domain.invoice.photo_file_id;
+  const fileId = workflow.getPhotoFileId(invoiceId);
   if (!localPath && !fileId) {
     await ctx.answerCallbackQuery({ text: 'Фото для этой накладной не найдено' });
     return;
@@ -278,7 +279,7 @@ async function handleConfirm(
   if (view.cardText) {
     const replyMarkup = view.reviewButton && result.reviewToken
       ? createIikoReviewKeyboard(invoiceId, result.reviewToken, card.hasPhoto)
-      : createPhotoKeyboard(invoiceId, card.hasPhoto);
+      : createPhotoKeyboard(invoiceId, card.hasPhoto, ctx.chat?.id);
     try {
       await ctx.editMessageText(view.cardText, { parse_mode: 'HTML', reply_markup: replyMarkup });
     } catch {
@@ -308,7 +309,7 @@ async function handleConfirm(
       }
     } else {
       await ctx.editMessageReplyMarkup({
-        reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto) || new InlineKeyboard()
+        reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto, ctx.chat?.id) || new InlineKeyboard()
       }).catch(() => {});
     }
   }
@@ -342,7 +343,7 @@ async function handleReject(
   await ctx.answerCallbackQuery({ text: 'Накладная отклонена' });
 
   const baseText = card ? card.cardText : (ctx.callbackQuery?.message?.text ? escapeHtml(ctx.callbackQuery.message.text) : '');
-  const replyMarkup = createPhotoKeyboard(invoiceId, card?.hasPhoto);
+  const replyMarkup = createPhotoKeyboard(invoiceId, card?.hasPhoto, ctx.chat?.id);
   try {
     await ctx.editMessageText(`${clampTelegramHtml(baseText, 3500)}\n\n❌ <b>Накладная отклонена.</b>`, {
       parse_mode: 'HTML',
@@ -521,7 +522,7 @@ async function handleEditRefresh(ctx: Context, workflow: InvoiceWorkflow, invoic
 
   try {
     await ctx.editMessageText(
-      editPromptText(invoiceId, card.editableText, false),
+    editPromptText(invoiceId, card.editableText),
       {
         parse_mode: 'HTML',
         reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
@@ -683,7 +684,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         result.hasPhoto,
         privateWebAppUrl(task.chatId),
         workflow.canUndo(result.invoiceId),
-        result.version
+        result.version,
+        task.chatId
       );
       await safeBotReact(bot, task.chatId, task.messageId, '⚡');
       const sentMsg = await bot.api.sendMessage(task.chatId, result.cardText, {
@@ -858,6 +860,33 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     await openSavedInvoice(ctx, workflow, ctx.match[1]);
   });
 
+  bot.callbackQuery(/^open_editor:(\d+)$/, async ctx => {
+    const invoiceId = Number(ctx.match[1]);
+    const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+    if (!ctx.chat || ctx.chat.id >= 0 || !invoice || invoice.telegram_chat_id !== ctx.chat.id) {
+      await ctx.answerCallbackQuery({ text: 'Накладная в этом чате не найдена.' });
+      return;
+    }
+
+    const isEditable = invoice.status === 'pending' || invoice.status === 'confirmed';
+    const keyboard = createInvoiceEditorKeyboard(invoiceId, ctx.from.id, isEditable);
+    if (!keyboard) {
+      await ctx.answerCallbackQuery({ text: 'Редактор сейчас недоступен.' });
+      return;
+    }
+    try {
+      await ctx.api.sendMessage(ctx.from.id, `Накладная #${invoiceId}`, { reply_markup: keyboard });
+    } catch (err) {
+      if (!(err instanceof GrammyError) || ![400, 403].includes(err.error_code)) throw err;
+      await ctx.answerCallbackQuery({
+        text: 'Откройте личный чат с ботом и нажмите «Запустить». Затем снова нажмите кнопку на накладной.',
+        show_alert: true
+      });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Кнопка редактора отправлена в личный чат с ботом.' });
+  });
+
   bot.command('invoice', ctx => openSavedInvoice(ctx, workflow, ctx.match.trim()));
   bot.hears(/^\/invoice_(\d+)(?:@(\w+))?$/i, async (ctx, next) => {
     if (ctx.match[2] && ctx.match[2].toLowerCase() !== ctx.me.username.toLowerCase()) return next();
@@ -956,6 +985,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     }
 
     const lines = ['📜 <b>История последних накладных:</b>', ''];
+    const keyboard = new InlineKeyboard();
+    let buttons = 0;
     for (const inv of recent) {
       let statusIcon = '⏳';
       if (inv.status === 'synced') statusIcon = '✅';
@@ -963,13 +994,17 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       else if (inv.status === 'needs_review') statusIcon = '⚠️';
 
       const docInfo = inv.iiko_document_id ? ` (iiko #${escapeHtml(inv.iiko_document_id)})` : '';
-      const invoiceLink = inv.telegram_chat_id === ctx.chat?.id ? `/invoice_${inv.id}` : `<b>#${inv.id}</b>`;
       lines.push(
-        `${statusIcon} ${invoiceLink} | ${escapeHtml(inv.date)} | <b>${escapeHtml(inv.supplier)}</b> | ${inv.total_calculated.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽${docInfo}`
+        `${statusIcon} <b>#${inv.id}</b> | ${escapeHtml(inv.date)} | <b>${escapeHtml(inv.supplier)}</b> | ${inv.total_calculated.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽${docInfo}`
       );
+      if (inv.telegram_chat_id === ctx.chat?.id) {
+        if (buttons && buttons % 3 === 0) keyboard.row();
+        keyboard.text(`#${inv.id}`, `work_invoice:${inv.id}`);
+        buttons++;
+      }
     }
 
-    await ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
+    await ctx.reply(lines.join('\n'), { parse_mode: 'HTML', reply_markup: buttons ? keyboard : undefined });
   });
 
   // /export command
@@ -1050,7 +1085,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
           editAppliedText(editInvoiceId, res.message, res.editableText, cardUpdated),
           {
             parse_mode: 'HTML',
-            reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId), privateWebAppUrl(ctx.chat?.id))
+            reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId), privateWebAppUrl(ctx.chat?.id), cardUpdated)
           }
         );
         return;
@@ -1225,7 +1260,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       editAppliedText(invoiceId, res.message, res.editableText, cardUpdated),
       {
         parse_mode: 'HTML',
-        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
+        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id), cardUpdated)
       }
     );
   });

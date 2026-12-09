@@ -293,11 +293,13 @@ export class InvoiceQueue {
       console.error(`[InvoiceQueue] ⚠️ Ошибка отправки карточки накладной #${result.invoiceId} в Telegram:`, deliveryErr);
 
       const warningMsg =
-        `⚠️ <b>Накладная #${result.invoiceId} сохранена.</b> Не удалось отправить её карточку.\n\n` +
-        `Чтобы открыть карточку, отправьте <code>/invoice ${result.invoiceId}</code> в этом чате.`;
+        `⚠️ <b>Накладная #${result.invoiceId} сохранена.</b> Не удалось отправить её карточку.`;
 
       try {
-        await this.api.sendMessage(task.chatId, warningMsg, { parse_mode: 'HTML' });
+        await this.api.sendMessage(task.chatId, warningMsg, {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: 'Открыть карточку', callback_data: `work_invoice:${result.invoiceId}` }]] }
+        });
       } catch {}
 
       task.reject(deliveryErr);

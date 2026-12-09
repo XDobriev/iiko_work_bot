@@ -1,11 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { createWebAppRequestHandler } from '../src/webapp/server.js';
 import { webAppFetch } from './helpers/webapp-request.js';
 import { InvoiceData } from '../src/types/index.js';
+
+test('Mini App loads the invoice without waiting for iiko and authenticates access to its Telegram photo', async t => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo });
+  const data: InvoiceData = { date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', items: [], total_written: null };
+  const { invoiceId } = repo.saveInvoice(data, { photoFileId: 'original-telegram-photo' });
+  t.mock.method(workflow, 'editorReferences', async () => { throw new Error('test iiko unavailable'); });
+
+  const botToken = 'test-photo-token';
+  const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 123 }) });
+  const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  params.set('hash', createHmac('sha256', secret).update(`auth_date=${params.get('auth_date')}\nuser=${params.get('user')}`).digest('hex'));
+  const headers = { Authorization: `tma ${params}` };
+  const downloadInvoicePhoto = t.mock.fn(async (fileId: string) => {
+    assert.equal(fileId, 'original-telegram-photo');
+    return Buffer.from('original');
+  });
+  const request = webAppFetch(createWebAppRequestHandler(workflow, {
+    botToken, requireAuth: true, allowedUserIds: [123], downloadInvoicePhoto
+  }));
+  const url = `/api/invoice/${invoiceId}`;
+
+  assert.equal((await request(`${url}/photo`)).status, 401);
+  assert.equal(downloadInvoicePhoto.mock.callCount(), 0);
+  const invoice = await request(`${url}?includeReferences=0`, { headers });
+  assert.equal(invoice.status, 200);
+  assert.equal((await invoice.json() as { hasPhoto: boolean }).hasPhoto, true);
+  const photo = await request(`${url}/photo`, { headers });
+  assert.equal(photo.headers.get('content-type'), 'image/jpeg');
+  assert.equal(photo.headers.get('cache-control'), 'no-store');
+  assert.equal(await photo.text(), 'original');
+});
 
 test('Mini App preserves UTF-8 text across HTTP chunks and rejects oversized saves', async () => {
   const repo = new InvoicesRepository(getDatabase(':memory:'));
