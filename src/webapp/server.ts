@@ -312,7 +312,11 @@ export function createWebAppRequestHandler(
 
     // 7. GET /api/products (autocomplete / catalog)
     if (pathname === '/api/products' && req.method === 'GET') {
-      sendJson(res, 200, { success: true, ...(await workflow.editorReferences(100)) });
+      const references = await workflow.editorReferences(100);
+      if (!references.suppliers.length || !references.catalogProducts.length) {
+        console.info(`[Mini App] Справочники iiko — поставщиков: ${references.suppliers.length}, товаров: ${references.catalogProducts.length}`);
+      }
+      sendJson(res, 200, { success: true, ...references });
       return;
     }
 

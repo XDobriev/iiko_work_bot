@@ -54,6 +54,13 @@ async function main() {
   }
 
   const bot = createBot(workflow);
+  if (config.webapp.enabled && config.iiko.url && config.iiko.login && config.iiko.password) {
+    void workflow.editorReferences().then(({ suppliers, catalogProducts }) => {
+      console.log(`[iiko] Справочники при запуске — поставщиков: ${suppliers.length}, товаров: ${catalogProducts.length}`);
+    }).catch(() => {
+      console.warn('[iiko] Не удалось загрузить справочники при запуске');
+    });
+  }
 
   // 6. Start Telegram Mini App Server (if enabled)
   let webappInstance: WebAppServerInstance | null = null;

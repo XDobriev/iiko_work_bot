@@ -57,6 +57,8 @@ export class IikoClient implements IikoTransport {
   private cookieExpiresAt = 0;
   private authPromise: Promise<void> | null = null;
   private cachedProducts: CatalogProduct[] | null = null;
+  private cachedSuppliers: IikoSupplier[] | null = null;
+  private suppliersCachedAt = 0;
   private productsCachedAt = 0;
   private readonly PRODUCTS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
 
@@ -164,9 +166,14 @@ export class IikoClient implements IikoTransport {
     }
   }
 
-  async getSuppliers(): Promise<IikoSupplier[]> {
+  async getSuppliers(forceRefresh = false): Promise<IikoSupplier[]> {
+    if (!forceRefresh && this.cachedSuppliers && Date.now() - this.suppliersCachedAt < 5 * 60 * 1000) {
+      return this.cachedSuppliers;
+    }
     const res = await this.request<{ data: Record<string, IikoSupplier> }>('/api/documents/suppliers/list');
-    return Object.values(res.data || {}).filter(s => !s.deleted);
+    this.cachedSuppliers = Object.values(res.data || {}).filter(s => !s.deleted);
+    this.suppliersCachedAt = Date.now();
+    return this.cachedSuppliers;
   }
 
   async getStorages(): Promise<IikoStorage[]> {
@@ -279,7 +286,7 @@ export class IikoClient implements IikoTransport {
     let createdNumber: string | null = null;
     try {
       const [suppliers, storages, conceptionId] = await Promise.all([
-        this.getSuppliers(),
+        this.getSuppliers(true),
         this.getStorages(),
         this.getDefaultConceptionId()
       ]);

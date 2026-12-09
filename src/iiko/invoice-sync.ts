@@ -88,8 +88,8 @@ export class IikoInvoiceSync {
   async getProducts(): Promise<CatalogProduct[]> {
     try {
       return await this.transport.getProducts();
-    } catch (err: any) {
-      console.warn('[IikoInvoiceSync] Номенклатура iiko недоступна:', err?.message || err);
+    } catch (err) {
+      console.warn('[iiko] Каталог товаров недоступен:', referenceError(err));
       return [];
     }
   }
@@ -97,8 +97,8 @@ export class IikoInvoiceSync {
   async getSuppliers(): Promise<Array<{ name: string }>> {
     try {
       return (await this.transport.getSuppliers?.()) ?? [];
-    } catch (err: any) {
-      console.warn('[IikoInvoiceSync] Справочник поставщиков iiko недоступен:', err?.message || err);
+    } catch (err) {
+      console.warn('[iiko] Справочник поставщиков недоступен:', referenceError(err));
       return [];
     }
   }
@@ -360,6 +360,15 @@ export class IikoInvoiceSync {
 function joinMessages(message: string | undefined, unitWarnings: string[]): string | undefined {
   const parts = [message, ...unitWarnings].filter(Boolean) as string[];
   return parts.length ? parts.join('\n\n') : undefined;
+}
+
+function referenceError(err: unknown): string {
+  if (!(err instanceof Error)) return 'неизвестная ошибка';
+  const cause = err.cause as { code?: string } | undefined;
+  const code = cause?.code;
+  if (typeof code === 'string' && /^[A-Z0-9_]+$/.test(code)) return code;
+  const status = err.message.match(/\(([1-5]\d\d)\)/)?.[1];
+  return status ? `HTTP ${status}` : err.name;
 }
 
 export type { IikoDraftResult };
