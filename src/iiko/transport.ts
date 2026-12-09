@@ -24,6 +24,7 @@ export interface IikoDraftResult {
   documentId?: string;
   documentNumber?: string;
   isMock?: boolean;
+  requiresReview?: boolean;
   message?: string;
 }
 

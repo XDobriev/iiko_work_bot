@@ -11,6 +11,7 @@ import { parseInvoiceEditText } from './edit-commands.js';
 import { InvoicePresentationAdapter } from '../presentation/telegram-adapter.js';
 import {
   hasInvoiceChanged,
+  invoiceTotal,
   normalizeInvoiceData,
   removeItemAt,
   toggleInvoiceWarehouse
@@ -81,6 +82,8 @@ type Failed = { success: false; message: string };
 const BLOCK_MESSAGES: Record<Exclude<CommitEditOutcome, { ok: true }>['reason'], string> = {
   not_found: 'Накладная не найдена в базе',
   synced: 'Накладная уже была создана в iiko и не может быть изменена.',
+  rejected: 'Накладная отклонена. Редактирование недоступно.',
+  needs_review: 'Накладная ждёт проверки в iikoWeb. Редактирование пока недоступно.',
   no_snapshot: 'Нет предыдущих сохраненных правок для отмены.',
   write_failed: 'Не удалось сохранить изменения в базе',
   stale: 'Накладная изменилась, пока обрабатывалась правка. Посмотрите актуальную карточку и повторите правку.'
@@ -208,7 +211,9 @@ export class InvoiceMutationEngine {
     if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
     const domain = this.deps.repo.getInvoice(invoiceId);
     if (!domain) return { success: false, message: BLOCK_MESSAGES.not_found };
-    if (domain.invoice.status === 'synced') return { success: false, message: BLOCK_MESSAGES.synced };
+    if (domain.invoice.status === 'synced' || domain.invoice.status === 'rejected' || domain.invoice.status === 'needs_review') {
+      return { success: false, message: BLOCK_MESSAGES[domain.invoice.status] };
+    }
     return domain;
   }
 
@@ -223,6 +228,9 @@ export class InvoiceMutationEngine {
 
     const { ok: _ok, next, message, mappings, ...extra } = decision;
     const normalized = normalizeInvoiceData(next);
+    if (!Number.isFinite(invoiceTotal(normalized))) {
+      return { success: false, message: 'Сумма позиций слишком велика. Проверьте количество и цены.' };
+    }
 
     // A repeated or no-op save must not grow the undo stack or rewrite the invoice.
     if (!hasInvoiceChanged(current.data, normalized)) {

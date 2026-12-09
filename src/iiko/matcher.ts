@@ -72,9 +72,12 @@ export function levenshteinDistance(a: string, b: string): number {
   return row[b.length];
 }
 
+function normalizeUnit(unit?: string): string {
+  return (unit || '').toLowerCase().replace(/[^a-zа-яё]/gi, '');
+}
+
 export function getUnitCategory(unit?: string): UnitCategory {
-  if (!unit) return 'unknown';
-  const u = unit.toLowerCase().replace(/[^a-zа-яё]/gi, '').trim();
+  const u = normalizeUnit(unit);
   if (!u) return 'unknown';
 
   if (['кг', 'г', 'гр', 'килограмм', 'килограмма', 'килограммов', 'грамм', 'грамма', 'граммов', 'kg', 'g'].includes(u) || u.startsWith('килограмм') || u.startsWith('грамм')) {
@@ -87,6 +90,14 @@ export function getUnitCategory(unit?: string): UnitCategory {
     return 'piece';
   }
   return 'unknown';
+}
+
+export function metricUnitFactor(rawUnit?: string, catalogUnit?: string): number {
+  const category = getUnitCategory(rawUnit);
+  if ((category !== 'weight' && category !== 'volume') || category !== getUnitCategory(catalogUnit)) return 1;
+  const usesSmallUnit = (unit?: string) => /^(?:г|гр|g|мл|ml|грамм.*|миллилитр.*)$/.test(normalizeUnit(unit));
+  if (usesSmallUnit(rawUnit) === usesSmallUnit(catalogUnit)) return 1;
+  return usesSmallUnit(rawUnit) ? 0.001 : 1000;
 }
 
 export function checkUnitMismatch(rawUnit?: string, catalogUnit?: string): { mismatch: boolean; warning?: string } {
@@ -108,10 +119,17 @@ export function checkUnitMismatch(rawUnit?: string, catalogUnit?: string): { mis
 export class ProductCatalogMatcher {
   private products: CatalogProduct[];
   private mappingStore?: ProductMappingStore;
+  private byName = new Map<string, CatalogProduct>();
+  private byId = new Map<string, CatalogProduct>();
 
   constructor(products: CatalogProduct[], mappingStore?: ProductMappingStore) {
     this.products = products.filter(p => !p.isDeleted);
     this.mappingStore = mappingStore;
+    for (const product of this.products) {
+      const name = normalizeIikoName(product.name);
+      if (!this.byName.has(name)) this.byName.set(name, product);
+      if (!this.byId.has(product.id)) this.byId.set(product.id, product);
+    }
   }
 
   getAllProducts(): CatalogProduct[] {
@@ -204,7 +222,8 @@ export class ProductCatalogMatcher {
     if (this.mappingStore) {
       const mapping = this.mappingStore.findProductMapping(trimmed) || this.mappingStore.findProductMapping(normQuery);
       if (mapping) {
-        const found = this.products.find(p => (mapping.iikoProductId && p.id === mapping.iikoProductId) || normalizeIikoName(p.name) === normalizeIikoName(mapping.iikoProductName));
+        const found = (mapping.iikoProductId && this.byId.get(mapping.iikoProductId))
+          || this.byName.get(normalizeIikoName(mapping.iikoProductName));
         if (found) {
           const unitCheck = checkUnitMismatch(rawUnit, found.unit);
           return {
@@ -219,7 +238,7 @@ export class ProductCatalogMatcher {
     }
 
     // 2. Exact normalized match
-    const exactMatch = this.products.find(p => normalizeIikoName(p.name) === normQuery);
+    const exactMatch = this.byName.get(normQuery);
     if (exactMatch) {
       const unitCheck = checkUnitMismatch(rawUnit, exactMatch.unit);
       return {
@@ -292,7 +311,8 @@ export class ProductCatalogMatcher {
     if (this.mappingStore) {
       const mapping = this.mappingStore.findProductMapping(trimmed) || this.mappingStore.findProductMapping(normQuery);
       if (mapping) {
-        const found = this.products.find(p => (mapping.iikoProductId && p.id === mapping.iikoProductId) || normalizeIikoName(p.name) === normalizeIikoName(mapping.iikoProductName));
+        const found = (mapping.iikoProductId && this.byId.get(mapping.iikoProductId))
+          || this.byName.get(normalizeIikoName(mapping.iikoProductName));
         if (found) {
           suggestions.push({ product: found, score: 1.0 });
           seenIds.add(found.id);
@@ -338,7 +358,7 @@ export class ProductCatalogMatcher {
     return suggestions.slice(0, maxSuggestions);
   }
 
-  analyzeItem(rawName: string, rawUnit?: string, explicitName?: string): ItemMatchAnalysis {
+  analyzeItem(rawName: string, rawUnit?: string, explicitName?: string, includeAlternatives = true): ItemMatchAnalysis {
     if (!rawName || !rawName.trim()) {
       return { status: 'not_found', match: null, suggestions: [] };
     }
@@ -346,7 +366,7 @@ export class ProductCatalogMatcher {
     // 1. Explicit user selection / existing mapping name
     if (explicitName && explicitName.trim()) {
       const explicitNorm = normalizeIikoName(explicitName.trim());
-      const found = this.products.find(p => normalizeIikoName(p.name) === explicitNorm);
+      const found = this.byName.get(explicitNorm);
       if (found) {
         const unitCheck = checkUnitMismatch(rawUnit, found.unit);
         const match: ProductMatch = {
@@ -356,13 +376,18 @@ export class ProductCatalogMatcher {
           unitMismatch: unitCheck.mismatch,
           unitWarning: unitCheck.warning
         };
-        const suggestions = this.findSuggestions(rawName, 3);
+        const suggestions = includeAlternatives ? this.findSuggestions(rawName, 3) : [];
         return { status: 'matched', match, suggestions };
       }
+      const suggestions = this.findSuggestions(rawName, 3);
+      return { status: suggestions.length ? 'needs_selection' : 'not_found', match: null, suggestions };
     }
 
     // 2. Check regular match
     const match = this.match(rawName, rawUnit);
+    if (match && !includeAlternatives && (match.source === 'mapping' || match.source === 'exact')) {
+      return { status: 'matched', match, suggestions: [] };
+    }
     const suggestions = this.findSuggestions(rawName, 3);
 
     if (match) {

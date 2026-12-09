@@ -7,15 +7,15 @@ export const InvoiceItemSchema = z.object({
   qty: z.preprocess((val) => {
     const n = Number(val);
     return isNaN(n) ? 1 : Math.max(0, n);
-  }, z.number().nonnegative().default(1)),
+  }, z.number().finite().nonnegative().default(1)),
   price: z.preprocess((val) => {
     const n = Number(val);
     return isNaN(n) ? 0 : Math.max(0, n);
-  }, z.number().nonnegative().default(0)),
+  }, z.number().finite().nonnegative().default(0)),
   sum: z.preprocess((val) => {
     const n = Number(val);
     return isNaN(n) ? 0 : Math.max(0, n);
-  }, z.number().nonnegative().default(0)),
+  }, z.number().finite().nonnegative().default(0)),
   unit: z.string().optional(),
   warehouse: z.preprocess((val) => {
     if (!val) return undefined;
@@ -44,14 +44,17 @@ export const InvoiceDataSchema = z.object({
     if (val == null) return null;
     const n = Number(val);
     return isNaN(n) ? null : n;
-  }, z.number().nullable().default(null)),
+  }, z.number().finite().nullable().default(null)),
   notes: z.string().optional(),
   model_used: z.string().optional()
+}).refine(data => Number.isFinite(data.items.reduce((total, item) => total + item.qty * item.price, 0) * 100), {
+  path: ['items'],
+  message: 'Сумма позиций слишком велика'
 });
 
 export type InvoiceData = z.infer<typeof InvoiceDataSchema>;
 
-export type InvoiceStatus = 'pending' | 'confirmed' | 'rejected' | 'synced';
+export type InvoiceStatus = 'pending' | 'confirmed' | 'rejected' | 'synced' | 'needs_review';
 
 export interface InvoiceRecord {
   id: number;
@@ -61,6 +64,7 @@ export interface InvoiceRecord {
   total_calculated: number;
   total_written: number | null;
   status: InvoiceStatus;
+  iiko_attempt_token?: string | null;
   iiko_document_id?: string | null;
   telegram_user_id?: number | null;
   telegram_chat_id?: number | null;

@@ -1,6 +1,10 @@
 import { InvoiceData, InvoiceItem, HistoricalComparison } from '../types/index.js';
 import { DailyStats } from '../db/invoices.repo.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
+import { lineSum } from '../workflow/invoice-rules.js';
+
+const tableAmount = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 2 });
+const tableQuantity = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 6 });
 
 export function escapeHtml(str: any): string {
   return String(str ?? '')
@@ -65,11 +69,11 @@ function formatTableRow(index: number, item: InvoiceItem, itemSum: number): stri
   name = name.padEnd(17, ' ');
 
   const unit = item.unit || 'шт';
-  const qtyVal = item.qty % 1 === 0 ? item.qty.toString() : item.qty.toFixed(2);
+  const qtyVal = tableQuantity.format(item.qty);
   const qtyStr = `${qtyVal} ${unit}`.padEnd(9, ' ');
 
-  const price = Math.round(item.price).toString().padStart(6, ' ');
-  const sum = Math.round(itemSum).toString().padStart(7, ' ');
+  const price = tableAmount.format(item.price).padStart(6, ' ');
+  const sum = tableAmount.format(itemSum).padStart(7, ' ');
 
   return `${num} ${name} ${qtyStr} ${price} ${sum}`;
 }
@@ -129,7 +133,7 @@ export function formatInvoiceMessage(
 
     for (let i = 0; i < kitchenItems.length; i++) {
       const { item, index } = kitchenItems[i];
-      const itemSum = item.sum || item.qty * item.price;
+      const itemSum = lineSum(item);
       kitchenSum += itemSum;
 
       if (!shouldCompactKitchen || i < kitchenHeadCount || i >= kitchenItems.length - kitchenTailCount) {
@@ -140,7 +144,7 @@ export function formatInvoiceMessage(
     }
 
     tableLines.push('──────────────────────────────────────────────');
-    tableLines.push(`   Подытог Кухня:               ${Math.round(kitchenSum).toString().padStart(8, ' ')}`);
+    tableLines.push(`   Подытог Кухня:               ${tableAmount.format(kitchenSum).padStart(8, ' ')}`);
     tableLines.push('');
 
     // 2. Household Block
@@ -155,7 +159,7 @@ export function formatInvoiceMessage(
 
     for (let i = 0; i < householdItems.length; i++) {
       const { item, index } = householdItems[i];
-      const itemSum = item.sum || item.qty * item.price;
+      const itemSum = lineSum(item);
       houseSum += itemSum;
 
       if (!shouldCompactHouse || i < houseHeadCount || i >= householdItems.length - houseTailCount) {
@@ -167,9 +171,9 @@ export function formatInvoiceMessage(
 
     calcTotal = kitchenSum + houseSum;
     tableLines.push('──────────────────────────────────────────────');
-    tableLines.push(`   Подытог Хоз склад:           ${Math.round(houseSum).toString().padStart(8, ' ')}`);
+    tableLines.push(`   Подытог Хоз склад:           ${tableAmount.format(houseSum).padStart(8, ' ')}`);
     tableLines.push('══════════════════════════════════════════════');
-    tableLines.push(`   ОБЩИЙ ИТОГ:                  ${Math.round(calcTotal).toString().padStart(8, ' ')}`);
+    tableLines.push(`   ОБЩИЙ ИТОГ:                  ${tableAmount.format(calcTotal).padStart(8, ' ')}`);
   } else {
     // Single Monospace Table
     tableLines.push('#  Наименование        Кол-во     Цена   Сумма');
@@ -181,7 +185,7 @@ export function formatInvoiceMessage(
 
     for (let i = 0; i < data.items.length; i++) {
       const item = data.items[i];
-      const itemSum = item.sum || item.qty * item.price;
+      const itemSum = lineSum(item);
       calcTotal += itemSum;
 
       if (!shouldCompact || i < headCount || i >= data.items.length - tailCount) {
@@ -192,7 +196,7 @@ export function formatInvoiceMessage(
     }
 
     tableLines.push('──────────────────────────────────────────────');
-    tableLines.push(`               ИТОГО:           ${Math.round(calcTotal).toString().padStart(8, ' ')}`);
+    tableLines.push(`               ИТОГО:           ${tableAmount.format(calcTotal).padStart(8, ' ')}`);
   }
 
   lines.push(`<pre>${escapeHtml(tableLines.join('\n'))}</pre>`);
@@ -200,7 +204,7 @@ export function formatInvoiceMessage(
   // Math discrepancy
   if (comparison.mathDiscrepancy && data.total_written != null) {
     lines.push(
-      `⚠️ <b>Расхождение в сумме!</b>\nНа чеке написано от руки: <b>${Math.round(data.total_written)} ₽</b>, а сумма позиций: <b>${Math.round(calcTotal)} ₽</b> (разница: ${Math.round(comparison.discrepancyDiff)} ₽).`
+      `⚠️ <b>Расхождение в сумме!</b>\nНа чеке написано от руки: <b>${tableAmount.format(data.total_written)} ₽</b>, а сумма позиций: <b>${tableAmount.format(calcTotal)} ₽</b> (разница: ${tableAmount.format(comparison.discrepancyDiff)} ₽).`
     );
   }
 
@@ -266,16 +270,21 @@ export function formatDailyStats(stats: DailyStats): string {
     ''
   ];
 
-  if (stats.suppliers.length >= 3) {
+  if (stats.suppliers.length > 0) {
     const suppLines = ['🚛 <b>Поставщики за сегодня:</b>'];
-    for (const s of stats.suppliers) {
-      suppLines.push(`• <b>${escapeHtml(s.supplier)}</b>: ${s.count} накл. на <b>${s.total.toLocaleString('ru-RU')} ₽</b>`);
+    let remaining = 3700 - lines.join('\n').length - suppLines[0].length;
+    for (const supplier of stats.suppliers) {
+      const line = `• <b>${escapeHtml(supplier.supplier)}</b>: ${supplier.count} накл. на <b>${supplier.total.toLocaleString('ru-RU')} ₽</b>`;
+      if (line.length >= remaining) break;
+      suppLines.push(line);
+      remaining -= line.length + 1;
     }
-    lines.push(`<blockquote expandable>\n${suppLines.join('\n')}\n</blockquote>`);
-  } else if (stats.suppliers.length > 0) {
-    lines.push('🚛 <b>Поставщики за сегодня:</b>');
-    for (const s of stats.suppliers) {
-      lines.push(`• <b>${escapeHtml(s.supplier)}</b>: ${s.count} накл. на <b>${s.total.toLocaleString('ru-RU')} ₽</b>`);
+    const hidden = stats.suppliers.length - (suppLines.length - 1);
+    if (hidden) suppLines.push(`Ещё поставщиков: ${hidden}. Выгрузка позиций — /export.`);
+    if (stats.suppliers.length >= 3) {
+      lines.push(`<blockquote expandable>\n${suppLines.join('\n')}\n</blockquote>`);
+    } else {
+      lines.push(...suppLines);
     }
   }
 

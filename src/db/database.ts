@@ -37,7 +37,8 @@ export function getDatabase(customPath?: string): DatabaseSync {
       warehouse TEXT DEFAULT 'kitchen',
       total_calculated REAL NOT NULL DEFAULT 0,
       total_written REAL,
-      status TEXT NOT NULL DEFAULT 'pending', -- pending, confirmed, rejected, synced
+      status TEXT NOT NULL DEFAULT 'pending', -- pending, confirmed, rejected, synced, needs_review
+      iiko_attempt_token TEXT,
       iiko_document_id TEXT,
       telegram_user_id INTEGER,
       telegram_chat_id INTEGER,
@@ -54,6 +55,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
   // Ensure columns exist if table was created in older version
   const invoiceColumns = (db.prepare(`PRAGMA table_info(invoices)`).all() as Array<{ name: string }>).map(c => c.name);
   const requiredColumns: Record<string, string> = {
+    iiko_attempt_token: 'TEXT',
     restaurant_id: "TEXT DEFAULT 'beyni'",
     warehouse: "TEXT DEFAULT 'kitchen'",
     total_calculated: "REAL NOT NULL DEFAULT 0",
@@ -141,6 +143,19 @@ export function getDatabase(customPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices(date);
     CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
     CREATE INDEX IF NOT EXISTS idx_invoices_restaurant ON invoices(restaurant_id);
+    CREATE INDEX IF NOT EXISTS idx_invoices_telegram_input ON invoices(telegram_chat_id, telegram_message_id);
+
+    CREATE TABLE IF NOT EXISTS telegram_invoice_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id INTEGER NOT NULL,
+      message_id INTEGER NOT NULL,
+      user_id INTEGER,
+      type TEXT NOT NULL CHECK (type IN ('photo', 'voice')),
+      file_id TEXT NOT NULL,
+      caption TEXT,
+      failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+      UNIQUE (chat_id, message_id)
+    );
   `);
 
   if (!customPath) {

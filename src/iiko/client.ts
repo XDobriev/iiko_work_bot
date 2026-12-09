@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import { CatalogProduct, normalizeIikoName, tokenizeName } from './matcher.js';
 import { IikoDraft, IikoDraftResult, IikoTransport } from './transport.js';
+import { invoiceDateInMoscow, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 
 export interface IikoConnectionSettings {
   url: string;
@@ -21,6 +22,13 @@ interface IikoStorage {
 }
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 30_000;
+
+class IikoResponseError extends Error {
+  constructor(message: string, readonly rejected: boolean) {
+    super(message);
+  }
+}
 
 // iikoWeb answers 500 on Node's default "Accept-Language: *", so a concrete locale is required.
 const BASE_HEADERS: Record<string, string> = {
@@ -75,6 +83,7 @@ export class IikoClient implements IikoTransport {
       const res = await fetch(`${this.url}/api/auth/login`, {
         method: 'POST',
         headers: { ...BASE_HEADERS },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         body: JSON.stringify({ login: this.login, password: this.password })
       });
 
@@ -102,6 +111,7 @@ export class IikoClient implements IikoTransport {
 
   /** Turns a request error into text for the user: no API paths, document ids or raw network errors. */
   static userMessage(err: any): string {
+    if (err?.name === 'TimeoutError') return 'iiko не ответил вовремя';
     if (/^fetch failed/i.test(String(err?.message))) return 'Нет связи с iiko';
     const text = String(err?.message || 'Ошибка отправки в iiko').trim();
     return text.replace(/^iiko \/\S+?(?=:| \()/, 'iiko').replace(/\.+$/, '');
@@ -115,6 +125,7 @@ export class IikoClient implements IikoTransport {
     const res = await fetch(`${this.url}${path}`, {
       method: init?.method || 'GET',
       headers: { ...BASE_HEADERS, Cookie: this.cookie as string },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       body: init?.body === undefined ? undefined : JSON.stringify(init.body)
     });
 
@@ -124,16 +135,18 @@ export class IikoClient implements IikoTransport {
     }
 
     const text = await res.text();
+    const requestRejected = res.status >= 400 && res.status < 500 && res.status !== 408;
     let data: any;
     try {
       data = JSON.parse(text);
     } catch {
-      throw new Error(`iiko ${path}: неожиданный ответ (${res.status}): ${text.slice(0, 200)}`);
+      throw new IikoResponseError(`iiko ${path}: неожиданный ответ (${res.status})`, requestRejected);
     }
 
-    if (!res.ok || (data && !Array.isArray(data) && data.error === true)) {
+    const explicitError = data && !Array.isArray(data) && data.error === true;
+    if (!res.ok || explicitError) {
       const reason = data?.errorMessage || data?.message || JSON.stringify(data).slice(0, 300);
-      throw new Error(`iiko ${path} (${res.status}): ${reason}`);
+      throw new IikoResponseError(`iiko ${path} (${res.status}): ${reason}`, requestRejected || (res.ok && explicitError));
     }
 
     return data as T;
@@ -190,8 +203,8 @@ export class IikoClient implements IikoTransport {
     const wanted = normalizeIikoName(rawName);
     if (!wanted) return undefined;
 
-    const exact = list.find(x => normalizeIikoName(x.name) === wanted);
-    if (exact) return exact;
+    const exact = list.filter(x => normalizeIikoName(x.name) === wanted);
+    if (exact.length) return exact.length === 1 ? exact[0] : undefined;
 
     // Filter out legal entity prefixes and single-letter prepositions/conjunctions
     const stopWords = new Set(['ооо', 'зао', 'оао', 'пао', 'ип', 'и', 'в', 'на', 'с', 'по', 'к', 'о', 'от']);
@@ -221,9 +234,11 @@ export class IikoClient implements IikoTransport {
         }
       }
       const score = effectiveQueryTokens.length > 0 ? matches / effectiveQueryTokens.length : 0;
-      if (score > bestScore) {
+      if (score > bestScore + 1e-6) {
         bestScore = score;
         best = item;
+      } else if (Math.abs(score - bestScore) < 1e-6) {
+        best = undefined;
       }
     }
 
@@ -237,18 +252,14 @@ export class IikoClient implements IikoTransport {
     return this.findEntityByName(list, rawName);
   }
 
-  private parseDate(date?: string): string {
-    const m = (date || '').match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/);
-    const iso = m
-      ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`
-      : new Date().toISOString().slice(0, 10);
-    return `${iso}T09:00:00+03:00`;
-  }
-
   async createDraft(draft: IikoDraft): Promise<IikoDraftResult> {
     const invoice = draft.data;
     if (!this.isConfigured()) {
       return { success: false, message: 'iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).' };
+    }
+    const isoDate = invoice.date?.trim() ? normalizeInvoiceDate(invoice.date) : invoiceDateInMoscow();
+    if (!isoDate) {
+      return { success: false, message: `Проверьте дату «${invoice.date}». Укажите существующую дату в формате ДД.ММ.ГГГГ.` };
     }
 
     const lines = draft.lines.filter((l): l is typeof l & { productId: string } => Boolean(l.productId));
@@ -263,6 +274,7 @@ export class IikoClient implements IikoTransport {
       };
     }
 
+    let createStarted = false;
     let createdId: string | null = null;
     let createdNumber: string | null = null;
     try {
@@ -276,14 +288,22 @@ export class IikoClient implements IikoTransport {
       if (!supplier) {
         return {
           success: false,
-          message: `Поставщик «${invoice.supplier}» не найден в iiko. Добавьте его в iikoWeb или поправьте название накладной.`
+          message: `Не удалось определить поставщика «${invoice.supplier}». Укажите полное название из справочника iikoWeb.`
         };
       }
 
-      const keywords = invoice.warehouse === 'household' ? ['хоз', 'household'] : ['кухн', 'kitchen'];
-      const storage = storages.find(s => keywords.some(k => s.name.toLowerCase().includes(k))) || storages[0];
+      const household = invoice.warehouse === 'household';
+      const warehouse = household ? 'Хоз склад' : 'Кухня';
+      const keywords = household ? ['хоз', 'household'] : ['кухн', 'kitchen'];
+      const matches = storages.filter(s => keywords.some(k => s.name.toLowerCase().includes(k)));
+      const canonicalNames = household ? ['хоз склад', 'хоз', 'household'] : ['склад кухня', 'кухня', 'kitchen'];
+      const exact = matches.filter(s => canonicalNames.includes(normalizeIikoName(s.name)));
+      const [storage, second] = exact.length ? exact : matches;
       if (!storage) {
-        return { success: false, message: 'В iiko не найдено ни одного склада.' };
+        return { success: false, message: `Склад «${warehouse}» не найден в iiko. Проверьте название склада в iikoWeb.` };
+      }
+      if (second) {
+        return { success: false, message: `В iiko найдено несколько складов «${warehouse}». Уточните название склада в iikoWeb.` };
       }
 
       const templates = await this.request<any[]>('/api/documents/product/ids', {
@@ -291,12 +311,19 @@ export class IikoClient implements IikoTransport {
         body: lines.map(l => l.productId)
       });
       const templateById = new Map(templates.map(t => [t.id, t]));
+      const withoutTemplate = lines.filter(line => !templateById.has(line.productId));
+      if (withoutTemplate.length) {
+        return {
+          success: false,
+          message: `В iiko нет данных для позиций: ${withoutTemplate.map(line => line.name).join(', ')}. Проверьте номенклатуру.`
+        };
+      }
 
       const header = {
         type: 'INCOMING_INVOICE',
         documentNumber: '',
         status: 'DRAFT',
-        dateIncoming: this.parseDate(invoice.date),
+        dateIncoming: `${isoDate}T09:00:00+03:00`,
         comment: draftComment(invoice.notes),
         conception: conceptionId,
         store: String((await this.request<any>('/api/stores/list')).stores?.[0]?.id ?? ''),
@@ -313,11 +340,18 @@ export class IikoClient implements IikoTransport {
         storage: storage.id
       };
 
+      createStarted = true;
       const created = await this.request<{ data: { id: string; documentNumber: string } }>('/api/documents/create', {
         method: 'POST',
         body: header
       });
-      if (!created?.data?.id) throw new Error('iiko не вернул номер созданного документа');
+      if (!created?.data?.id) {
+        return {
+          success: false,
+          requiresReview: true,
+          message: 'iiko не вернул номер созданного документа. Проверьте раздел «Документы» в iikoWeb перед повторной отправкой.'
+        };
+      }
       const { id: documentId, documentNumber } = created.data;
       createdId = documentId;
       createdNumber = documentNumber;
@@ -342,15 +376,20 @@ export class IikoClient implements IikoTransport {
       });
 
       return { success: true, documentId, documentNumber };
-    } catch (err: any) {
+    } catch (err: unknown) {
       const message = IikoClient.userMessage(err);
       const draft = createdNumber ? `черновик №${createdNumber}` : 'черновик';
+      const rejected = err instanceof IikoResponseError && err.rejected;
       if (createdId) {
-        // The document was created but saving its lines failed (or its answer was lost, in which case the draft
-        // may even be complete). It is deleted so iiko never holds a half-saved or duplicate document:
-        // - single invoice: it stays pending in the bot, a later send creates exactly one document;
-        // - household part of a split: the invoice is marked synced (the kitchen draft exists), the partial
-        //   message tells the user to enter the household lines in iikoWeb, so nothing is sent twice.
+        if (!rejected) {
+          return {
+            success: false,
+            requiresReview: true,
+            documentNumber: createdNumber || undefined,
+            message: `${message}. iiko не подтвердил сохранение позиций. Проверьте ${draft} в разделе «Документы» iikoWeb.`
+          };
+        }
+        // iiko explicitly refused the lines, so the unfinished draft can be removed.
         try {
           await this.request(`/api/documents/update_status/${createdId}`, {
             method: 'POST',
@@ -360,9 +399,18 @@ export class IikoClient implements IikoTransport {
         } catch {
           return {
             success: false,
+            requiresReview: true,
+            documentNumber: createdNumber || undefined,
             message: `${message}. В iiko остался незавершённый ${draft}: удалите его в iikoWeb («Документы») до повторной отправки, иначе будет дубль`
           };
         }
+      }
+      if (createStarted && !rejected) {
+        return {
+          success: false,
+          requiresReview: true,
+          message: `${message}. iiko мог создать черновик. Проверьте раздел «Документы» в iikoWeb перед повторной отправкой.`
+        };
       }
       return { success: false, message };
     }

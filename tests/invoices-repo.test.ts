@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository, normalizeName } from '../src/db/invoices.repo.js';
 import { InvoiceData } from '../src/types/index.js';
@@ -14,6 +16,122 @@ function setupRepo(): InvoicesRepository {
   const db = getDatabase(TEST_DB_PATH);
   return new InvoicesRepository(db);
 }
+
+test('upgrading an existing SQLite file keeps invoices and persists review tokens across reopen', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-db-upgrade-'));
+  const dbPath = path.join(dir, 'legacy.db');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const oldDb = getDatabase(dbPath);
+  const invoice: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 99, sum: 99 }]
+  };
+  const { invoiceId } = new InvoicesRepository(oldDb).saveInvoice(invoice);
+  oldDb.exec('UPDATE invoices SET raw_json = NULL');
+  oldDb.exec('DROP INDEX idx_invoices_telegram_input; ALTER TABLE invoices DROP COLUMN iiko_attempt_token');
+  oldDb.close();
+
+  const upgraded = getDatabase(dbPath);
+  const repo = new InvoicesRepository(upgraded);
+  assert.equal(repo.getInvoiceData(invoiceId)?.supplier, 'Ферма');
+  const token = repo.reserveForIiko(invoiceId, null);
+  assert.ok(token);
+  upgraded.close();
+
+  const reopened = getDatabase(dbPath);
+  try {
+    const restored = new InvoicesRepository(reopened);
+    assert.equal(restored.getInvoice(invoiceId)?.invoice.iiko_attempt_token, token);
+    assert.equal(restored.allowIikoRetry(invoiceId, token), true);
+    assert.equal(restored.getInvoice(invoiceId)?.invoice.status, 'pending');
+    assert.equal(restored.getInvoiceData(invoiceId)?.items[0].sum, 99);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('daily report splits mixed invoices by line warehouse and preserves kopecks', () => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const { invoiceId } = repo.saveInvoice({
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [
+      { name: 'Лук', qty: 1, price: 100.25, sum: 100.25 },
+      { name: 'Перчатки', qty: 1, price: 35.40, sum: 35.40 }
+    ]
+  });
+  // Rows written before the warehouse column was introduced have no explicit warehouse.
+  db.prepare("UPDATE invoice_items SET warehouse = NULL WHERE name = 'Перчатки'").run();
+  db.prepare("UPDATE invoices SET created_at = '2026-12-09 10:00:00' WHERE id = ?").run(invoiceId);
+  const rejected = repo.saveInvoice({
+    date: '2026-12-08', supplier: 'Отклонённая поставка', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 10, sum: 10 }]
+  });
+  repo.updateInvoiceStatus(rejected.invoiceId, 'rejected');
+
+  assert.deepEqual(repo.getDailyStats('2026-12-08'), {
+    date: '2026-12-08',
+    totalInvoices: 1,
+    totalSpend: 135.65,
+    kitchenSpend: 100.25,
+    householdSpend: 35.4,
+    supplierCount: 1,
+    suppliers: [{ supplier: 'Ферма', count: 1, total: 135.65 }]
+  });
+});
+
+test('daily report accepts short Russian dates and changes day at midnight in Moscow', t => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const invoice: InvoiceData = {
+    date: '8.2.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100 }]
+  };
+  const first = repo.saveInvoice(invoice).invoiceId;
+  const beforeMidnight = repo.saveInvoice({ ...invoice, date: '', supplier: 'Перед полуночью' }).invoiceId;
+  const afterMidnight = repo.saveInvoice({ ...invoice, date: '', supplier: 'После полуночи' }).invoiceId;
+  const setTime = db.prepare("UPDATE invoices SET created_at = datetime(?, 'localtime') WHERE id = ?");
+  setTime.run('2026-02-07T10:00:00Z', first);
+  setTime.run('2026-02-08T20:59:00Z', beforeMidnight);
+  setTime.run('2026-02-08T21:01:00Z', afterMidnight);
+  db.prepare("UPDATE invoices SET date = '' WHERE id IN (?, ?)").run(beforeMidnight, afterMidnight);
+
+  assert.deepEqual(repo.getDailyStats('2026-02-08').suppliers.map(supplier => supplier.supplier).sort(), ['Перед полуночью', 'Ферма']);
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-02-08T21:30:00Z') });
+  assert.equal(repo.getDailyStats().date, '2026-02-09');
+  assert.equal(repo.getDailyStats().totalInvoices, 1);
+});
+
+test('CSV export includes every line of the selected invoices and uses line warehouses', () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const invoice: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [
+      { name: 'Лук', qty: 1, price: 100.25, sum: 100.25, warehouse: 'kitchen' },
+      { name: 'Перчатки', qty: 1, price: 35.40, sum: 35.40, warehouse: 'household' }
+    ]
+  };
+  repo.saveInvoice({ ...invoice, supplier: 'Старая поставка' });
+  const { invoiceId } = repo.saveInvoice(invoice);
+  const [, ...rows] = repo.exportCsv(1).split('\r\n');
+
+  assert.deepEqual(rows, [
+    `${invoiceId};"08.12.2026";"Ферма";Кухня;pending;;"Лук";1;100.25;100.25`,
+    `${invoiceId};"08.12.2026";"Ферма";Хоз склад;pending;;"Перчатки";1;35.4;35.4`
+  ]);
+});
+
+test('CSV export treats spreadsheet formulas in supplier and product names as text', () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  repo.saveInvoice({
+    date: '08.12.2026', supplier: '  =1+1', warehouse: 'kitchen', total_written: null,
+    items: [{ name: '@Название "упаковки"; 5 шт', qty: 1, price: 4, sum: 4 }]
+  });
+  const data = repo.exportCsv();
+  assert.ok(data.includes(`;"'  =1+1";`));
+  assert.ok(data.includes(`;"'@Название ""упаковки""; 5 шт";`));
+});
 
 test('normalizeName cleans punctuation, case and whitespace', () => {
   assert.strictEqual(normalizeName('  «Говядина» (мякоть), 1 кат.!  '), 'говядина мякоть 1 кат');
@@ -132,6 +250,19 @@ test('InvoicesRepository enhanced duplicate detection handles identical vs disti
   // 6. Self-exclusion during edit: invoice must NOT be flagged as duplicate of itself
   const selfCheck = repo.checkDuplicate(invoice1, 'beyni', savedId);
   assert.strictEqual(selfCheck.isDuplicate, false, 'Invoice being edited must not match itself as a duplicate');
+
+  const differentSpellingOfSameDay = {
+    ...invoice1,
+    date: '2026-11-15',
+    items: [{ ...invoice1.items[0], price: 37, sum: 3700 }, invoice1.items[1]],
+    total_written: 4900
+  };
+  assert.equal(repo.checkDuplicate(differentSpellingOfSameDay).duplicateInvoiceId, savedId);
+  assert.equal(repo.checkDuplicate({ ...invoice1, date: '22.11.2026' }).isDuplicate, false);
+  for (let i = 0; i < 51; i++) {
+    repo.saveInvoice({ ...invoice1, supplier: `Поставщик ${i}`, date: '20.12.2026' });
+  }
+  assert.equal(repo.checkDuplicate(invoice1).duplicateInvoiceId, savedId);
 });
 
 test('InvoicesRepository persists and retrieves product mappings', () => {
@@ -171,6 +302,7 @@ test('InvoicesRepository detects price trends, anomalies, and packaging changes'
     date: '01.11.2026',
     supplier: 'Ферма',
     warehouse: 'kitchen',
+    total_written: null,
     items: [
       { name: 'Молоко 3.2%', qty: 20, price: 80, sum: 1600, unit: 'л' },
       { name: 'Сыр Гауда', qty: 10, price: 600, sum: 6000, unit: 'кг' },

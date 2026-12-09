@@ -189,6 +189,10 @@ test('ProductCatalogMatcher analyzeItem correctly classifies matched, needs_sele
   const analysisManual = matcher.analyzeItem('Сыр', undefined, 'Сыр Сулугуни весовой');
   assert.strictEqual(analysisManual.status, 'matched');
   assert.strictEqual(analysisManual.match?.product.name, 'Сыр Сулугуни весовой');
+
+  const removedChoice = matcher.analyzeItem('Говядина вырезка', 'кг', 'Снятый с продажи товар');
+  assert.notEqual(removedChoice.status, 'matched');
+  assert.equal(removedChoice.match, null);
 });
 
 test('IikoClient getProducts caches products in memory and supports clearing cache', async t => {
@@ -239,4 +243,8 @@ test('IikoClient findEntityByName eliminates stop-word false positive matching',
 
   const validMatch2 = client.findByName(suppliers, 'Иванов Сергей');
   assert.strictEqual(validMatch2?.id, '2');
+
+  const similar = [...suppliers, { id: '3', name: 'ИП Иванов Алексей' }];
+  assert.equal(client.findEntityByName(similar, 'Иванов'), undefined);
+  assert.equal(client.findEntityByName(similar, 'Иванов Алексей')?.id, '3');
 });
