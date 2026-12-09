@@ -94,6 +94,9 @@ async function main() {
     onStart: async (botInfo) => {
       console.log(`✨ Бот @${botInfo.username} успешно запущен и готов к приему накладных!`);
       console.log('📸 Отправьте фото накладной в Telegram для проверки.');
+      void bot.resumePendingInvoices().catch(err => {
+        console.error('⚠️ Не удалось восстановить очередь накладных из SQLite:', err);
+      });
       try {
         await bot.api.setMyCommands([
           { command: 'webapp', description: '📱 Сенсорный редактор (Mini App)' },

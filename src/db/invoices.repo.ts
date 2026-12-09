@@ -80,6 +80,24 @@ export interface SaveInvoiceMeta {
   modelUsed?: string;
 }
 
+export interface TelegramInvoiceInput {
+  chatId: number;
+  messageId: number;
+  userId?: number;
+  type: 'photo' | 'voice';
+  fileId: string;
+  caption?: string;
+}
+
+export interface TelegramInvoiceQueueEntry extends Omit<TelegramInvoiceInput, 'userId' | 'caption'> {
+  id: number;
+  userId: number | null;
+  caption: string | null;
+  failed: 0 | 1;
+}
+
+const telegramInputColumns = 'id, chat_id AS chatId, message_id AS messageId, user_id AS userId, type, file_id AS fileId, caption, failed';
+
 export interface DailyStats {
   date: string;
   totalInvoices: number;
@@ -458,6 +476,33 @@ export class InvoicesRepository {
       WHERE telegram_chat_id = ? AND telegram_message_id = ? ORDER BY id DESC LIMIT 1
     `).get(chatId, messageId) as Pick<InvoiceRecord, 'id' | 'card_message_id'> | undefined;
     return row || null;
+  }
+
+  addTelegramInvoiceInput(input: TelegramInvoiceInput): TelegramInvoiceQueueEntry {
+    this.db.prepare(`
+      INSERT INTO telegram_invoice_queue (chat_id, message_id, user_id, type, file_id, caption)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, message_id) DO NOTHING
+    `).run(input.chatId, input.messageId, input.userId ?? null, input.type, input.fileId, input.caption ?? null);
+    return this.getTelegramInvoiceInput(input.chatId, input.messageId)!;
+  }
+
+  getTelegramInvoiceInput(chatId: number, messageId: number): TelegramInvoiceQueueEntry | undefined {
+    return this.db.prepare(`
+      SELECT ${telegramInputColumns} FROM telegram_invoice_queue WHERE chat_id = ? AND message_id = ?
+    `).get(chatId, messageId) as TelegramInvoiceQueueEntry | undefined;
+  }
+
+  getPendingTelegramInvoiceInputs(): TelegramInvoiceQueueEntry[] {
+    return this.db.prepare(`SELECT ${telegramInputColumns} FROM telegram_invoice_queue WHERE failed = 0 ORDER BY id`)
+      .all() as unknown as TelegramInvoiceQueueEntry[];
+  }
+
+  removePendingTelegramInvoiceInput(id: number): void {
+    this.db.prepare('DELETE FROM telegram_invoice_queue WHERE id = ?').run(id);
+  }
+
+  markTelegramInvoiceInputFailed(id: number): void {
+    this.db.prepare("UPDATE telegram_invoice_queue SET failed = 1, caption = NULL, file_id = '' WHERE id = ?").run(id);
   }
 
   getLatestInvoice(status?: InvoiceStatus): InvoiceDomainRecord | null {

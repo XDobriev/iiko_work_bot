@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config, backupAdminId } from '../config.js';
 import { getDatabase } from '../db/database.js';
-import { invoiceVersion } from '../db/invoices.repo.js';
+import { invoiceVersion, type TelegramInvoiceInput, type TelegramInvoiceQueueEntry } from '../db/invoices.repo.js';
 import { DailyBackup } from '../db/backup.js';
-import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
+import { InvoiceWorkflow, InvoiceReports, type InvoiceCard } from '../workflow/invoice-workflow.js';
 import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
 import { clampTelegramHtml, formatDailyStats, escapeHtml } from './formatter.js';
 import { ModelUsageStat } from '../types/index.js';
@@ -28,7 +28,7 @@ import {
   GeminiAutopilot,
   formatAutopilotReportHtml
 } from '../gemini/model-selection.js';
-import { InvoiceQueue } from './invoice-queue.js';
+import { InvoiceQueue, InvoiceProcessingError } from './invoice-queue.js';
 
 export interface EditSession {
   invoiceId: number;
@@ -79,6 +79,22 @@ function resolveEditTarget(workflow: InvoiceWorkflow, ctx: Context): number | nu
   });
 }
 
+const cardDeliveries = new WeakMap<InvoiceWorkflow, Map<number, Promise<void>>>();
+
+function deliverCardOnce(workflow: InvoiceWorkflow, invoiceId: number, send: () => Promise<void>): Promise<void> {
+  let deliveries = cardDeliveries.get(workflow);
+  if (!deliveries) {
+    deliveries = new Map();
+    cardDeliveries.set(workflow, deliveries);
+  }
+  const active = deliveries.get(invoiceId);
+  if (active) return active;
+
+  const work = Promise.resolve().then(send).finally(() => deliveries.delete(invoiceId));
+  deliveries.set(invoiceId, work);
+  return work;
+}
+
 async function openSavedInvoice(ctx: Context, workflow: InvoiceWorkflow, number: string): Promise<void> {
   const invoiceId = /^\d+$/.test(number) ? Number(number) : NaN;
   if (!Number.isSafeInteger(invoiceId) || invoiceId < 1) {
@@ -105,11 +121,20 @@ async function openSavedInvoice(ctx: Context, workflow: InvoiceWorkflow, number:
     await ctx.reply('Накладная отправляется в iiko. Дождитесь результата.');
     return;
   }
+  await deliverCardOnce(workflow, invoiceId, () => sendSavedInvoiceCard(ctx.api, workflow, chat.id, card, ctx.reply.bind(ctx)));
+}
+
+async function sendSavedInvoiceCard(
+  api: Bot['api'], workflow: InvoiceWorkflow, chatId: number, card: InvoiceCard,
+  reply: Context['reply'] = (text, other, signal) => api.sendMessage(chatId, text, other, signal)
+): Promise<void> {
+  const invoice = card.domain.invoice;
+  const invoiceId = invoice.id;
   if (invoice.status === 'rejected' || invoice.status === 'synced') {
     const status = invoice.status === 'rejected'
       ? '❌ <b>Отклонена</b>'
       : `✅ <b>Документ в iiko:</b> ${escapeHtml(invoice.iiko_document_id || 'создан')}`;
-    await ctx.reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
+    await reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
       parse_mode: 'HTML', reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto)
     });
     return;
@@ -119,20 +144,20 @@ async function openSavedInvoice(ctx: Context, workflow: InvoiceWorkflow, number:
   const review = needsReview
     ? renderSyncOutcome(card.cardText, { success: false, requiresReview: true, documentNumber: invoice.iiko_document_id || undefined })
     : undefined;
-  const message = await ctx.reply(review?.cardText || card.cardText, {
+  const message = await reply(review?.cardText || card.cardText, {
     parse_mode: 'HTML',
     reply_markup: needsReview
       ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto) : undefined)
-      : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chat.id), workflow.canUndo(invoiceId),
+      : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId),
         invoiceVersion(invoice.raw_json))
   });
-  workflow.updateInvoiceTelegramMessage(invoiceId, chat.id, message.message_id);
+  workflow.updateInvoiceTelegramMessage(invoiceId, chatId, message.message_id);
   const latest = workflow.getInvoiceCard(invoiceId);
   if (latest?.domain.invoice.raw_json !== invoice.raw_json) {
-    await updateTelegramInvoiceCard(ctx, workflow, invoiceId);
+    await updateTelegramInvoiceCard({ api }, workflow, invoiceId);
   }
   if (invoice.card_message_id && invoice.card_message_id !== message.message_id) {
-    await ctx.api.editMessageReplyMarkup(chat.id, invoice.card_message_id, {
+    await api.editMessageReplyMarkup(chatId, invoice.card_message_id, {
       reply_markup: new InlineKeyboard()
     }).catch(() => {});
   }
@@ -601,7 +626,7 @@ export function createTelegramBackup(api: Bot['api'], adminId: number): DailyBac
   return backup;
 }
 
-export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
+export function createBot(workflowInstance?: InvoiceWorkflow) {
   if (!config.telegram.token) {
     throw new Error('TELEGRAM_TOKEN не найден в .env');
   }
@@ -615,7 +640,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     api: bot.api,
     interTaskDelayMs: 2500,
     progressIntervalMs: 4000,
-    onInvoiceReady: async (task, result) => {
+    onInvoiceReady: (task, result) => deliverCardOnce(workflow, result.invoiceId, async () => {
+      if (workflow.findInvoiceByTelegramInput(task.chatId, task.messageId)?.card_message_id) return;
       const keyboard = createInvoiceKeyboard(
         result.invoiceId,
         result.hasPhoto,
@@ -632,8 +658,81 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       if (result.version && result.version !== workflow.getInvoiceVersion(result.invoiceId)) {
         await updateTelegramInvoiceCard(bot, workflow, result.invoiceId);
       }
-    }
+    })
   });
+
+  const intake = workflow.telegramIntake;
+  const pendingWork = new Map<number, Promise<void>>();
+  const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  function schedulePendingInvoice(input: TelegramInvoiceQueueEntry, retryOnFailure = true): Promise<void> {
+    const active = pendingWork.get(input.id);
+    if (active) return active;
+    const retry = retryTimers.get(input.id);
+    if (retry) clearTimeout(retry);
+    retryTimers.delete(input.id);
+
+    const work = Promise.resolve().then(async () => {
+      const { chatId, messageId, type, fileId } = input;
+      const saved = workflow.findInvoiceByTelegramInput(chatId, messageId);
+      if (saved) {
+        if (!saved.card_message_id) {
+          const card = workflow.getInvoiceCard(saved.id);
+          if (!card) throw new Error(`Не удалось открыть сохранённую накладную #${saved.id}`);
+          await deliverCardOnce(workflow, saved.id, () => sendSavedInvoiceCard(bot.api, workflow, chatId, card));
+        }
+      } else {
+        const media = () => {
+          void safeBotReact(bot, chatId, messageId, type === 'photo' ? '👀' : '👂');
+          return downloadTelegramFile(bot.api, fileId, type === 'photo' ? 'фото' : 'аудио');
+        };
+        const source = { chatId, messageId, userId: input.userId ?? undefined };
+        try {
+          if (type === 'photo') {
+            await invoiceQueue.enqueuePhoto({ ...source, photoBuffer: media, photoFileId: fileId, caption: input.caption ?? undefined });
+          } else {
+            await invoiceQueue.enqueueVoice({ ...source, audioBuffer: media, audioMimeType: 'audio/ogg' });
+          }
+        } catch (err) {
+          if (!(err instanceof InvoiceProcessingError && err.notified && !err.retryable)) throw err;
+          if (workflow.findInvoiceByTelegramInput(chatId, messageId)) throw err;
+          intake.markTelegramInvoiceInputFailed(input.id);
+          return;
+        }
+      }
+      intake.removePendingTelegramInvoiceInput(input.id);
+    }).catch(err => {
+      console.warn(`[InvoiceQueue] Задание #${input.id} сохранено для восстановления:`, err);
+      if (retryOnFailure) {
+        const timer = setTimeout(() => { void schedulePendingInvoice(input, false); }, 60_000);
+        timer.unref();
+        retryTimers.set(input.id, timer);
+      }
+    }).finally(() => pendingWork.delete(input.id));
+
+    pendingWork.set(input.id, work);
+    return work;
+  }
+
+  async function resumePendingInvoices(): Promise<void> {
+    await Promise.all(intake.getPendingTelegramInvoiceInputs().map(input => schedulePendingInvoice(input)));
+  }
+
+  async function acceptInvoiceInput(ctx: Context, input: TelegramInvoiceInput): Promise<void> {
+    let pending: TelegramInvoiceQueueEntry;
+    try {
+      pending = intake.addTelegramInvoiceInput(input);
+    } catch (err) {
+      console.error('[InvoiceQueue] Не удалось сохранить новое задание:', err);
+      await ctx.reply('Не удалось добавить накладную в очередь. Отправьте её ещё раз.');
+      return;
+    }
+    if (pending.failed) return;
+    void schedulePendingInvoice(pending);
+    if (input.type === 'photo' && input.userId && workflow.getEditSession(input.userId)?.chatId === input.chatId) {
+      workflow.deleteEditSession(input.userId);
+    }
+  }
 
   const activeInputs = new Set<string>();
   async function receiveOnce(ctx: Context, processMessage: () => Promise<void>): Promise<void> {
@@ -644,6 +743,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     if (activeInputs.has(key)) return;
     activeInputs.add(key);
     try {
+      const pending = intake.getTelegramInvoiceInput(chatId, messageId);
+      if (pending) {
+        if (!pending.failed) void schedulePendingInvoice(pending);
+        return;
+      }
       const saved = workflow.findInvoiceByTelegramInput(chatId, messageId);
       if (saved) {
         if (!saved.card_message_id) await openSavedInvoice(ctx, workflow, String(saved.id));
@@ -847,36 +951,14 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     }
   });
 
-  // Photo handler with sequential queue
-  bot.on('message:photo', ctx => receiveOnce(ctx, async () => {
-    await safeReact(ctx, '👀');
-    await safeAction(ctx, 'upload_photo');
-
-    try {
-      const photo = ctx.message.photo[ctx.message.photo.length - 1];
-      const photoBuffer = await downloadTelegramFile(ctx.api, photo.file_id, 'фото');
-      console.log(`[Photo] Получено фото от @${ctx.from?.username || ctx.from?.id}: ${photo.file_id}, размер: ${(photoBuffer.length / 1024).toFixed(1)} КБ`);
-      const userId = ctx.from?.id;
-      if (userId && workflow.getEditSession(userId)?.chatId === ctx.chat.id) {
-        workflow.deleteEditSession(userId);
-      }
-
-      await invoiceQueue.enqueuePhoto({
-        chatId: ctx.chat.id,
-        userId,
-        messageId: ctx.message.message_id,
-        photoBuffer,
-        photoFileId: photo.file_id,
-        caption: ctx.message.caption?.trim()
-      }).catch((queueErr) => {
-        // Ошибка распознавания уже выведена пользователю через статусное сообщение очереди
-        console.warn(`[Photo] Ошибка распознавания накладной #${photo.file_id}:`, queueErr?.message || queueErr);
-      });
-    } catch (err: any) {
-      console.error('Ошибка добавления фото в очередь:', err);
-      await ctx.reply(`❌ <b>Ошибка:</b> ${escapeHtml(err.message || String(err))}`, { parse_mode: 'HTML' });
-    }
-  }));
+  bot.on('message:photo', ctx => receiveOnce(ctx, () => acceptInvoiceInput(ctx, {
+    type: 'photo',
+    chatId: ctx.chat.id,
+    userId: ctx.from?.id,
+    messageId: ctx.message.message_id,
+    fileId: ctx.message.photo.at(-1)!.file_id,
+    caption: ctx.message.caption?.trim()
+  })));
 
   // Voice handler
   bot.on('message:voice', ctx => receiveOnce(ctx, async () => {
@@ -936,27 +1018,13 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
       }
     }
 
-    // New invoice voice recognition with queue
-    await safeReact(ctx, '👂');
-    await safeAction(ctx, 'record_voice');
-
-    try {
-      const audioBuf = await downloadTelegramFile(ctx.api, ctx.message.voice.file_id, 'аудио');
-
-      await invoiceQueue.enqueueVoice({
-        chatId: ctx.chat.id,
-        userId: ctx.from?.id,
-        messageId: ctx.message.message_id,
-        audioBuffer: audioBuf,
-        audioMimeType: 'audio/ogg'
-      }).catch((queueErr) => {
-        // Ошибка распознавания уже выведена пользователю через статусное сообщение очереди
-        console.warn('[Voice] Ошибка распознавания голоса из очереди:', queueErr?.message || queueErr);
-      });
-    } catch (err: any) {
-      console.error('Ошибка постановки голоса в очередь:', err);
-      await ctx.reply(`❌ <b>Ошибка:</b> ${escapeHtml(err.message || String(err))}`, { parse_mode: 'HTML' });
-    }
+    await acceptInvoiceInput(ctx, {
+      type: 'voice',
+      chatId: ctx.chat.id,
+      userId: ctx.from?.id,
+      messageId: ctx.message.message_id,
+      fileId: ctx.message.voice.file_id
+    });
   }));
 
   const inFlightCallbacks = new Set<string>();
@@ -1114,5 +1182,5 @@ export function createBot(workflowInstance?: InvoiceWorkflow): Bot {
     console.error('Неперехваченная ошибка в боте:', err);
   });
 
-  return bot;
+  return Object.assign(bot, { resumePendingInvoices });
 }

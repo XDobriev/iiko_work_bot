@@ -129,6 +129,11 @@ export class InvoiceWorkflow {
     return this.repo;
   }
 
+  get telegramIntake(): Pick<InvoicesRepository, 'addTelegramInvoiceInput' | 'getTelegramInvoiceInput'
+    | 'getPendingTelegramInvoiceInputs' | 'removePendingTelegramInvoiceInput' | 'markTelegramInvoiceInputFailed'> {
+    return this.repo;
+  }
+
   isSyncInProgress(invoiceId: number): boolean {
     return this.iikoSync.isInFlight(invoiceId);
   }

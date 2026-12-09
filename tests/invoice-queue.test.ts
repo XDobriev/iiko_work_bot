@@ -255,6 +255,24 @@ test('InvoiceQueue falls back to a new message when it cannot edit the recogniti
   assert.ok(calls.some(call => call.type === 'send' && call.text?.includes('Ошибка распознавания')));
 });
 
+test('InvoiceQueue keeps Gemini transport errors eligible for another attempt', async () => {
+  const { api, calls } = createMockTelegramApi();
+  const { workflow } = createMockWorkflow();
+  const failures = [
+    Object.assign(new Error('TOTAL_TIMEOUT'), { isTotalTimeout: true }),
+    Object.assign(new Error('STALLED_STREAM'), { isStalled: true }),
+    new TypeError('fetch failed', { cause: new Error('socket disconnected') })
+  ];
+  const queue = new InvoiceQueue({ workflow, api });
+
+  for (const [index, failure] of failures.entries()) {
+    workflow.processVoiceInvoice = async () => { throw failure; };
+    await assert.rejects(queue.enqueueVoice({ chatId: 300, messageId: index + 1, audioBuffer: Buffer.from('audio') }),
+      { retryable: true, notified: true });
+  }
+  assert.equal(calls.filter(call => call.type === 'edit' && call.text?.includes('осталась в очереди')).length, failures.length);
+});
+
 test('InvoiceQueue handles task #1 failure cleanly and continues subsequent tasks', async () => {
   const { api, calls } = createMockTelegramApi();
   // Task 1 fails

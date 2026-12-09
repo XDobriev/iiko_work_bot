@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { createBot } from '../src/bot/bot.js';
 import { config } from '../src/config.js';
 import { getDatabase } from '../src/db/database.js';
@@ -18,16 +20,22 @@ const botInfo = {
   allows_users_to_create_topics: false, can_manage_bots: false, supports_join_request_queries: false
 } as const;
 
-function setup(recognizer?: InvoiceRecognizer) {
-  const repo = new InvoicesRepository(getDatabase(':memory:'));
-  const workflow = new InvoiceWorkflow({ repo, recognizer, iiko: new InMemoryIikoTransport({ demo: true }) });
+function setup(recognizer?: InvoiceRecognizer, repo = new InvoicesRepository(getDatabase(':memory:'))) {
+  const iiko = new InMemoryIikoTransport({ demo: true });
+  const workflow = new InvoiceWorkflow({ repo, recognizer, iiko });
   const { invoiceId } = repo.saveInvoice({
     date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
     items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, warehouse: 'kitchen' }]
   });
   const bot = createBot(workflow);
   bot.botInfo = botInfo;
-  return { bot, repo, workflow, invoiceId };
+  return { bot, repo, workflow, invoiceId, iiko };
+}
+
+function gate() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
 }
 
 test('Telegram lets staff reopen a saved invoice after delivery fails', async t => {
@@ -328,11 +336,17 @@ test('Telegram retries delivery of the saved card without recognizing a repeated
   const chat = { ...privateChat, id: from.id };
   workflow.saveEditSession(from.id, { invoiceId, cardMessageId: 50, chatId: groupChat.id });
   let cards = 0;
+  const firstCard = gate();
+  const failFirstCard = gate();
   const photos: unknown[] = [];
   let latestCardButtons: Array<{ callback_data?: string }> = [];
   bot.api.config.use(async (_prev, method, payload) => {
     if (method === 'sendMessage' && 'text' in payload && /Накладная #\d+<\/b>/.test(String(payload.text))) {
-      if (++cards === 1) throw new Error('card delivery interrupted');
+      if (++cards === 1) {
+        firstCard.release();
+        await failFirstCard.promise;
+        throw new Error('card delivery interrupted');
+      }
       latestCardButtons = (payload as any).reply_markup?.inline_keyboard.flat() || [];
     }
     if (method === 'sendPhoto' && 'photo' in payload) {
@@ -347,13 +361,21 @@ test('Telegram retries delivery of the saved card without recognizing a repeated
     photo: [{ file_id: 'photo', file_unique_id: 'test-photo', height: 100, width: 100 }]
   };
   await bot.handleUpdate({ update_id: 1, message });
+  await firstCard.promise;
+  const firstAttempt = bot.resumePendingInvoices();
+  failFirstCard.release();
+  await firstAttempt;
+  assert.equal(cards, 1);
+  assert.equal(repo.getPendingTelegramInvoiceInputs().length, 1);
   await bot.handleUpdate({ update_id: 2, message });
+  await bot.resumePendingInvoices();
 
   assert.equal(recognize.mock.callCount(), 1);
   assert.equal(cards, 2);
   const saved = repo.getRecentInvoices().filter(invoice => invoice.telegram_message_id === message.message_id);
   assert.equal(saved.length, 1);
   assert.equal(saved[0].card_message_id, 51);
+  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
   assert.equal(workflow.getEditSession(from.id)?.invoiceId, invoiceId);
 
   await bot.handleUpdate({
@@ -373,4 +395,222 @@ test('Telegram retries delivery of the saved card without recognizing a repeated
       entities: [{ type: 'bot_command', offset: 0, length: 8 }] }
   });
   assert.deepEqual(latestCardButtons.map(button => button.callback_data), [`view_photo:${saved[0].id}`]);
+});
+
+const intakeInvoice = {
+  date: '08.12.2026', supplier: 'Овощи', warehouse: 'kitchen' as const, total_written: null,
+  items: [{ name: 'Лук', qty: 1, price: 100, sum: 100 }]
+};
+
+test('Telegram handles commands and accepts distinct invoices while the first photo is still downloading', async t => {
+  const recognizer = new GeminiInvoiceRecognizer();
+  const photoRecognition = t.mock.method(recognizer, 'recognize', async () => intakeInvoice);
+  const voiceRecognition = t.mock.method(recognizer, 'recognizeVoice', async () => intakeInvoice);
+  const { bot, repo, iiko } = setup(recognizer);
+  const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
+  const chat = { ...privateChat, id: from.id };
+  const photo = { message_id: 5, date: 0, from, chat,
+    photo: [{ file_id: 'photo', file_unique_id: 'unique-photo', width: 100, height: 100 }] };
+  const voice = { message_id: 6, date: 0, from, chat,
+    voice: { duration: 1, file_id: 'voice', file_unique_id: 'unique-voice' } };
+  const fileRequests: unknown[] = [];
+  const replies: string[] = [];
+  const confirmations: Array<{ data: string; messageId: number }> = [];
+  const download = gate();
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array([1, 2, 3])));
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'getFile' && 'file_id' in payload) {
+      fileRequests.push(payload.file_id);
+      if (payload.file_id === 'photo') await download.promise;
+      return { ok: true, result: { file_path: 'media/test.bin' } } as any;
+    }
+    if (method === 'sendMessage' && 'text' in payload) {
+      replies.push(String(payload.text));
+      const buttons = (payload as any).reply_markup?.inline_keyboard.flat() || [];
+      const confirmData = buttons.find((button: any) => button.callback_data?.startsWith('confirm:'))?.callback_data;
+      if (confirmData) confirmations.push({ data: confirmData, messageId: 50 + replies.length });
+    }
+    return { ok: true, result: { message_id: 50 + replies.length } } as any;
+  });
+
+  const photoUpdate = bot.handleUpdate({ update_id: 1, message: photo });
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([photoUpdate, new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error('Photo update waited for the download')), 500);
+    })]);
+    await bot.handleUpdate({ update_id: 2, message: photo });
+    await bot.handleUpdate({ update_id: 3, message: voice });
+    await bot.handleUpdate({ update_id: 4, message: { message_id: 7, date: 0, from, chat, text: '/help',
+      entities: [{ type: 'bot_command', offset: 0, length: 5 }] } });
+
+    assert.ok(replies.some(reply => /Голосовые сообщения/.test(reply)));
+    assert.ok(replies.some(reply => /добавлена в очередь/.test(reply)));
+    assert.equal(repo.getPendingTelegramInvoiceInputs().length, 2);
+    assert.equal(photoRecognition.mock.callCount(), 0);
+    assert.equal(voiceRecognition.mock.callCount(), 0);
+  } finally {
+    clearTimeout(deadline);
+    download.release();
+    await photoUpdate;
+  }
+
+  await bot.resumePendingInvoices();
+  assert.deepEqual(fileRequests, ['photo', 'voice']);
+  assert.equal(photoRecognition.mock.callCount(), 1);
+  assert.equal(voiceRecognition.mock.callCount(), 1);
+  assert.ok(repo.findInvoiceByTelegramInput(chat.id, photo.message_id)?.card_message_id);
+  assert.ok(repo.findInvoiceByTelegramInput(chat.id, voice.message_id)?.card_message_id);
+  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+  assert.equal(confirmations.length, 2);
+
+  for (const [index, confirmation] of confirmations.entries()) {
+    await bot.handleUpdate({ update_id: index + 5, callback_query: {
+      id: `confirm-${index}`, from, chat_instance: 'private', data: confirmation.data,
+      message: { message_id: confirmation.messageId, date: 0, from: botInfo, chat, text: 'Накладная' }
+    } });
+  }
+  assert.equal(iiko.drafts.length, 2);
+});
+
+test('Telegram restores queued media and undelivered cards after reopening SQLite', async t => {
+  const testDir = dirname(config.db.path);
+  mkdirSync(testDir, { recursive: true });
+  const filePath = join(mkdtempSync(join(testDir, 'intake-')), 'invoices.db');
+  const chatId = config.telegram.allowedUserIds[0] ?? user.id;
+  const db = getDatabase(filePath);
+  const repo = new InvoicesRepository(db);
+  const input = { chatId, userId: chatId, type: 'photo' as const, messageId: 5, fileId: 'photo' };
+  repo.addTelegramInvoiceInput(input);
+  repo.addTelegramInvoiceInput(input);
+  repo.addTelegramInvoiceInput({ ...input, type: 'voice', messageId: 6, fileId: 'voice' });
+  repo.addTelegramInvoiceInput({ ...input, messageId: 7, fileId: 'already delivered' });
+  const saved = repo.saveInvoice(intakeInvoice, { chatId, userId: chatId, messageId: 6 });
+  repo.saveInvoice(intakeInvoice, { chatId, userId: chatId, messageId: 7, cardMessageId: 49 });
+  db.close();
+
+  const reopened = getDatabase(filePath);
+  t.after(() => reopened.close());
+  const restartedRepo = new InvoicesRepository(reopened);
+  const recognizer = new GeminiInvoiceRecognizer();
+  const photoRecognition = t.mock.method(recognizer, 'recognize', async () => intakeInvoice);
+  const voiceRecognition = t.mock.method(recognizer, 'recognizeVoice', async () => { throw new Error('Already recognized'); });
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array([1, 2, 3])));
+  const { bot } = setup(recognizer, restartedRepo);
+  const downloads: unknown[] = [];
+  let sentMessageId = 50;
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'getFile' && 'file_id' in payload) {
+      downloads.push(payload.file_id);
+      return { ok: true, result: { file_path: 'photo/test.jpg' } } as any;
+    }
+    return { ok: true, result: { message_id: ++sentMessageId } } as any;
+  });
+
+  await bot.resumePendingInvoices();
+  assert.deepEqual(downloads, ['photo']);
+  assert.equal(photoRecognition.mock.callCount(), 1);
+  assert.equal(voiceRecognition.mock.callCount(), 0);
+  assert.equal(restartedRepo.getRecentInvoices().filter(invoice => invoice.telegram_message_id === input.messageId).length, 1);
+  assert.ok(restartedRepo.getInvoice(saved.invoiceId)?.invoice.card_message_id);
+  assert.equal(restartedRepo.findInvoiceByTelegramInput(chatId, 7)?.card_message_id, 49);
+  assert.deepEqual(restartedRepo.getPendingTelegramInvoiceInputs(), []);
+});
+
+test('Telegram retries a temporary media failure from SQLite without requiring a new message', async t => {
+  const recognizer = new GeminiInvoiceRecognizer();
+  const recognize = t.mock.method(recognizer, 'recognizeVoice', async () => intakeInvoice);
+  const { bot, repo } = setup(recognizer);
+  const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
+  const chat = { ...privateChat, id: from.id };
+  const firstDownload = gate();
+  let downloads = 0;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array([1, 2, 3])));
+  bot.api.config.use(async (_prev, method) => {
+    if (method === 'getFile') {
+      if (++downloads === 1) {
+        await firstDownload.promise;
+        return { ok: false, error_code: 502, description: 'Bad Gateway' } as any;
+      }
+      return { ok: true, result: { file_path: 'voice/fixture.ogg' } } as any;
+    }
+    return { ok: true, result: { message_id: 50 + downloads } } as any;
+  });
+
+  await bot.handleUpdate({ update_id: 1, message: { message_id: 5, date: 0, from, chat,
+    voice: { duration: 1, file_id: 'voice', file_unique_id: 'test-voice' } } });
+  const firstAttempt = bot.resumePendingInvoices();
+  firstDownload.release();
+  await firstAttempt;
+  assert.equal(recognize.mock.callCount(), 0);
+  assert.equal(repo.getPendingTelegramInvoiceInputs().length, 1);
+
+  t.mock.timers.tick(60_000);
+  await new Promise<void>(resolve => { setImmediate(resolve); });
+  assert.equal(downloads, 2);
+  await bot.resumePendingInvoices();
+  assert.equal(recognize.mock.callCount(), 1);
+  assert.equal(repo.findInvoiceByTelegramInput(chat.id, 5)?.card_message_id, 52);
+  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+});
+
+test('Telegram coalesces /invoice with a pending background card delivery', async t => {
+  const { bot, repo } = setup();
+  const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
+  const chat = { ...privateChat, id: from.id };
+  const { invoiceId } = repo.saveInvoice(intakeInvoice, { chatId: chat.id, userId: from.id, messageId: 5 });
+  repo.addTelegramInvoiceInput({ type: 'voice', chatId: chat.id, userId: from.id, messageId: 5, fileId: 'voice' });
+  const started = gate();
+  const telegram = gate();
+  let deliveries = 0;
+  bot.api.config.use(async (_prev, method) => {
+    if (method === 'sendMessage' && ++deliveries === 1) {
+      started.release();
+      await telegram.promise;
+    }
+    return { ok: true, result: { message_id: 50 + deliveries } } as any;
+  });
+
+  const recovery = bot.resumePendingInvoices();
+  await started.promise;
+  const open = bot.handleUpdate({ update_id: 1, message: { message_id: 6, date: 0, from, chat,
+    text: `/invoice ${invoiceId}`, entities: [{ type: 'bot_command', offset: 0, length: 8 }] } });
+  try {
+    await new Promise<void>(resolve => { setImmediate(resolve); });
+    assert.equal(deliveries, 1);
+  } finally {
+    telegram.release();
+    await Promise.all([open, recovery]);
+  }
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.card_message_id, 51);
+  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+});
+
+test('Telegram replay of a permanently failed attachment does not restart its job', async t => {
+  const { bot, repo } = setup();
+  const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
+  const chat = { ...privateChat, id: from.id };
+  const denied = gate();
+  let downloads = 0;
+  bot.api.config.use(async (_prev, method) => {
+    if (method === 'getFile') {
+      downloads++;
+      await denied.promise;
+      return { ok: false, error_code: 400, description: 'Bad Request: file is too big' } as any;
+    }
+    return { ok: true, result: { message_id: 51 } } as any;
+  });
+  const message = { message_id: 5, date: 0, from, chat,
+    voice: { duration: 1, file_id: 'too-big', file_unique_id: 'test-voice' } };
+
+  await bot.handleUpdate({ update_id: 1, message });
+  const task = bot.resumePendingInvoices();
+  denied.release();
+  await task;
+  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+
+  await bot.handleUpdate({ update_id: 2, message });
+  await bot.resumePendingInvoices();
+  assert.equal(downloads, 1);
 });

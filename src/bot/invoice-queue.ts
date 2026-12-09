@@ -1,8 +1,10 @@
+import { GrammyError } from 'grammy';
 import { InvoiceWorkflow, ProcessInvoiceResult } from '../workflow/invoice-workflow.js';
 import { RecognizerProgress } from '../gemini/recognizer.js';
 import { escapeHtml } from './formatter.js';
 
 export type InvoiceQueueTaskType = 'photo' | 'voice';
+type InvoiceMedia = Buffer | (() => Promise<Buffer>);
 
 export interface InvoiceQueueTask {
   id: string;
@@ -10,10 +12,10 @@ export interface InvoiceQueueTask {
   chatId: number;
   userId?: number;
   messageId: number;
-  photoBuffer?: Buffer;
+  photoBuffer?: InvoiceMedia;
   photoFileId?: string;
   caption?: string;
-  audioBuffer?: Buffer;
+  audioBuffer?: InvoiceMedia;
   audioMimeType?: string;
   statusMessageId?: number;
   statusMessagePromise?: Promise<number | undefined>;
@@ -21,6 +23,12 @@ export interface InvoiceQueueTask {
   enqueuedAt: number;
   resolve: (result: ProcessInvoiceResult) => void;
   reject: (error: any) => void;
+}
+
+export class InvoiceProcessingError extends Error {
+  constructor(cause: unknown, readonly notified: boolean, readonly retryable: boolean) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
 }
 
 export interface InvoiceQueueTelegramApi {
@@ -80,58 +88,11 @@ export class InvoiceQueue {
     chatId: number;
     userId?: number;
     messageId: number;
-    photoBuffer: Buffer;
+    photoBuffer: InvoiceMedia;
     photoFileId?: string;
     caption?: string;
   }): Promise<ProcessInvoiceResult> {
-    const isFirstInIdleQueue = !this.isProcessing && this.queue.length === 0;
-    this.batchCounter++;
-    const batchIndex = this.batchCounter;
-
-    let resolveTask!: (res: ProcessInvoiceResult) => void;
-    let rejectTask!: (err: any) => void;
-    const promise = new Promise<ProcessInvoiceResult>((res, rej) => {
-      resolveTask = res;
-      rejectTask = rej;
-    });
-
-    const task: InvoiceQueueTask = {
-      id: `photo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      type: 'photo',
-      chatId: input.chatId,
-      userId: input.userId,
-      messageId: input.messageId,
-      photoBuffer: input.photoBuffer,
-      photoFileId: input.photoFileId,
-      caption: input.caption,
-      batchIndex,
-      enqueuedAt: Date.now(),
-      resolve: resolveTask,
-      reject: rejectTask
-    };
-
-    // If queue is busy, notify user immediately about queue position
-    if (!isFirstInIdleQueue) {
-      const pos = batchIndex;
-      const total = this.batchCounter;
-      task.statusMessagePromise = this.api.sendMessage(
-        task.chatId,
-        `📥 Накладная добавлена в очередь (#${pos} из ${total}). Обработка идет по порядку...`,
-        { parse_mode: 'HTML' }
-      ).then(msg => {
-        task.statusMessageId = msg.message_id;
-        return msg.message_id;
-      }).catch(err => {
-        console.warn('[InvoiceQueue] Не удалось отправить сообщение об очереди:', err);
-        return undefined;
-      });
-    }
-
-    // Always push synchronously into queue to guarantee FIFO order
-    this.queue.push(task);
-    this.ensureWorkerRunning();
-
-    return promise;
+    return this.enqueue({ ...input, type: 'photo' });
   }
 
   /**
@@ -141,9 +102,13 @@ export class InvoiceQueue {
     chatId: number;
     userId?: number;
     messageId: number;
-    audioBuffer: Buffer;
+    audioBuffer: InvoiceMedia;
     audioMimeType?: string;
   }): Promise<ProcessInvoiceResult> {
+    return this.enqueue({ ...input, type: 'voice' });
+  }
+
+  private enqueue(input: Omit<InvoiceQueueTask, 'id' | 'batchIndex' | 'enqueuedAt' | 'resolve' | 'reject'>): Promise<ProcessInvoiceResult> {
     const isFirstInIdleQueue = !this.isProcessing && this.queue.length === 0;
     this.batchCounter++;
     const batchIndex = this.batchCounter;
@@ -156,13 +121,8 @@ export class InvoiceQueue {
     });
 
     const task: InvoiceQueueTask = {
-      id: `voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      type: 'voice',
-      chatId: input.chatId,
-      userId: input.userId,
-      messageId: input.messageId,
-      audioBuffer: input.audioBuffer,
-      audioMimeType: input.audioMimeType,
+      ...input,
+      id: `${input.type}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       batchIndex,
       enqueuedAt: Date.now(),
       resolve: resolveTask,
@@ -206,6 +166,7 @@ export class InvoiceQueue {
         try {
           await this.processSingleTask(task);
         } catch (taskErr) {
+          task.reject(taskErr);
           console.error(`[InvoiceQueue] Ошибка при обработке накладной #${task.batchIndex}:`, taskErr);
         }
 
@@ -260,10 +221,14 @@ export class InvoiceQueue {
 
     // Phase 1: AI Recognition & Database persistence
     let result: ProcessInvoiceResult;
+    let mediaLoaded = false;
     try {
+      const media = isPhoto ? task.photoBuffer! : task.audioBuffer!;
+      const buffer = typeof media === 'function' ? await media() : media;
+      mediaLoaded = true;
       if (isPhoto) {
         result = await this.workflow.processPhotoInvoice({
-          photoBuffer: task.photoBuffer!,
+          photoBuffer: buffer,
           photoFileId: task.photoFileId,
           caption: task.caption,
           userId: task.userId,
@@ -275,7 +240,7 @@ export class InvoiceQueue {
         });
       } else {
         result = await this.workflow.processVoiceInvoice({
-          audioBuffer: task.audioBuffer!,
+          audioBuffer: buffer,
           mimeType: task.audioMimeType,
           userId: task.userId,
           chatId: task.chatId,
@@ -285,17 +250,28 @@ export class InvoiceQueue {
           }
         });
       }
-    } catch (recogErr: any) {
+    } catch (recogErr) {
       isTaskDone = true;
       clearInterval(progressTimer);
       console.error(`[InvoiceQueue] ❌ Ошибка распознавания накладной #${task.batchIndex}:`, recogErr);
 
-      const errorMsg = `❌ <b>Ошибка распознавания:</b> ${escapeHtml(recogErr.message || String(recogErr))}`;
-      if (!task.statusMessageId || !await this.safeEditMessage(task.chatId, task.statusMessageId, errorMsg)) {
-        await this.api.sendMessage(task.chatId, errorMsg, { parse_mode: 'HTML' }).catch(() => {});
+      const message = recogErr instanceof Error ? recogErr.message : String(recogErr);
+      const error = recogErr as { code?: string; status?: number; isStalled?: boolean; isTotalTimeout?: boolean } | undefined;
+      const status = error?.status;
+      const permanentTelegramError = recogErr instanceof GrammyError && [400, 403, 404].includes(recogErr.error_code);
+      const connectionFailed = recogErr instanceof TypeError && recogErr.cause !== undefined;
+      const retryable = (!mediaLoaded && !permanentTelegramError) || error?.code === 'ERR_SQLITE_ERROR'
+        || status === 429 || (typeof status === 'number' && status >= 500)
+        || error?.isStalled === true || error?.isTotalTimeout === true || connectionFailed;
+      const errorMsg = retryable
+        ? '⚠️ Временная ошибка обработки. Накладная осталась в очереди.'
+        : `❌ <b>Ошибка распознавания:</b> ${escapeHtml(message)}`;
+      let notified = Boolean(task.statusMessageId && await this.safeEditMessage(task.chatId, task.statusMessageId, errorMsg));
+      if (!notified) {
+        notified = await this.api.sendMessage(task.chatId, errorMsg, { parse_mode: 'HTML' }).then(() => true, () => false);
       }
 
-      task.reject(recogErr);
+      task.reject(new InvoiceProcessingError(recogErr, notified, retryable));
       return;
     }
 

@@ -144,6 +144,18 @@ export function getDatabase(customPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
     CREATE INDEX IF NOT EXISTS idx_invoices_restaurant ON invoices(restaurant_id);
     CREATE INDEX IF NOT EXISTS idx_invoices_telegram_input ON invoices(telegram_chat_id, telegram_message_id);
+
+    CREATE TABLE IF NOT EXISTS telegram_invoice_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id INTEGER NOT NULL,
+      message_id INTEGER NOT NULL,
+      user_id INTEGER,
+      type TEXT NOT NULL CHECK (type IN ('photo', 'voice')),
+      file_id TEXT NOT NULL,
+      caption TEXT,
+      failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+      UNIQUE (chat_id, message_id)
+    );
   `);
 
   if (!customPath) {
