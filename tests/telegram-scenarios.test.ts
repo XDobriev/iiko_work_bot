@@ -211,7 +211,10 @@ test('Telegram onboarding, reports, model overview and access control work throu
     return calls.at(-1)!;
   };
 
-  assert.match((await command('/start')).payload.text, /создаст черновик/);
+  const start = await command('/start');
+  assert.match(start.payload.text, /создаст черновик/);
+  assert.deepEqual(start.payload.reply_markup.inline_keyboard.flat().map((button: any) => button.callback_data),
+    ['new_invoice', 'work_open']);
   assert.match((await command('/help')).payload.text, /Голосовые сообщения/);
   assert.match((await command('/today')).payload.text, /Общая сумма закупок/);
   assert.match((await command('/history')).payload.text, /Ферма/);
@@ -220,6 +223,76 @@ test('Telegram onboarding, reports, model overview and access control work throu
   const guest = { ...user, id: 456 };
   assert.match((await command('/history', guest)).payload.text, /Доступ ограничен/);
   assert.match((await command('/id', guest)).payload.text, /<code>456<\/code>/);
+});
+
+test('Telegram lists unfinished invoices from the current chat, opens cards and pages older work', async () => {
+  const { bot, repo } = setup();
+  const { invoiceId: needsReview } = repo.saveInvoice({ ...intakeInvoice, supplier: 'На проверке' },
+    { chatId: groupChat.id, messageId: 20 });
+  repo.updateInvoiceStatus(needsReview, 'needs_review', '0017');
+  const other = repo.saveInvoice({ ...intakeInvoice, supplier: 'Чужой чат' }, { chatId: privateChat.id }).invoiceId;
+  const done = repo.saveInvoice({ ...intakeInvoice, supplier: 'Готовая накладная' }, { chatId: groupChat.id }).invoiceId;
+  repo.updateInvoiceStatus(done, 'synced', '0018');
+  const drafts = Array.from({ length: 9 }, (_, i) => repo.saveInvoice({ ...intakeInvoice, supplier: `Поставка ${i}` },
+    { chatId: groupChat.id }).invoiceId);
+  repo.addTelegramInvoiceInput({ type: 'photo', chatId: groupChat.id, messageId: 20, fileId: 'already saved' });
+  repo.addTelegramInvoiceInput({ type: 'voice', chatId: groupChat.id, messageId: 21, fileId: 'queued' });
+  repo.addTelegramInvoiceInput({ type: 'voice', chatId: privateChat.id, messageId: 22, fileId: 'other queued' });
+
+  const messages: Array<{ text: string; reply_markup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } }> = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'sendMessage' || method === 'editMessageText') messages.push(payload as typeof messages[number]);
+    return { ok: true, result: { message_id: 50 + messages.length } } as any;
+  });
+  await bot.handleUpdate({ update_id: 1, message: { message_id: 1, date: 0, from: user, chat: groupChat, text: '/work',
+    entities: [{ type: 'bot_command', offset: 0, length: 5 }] } });
+
+  const buttons = messages[0]?.reply_markup?.inline_keyboard.flat() || [];
+  assert.match(messages[0]?.text || '', /Файлов в очереди.*1/);
+  assert.equal(buttons[0]?.callback_data, `work_invoice:${needsReview}`);
+  assert.match(buttons[0]?.text || '', /Проверить в iiko/);
+  assert.ok(buttons.some(button => button.callback_data === `work_invoice:${drafts.at(-1)}`));
+  assert.ok(buttons.every(button => ![other, done].some(id => button.callback_data === `work_invoice:${id}`)));
+  assert.ok(buttons.some(button => button.callback_data === 'work_page:1'));
+
+  const click = async (data: string, updateId: number) => bot.handleUpdate({ update_id: updateId, callback_query: {
+    id: `work-${updateId}`, from: user, chat_instance: 'group', data,
+    message: { message_id: 51, date: 0, from: botInfo, chat: groupChat, text: 'Накладные в работе' }
+  } });
+  await click('work_page:1', 2);
+  assert.ok(messages.at(-1)?.reply_markup?.inline_keyboard.flat().some(button => button.callback_data === `work_invoice:${drafts[0]}`));
+  await click(`work_invoice:${needsReview}`, 3);
+  assert.match(messages.at(-1)?.text || '', /Проверьте черновик.*0017/s);
+  await click(`work_invoice:${other}`, 4);
+  assert.match(messages.at(-1)?.text || '', /в этом чате не найдена/i);
+
+  const recentOther = repo.saveInvoice({ ...intakeInvoice, supplier: 'Другая поставка' }, { chatId: privateChat.id }).invoiceId;
+  const recentDraft = drafts.at(-1)!;
+  repo.updateInvoiceStatus(recentDraft, 'synced', '0019');
+  await bot.handleUpdate({ update_id: 5, message: { message_id: 5, date: 0, from: user, chat: groupChat, text: '/history',
+    entities: [{ type: 'bot_command', offset: 0, length: 8 }] } });
+  assert.match(messages.at(-1)?.text || '', new RegExp(`/invoice_${recentDraft}\\b`));
+  assert.doesNotMatch(messages.at(-1)?.text || '', new RegExp(`/invoice_${recentOther}\\b`));
+});
+
+test('Telegram starts a new invoice without carrying over the edit session in that chat', async () => {
+  const { bot, workflow, invoiceId } = setup();
+  const replies: string[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'sendMessage' && 'text' in payload && typeof payload.text === 'string') replies.push(payload.text);
+    return { ok: true, result: { message_id: 50 + replies.length } } as any;
+  });
+  workflow.saveEditSession(user.id, { invoiceId, cardMessageId: 50, chatId: groupChat.id });
+  await bot.handleUpdate({ update_id: 1, message: { message_id: 1, date: 0, from: user, chat: privateChat, text: '/new',
+    entities: [{ type: 'bot_command', offset: 0, length: 4 }] } });
+  assert.equal(workflow.getEditSession(user.id)?.chatId, groupChat.id);
+  assert.match(replies.at(-1) || '', /Отправьте фото.*голосом/s);
+
+  await bot.handleUpdate({ update_id: 2, callback_query: { id: 'new-invoice', from: user, chat_instance: 'group',
+    data: 'new_invoice', message: { message_id: 51, date: 0, from: botInfo, chat: groupChat, text: 'Начало работы' }
+  } });
+  assert.equal(workflow.getEditSession(user.id), null);
+  assert.match(replies.at(-1) || '', /Отправьте фото.*голосом/s);
 });
 
 test('Telegram opens Mini App in private chat and uses chat editing in the group', async t => {

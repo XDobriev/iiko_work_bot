@@ -1,4 +1,4 @@
-import { Bot, Context, InlineKeyboard, InputFile } from 'grammy';
+import { Bot, Context, GrammyError, InlineKeyboard, InputFile } from 'grammy';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config, backupAdminId } from '../config.js';
@@ -122,6 +122,42 @@ async function openSavedInvoice(ctx: Context, workflow: InvoiceWorkflow, number:
     return;
   }
   await deliverCardOnce(workflow, invoiceId, () => sendSavedInvoiceCard(ctx.api, workflow, chat.id, card, ctx.reply.bind(ctx)));
+}
+
+const WORK_PAGE_SIZE = 8;
+
+async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, page?: number): Promise<void> {
+  if (!ctx.chat) return;
+  const index = page ?? 0;
+  const { invoices, queuedCount } = workflow.reports.getInvoiceWorkList(ctx.chat.id, WORK_PAGE_SIZE + 1, index * WORK_PAGE_SIZE);
+  const keyboard = new InlineKeyboard();
+  for (const invoice of invoices.slice(0, WORK_PAGE_SIZE)) {
+    const action = invoice.status === 'needs_review' ? 'Проверить в iiko' :
+      workflow.isSyncInProgress(invoice.id) ? 'Отправляется' : 'Проверить';
+    const supplier = invoice.supplier?.replace(/\s+/g, ' ').trim() || 'Поставщик не указан';
+    keyboard.text(`${action} · #${invoice.id} ${[...supplier].slice(0, 36).join('')}`, `work_invoice:${invoice.id}`).row();
+  }
+  if (index > 0) keyboard.text('← Назад', `work_page:${index - 1}`);
+  keyboard.text('Обновить', `work_page:${index}`);
+  if (invoices.length > WORK_PAGE_SIZE) keyboard.text('Дальше →', `work_page:${index + 1}`);
+
+  const lines = ['<b>Накладные в работе</b>'];
+  if (queuedCount > 0) lines.push(`Файлов в очереди на распознавание — ${queuedCount}.`);
+  if (invoices.length > 0) lines.push('Откройте карточку, чтобы продолжить.');
+  else if (index > 0) lines.push('На этой странице больше нет накладных.');
+  else if (queuedCount > 0) lines.push('Карточки появятся после распознавания.');
+  else lines.push('В этом чате нет незавершённых накладных. Отправьте фото или голосовое сообщение.');
+  const options = { parse_mode: 'HTML' as const, reply_markup: keyboard };
+  const text = lines.join('\n\n');
+  if (page === undefined) {
+    await ctx.reply(text, options);
+    return;
+  }
+  try {
+    await ctx.editMessageText(text, options);
+  } catch (err) {
+    if (!(err instanceof GrammyError && err.description.includes('message is not modified'))) throw err;
+  }
 }
 
 async function sendSavedInvoiceCard(
@@ -782,31 +818,44 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
 
   // /start command
   bot.command('start', async (ctx) => {
-    const isRestricted = config.telegram.allowedUserIds.length > 0;
-    const privacyNotice = isRestricted
-      ? `🔒 <i>Режим доступа: приватный (только для авторизованных пользователей)</i>`
-      : `⚠️ <i>Внимание: белый список пока пуст. Отправьте команду /id, чтобы узнать свой ID и закрыть доступ посторонним.</i>`;
+    const privacyNotice = config.telegram.allowedUserIds.length === 0
+      ? '\n\n⚠️ <i>Доступ открыт. Используйте /id для настройки списка сотрудников.</i>' : '';
 
     await ctx.reply(
-      '👋 <b>Привет!</b>\n\n' +
-      'Я бот ресторана <b>Бейни</b> для распознавания рукописных накладных с интеграцией в iiko.\n\n' +
-      `${privacyNotice}\n\n` +
-      `🆔 <b>Ваш ID:</b> <code>${ctx.from?.id}</code>\n\n` +
-      '📸 <b>Как пользоваться:</b>\n' +
-      '1. Отправь фото накладной или голосовое сообщение с продиктованным заказом.\n' +
-      '2. Нейросеть распознает наименования, цены, количества и склад.\n' +
-      '3. Бот сверит цены с предыдущими закупками из базы данных и предупредит о подорожании или дубликатах.\n' +
-      '4. Проверь накладную и нажми <b>«✅ Создать в iiko»</b>. Бот создаст черновик, который можно провести в iikoWeb.\n\n' +
-      '<b>Команды:</b>\n' +
-      '/today — сводка расходов за сегодня\n' +
-      '/history — последние 10 накладных\n' +
-      '/invoice 42 — открыть накладную по номеру\n' +
-      '/export — выгрузить CSV файл для бухгалтера\n' +
-      '/models — статус и проверка моделей Gemini\n' +
-      '/app — Telegram Mini App редактор накладных\n' +
-      '/help — справка по возможностям',
-      { parse_mode: 'HTML' }
+      '<b>Накладные ресторана «Бейни»</b>\n\n' +
+      'Отправьте фото накладной или продиктуйте её голосом.\n' +
+      'Проверьте карточку и нажмите <b>«Создать в iiko»</b>. Бот создаст черновик для проведения в iikoWeb.\n\n' +
+      'В разделе «В работе» можно вернуться к незавершённым накладным.' + privacyNotice,
+      { parse_mode: 'HTML', reply_markup: new InlineKeyboard()
+        .text('Новая накладная', 'new_invoice').text('В работе', 'work_open') }
     );
+  });
+
+  async function startNewInvoice(ctx: Context): Promise<void> {
+    const chatId = ctx.chat?.id;
+    if (!chatId) return;
+    const userId = ctx.from?.id;
+    if (userId && workflow.getEditSession(userId)?.chatId === chatId) workflow.deleteEditSession(userId);
+    await ctx.reply('Отправьте фото накладной или продиктуйте голосом поставщика, позиции, количество и цены.');
+  }
+
+  bot.command('new', startNewInvoice);
+  bot.callbackQuery('new_invoice', async ctx => {
+    await ctx.answerCallbackQuery();
+    await startNewInvoice(ctx);
+  });
+  bot.command('work', ctx => showInvoiceWork(ctx, workflow));
+  bot.callbackQuery('work_open', async ctx => {
+    await ctx.answerCallbackQuery();
+    await showInvoiceWork(ctx, workflow);
+  });
+  bot.callbackQuery(/^work_page:(\d{1,8})$/, async ctx => {
+    await ctx.answerCallbackQuery();
+    await showInvoiceWork(ctx, workflow, Number(ctx.match[1]));
+  });
+  bot.callbackQuery(/^work_invoice:(\d+)$/, async ctx => {
+    await ctx.answerCallbackQuery();
+    await openSavedInvoice(ctx, workflow, ctx.match[1]);
   });
 
   bot.command('invoice', ctx => openSavedInvoice(ctx, workflow, ctx.match.trim()));
@@ -819,8 +868,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   bot.command('help', async (ctx) => {
     await ctx.reply(
       'ℹ️ <b>Справка по возможностям:</b>\n\n' +
+      '• <b>В работе:</b> /work покажет очередь и карточки, которые ждут действий в этом чате.\n' +
       '• <b>Фото накладных:</b> отправляйте по одной или пачкой — каждая накладная обрабатывается отдельно.\n' +
       '• <b>Голосовые сообщения:</b> можно надиктовать голосом («Бойня, 10 кг говядины по 600 рублей на кухню»).\n' +
+      '• <b>Начать новую накладную:</b> /new завершает текущую правку в этом чате.\n' +
       '• <b>Подбор моделей:</b> команда /models отображает используемые модели под фото/голос/эскалацию и их отклик.\n' +
       '• <b>Mini App (WebApp):</b> удобный сенсорный редактор с пересчетом сумм и кнопочными степперами.\n' +
       '• <b>Смена склада:</b> кнопка <i>[🔄 Склад]</i> в один клик переключает Кухня ⇄ Хоз склад.\n' +
@@ -912,8 +963,9 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       else if (inv.status === 'needs_review') statusIcon = '⚠️';
 
       const docInfo = inv.iiko_document_id ? ` (iiko #${escapeHtml(inv.iiko_document_id)})` : '';
+      const invoiceLink = inv.telegram_chat_id === ctx.chat?.id ? `/invoice_${inv.id}` : `<b>#${inv.id}</b>`;
       lines.push(
-        `${statusIcon} <b>#${inv.id}</b> | ${escapeHtml(inv.date)} | <b>${escapeHtml(inv.supplier)}</b> | ${inv.total_calculated.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽${docInfo}`
+        `${statusIcon} ${invoiceLink} | ${escapeHtml(inv.date)} | <b>${escapeHtml(inv.supplier)}</b> | ${inv.total_calculated.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽${docInfo}`
       );
     }
 

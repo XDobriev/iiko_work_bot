@@ -82,7 +82,7 @@ export type EditorSaveResult =
 /** Read-only reporting the bot shows (/stats, /export, model usage). */
 export type InvoiceReports = Pick<
   InvoicesRepository,
-  'getDailyStats' | 'getRecentInvoices' | 'exportCsv' | 'getModelStats'
+  'getDailyStats' | 'getRecentInvoices' | 'getInvoiceWorkList' | 'exportCsv' | 'getModelStats'
 >;
 
 /**

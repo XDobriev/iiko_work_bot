@@ -882,6 +882,22 @@ export class InvoicesRepository {
     return stmt.all(restaurantId, limit) as unknown as InvoiceRecord[];
   }
 
+  getInvoiceWorkList(chatId: number, limit: number, offset: number) {
+    const invoices = this.db.prepare(`
+      SELECT id, supplier, status FROM invoices
+      WHERE telegram_chat_id = ? AND status IN ('pending', 'confirmed', 'needs_review')
+      ORDER BY (status = 'needs_review') DESC, id DESC
+      LIMIT ? OFFSET ?
+    `).all(chatId, limit, offset) as Array<Pick<InvoiceRecord, 'id' | 'supplier' | 'status'>>;
+    const queued = this.db.prepare(`
+      SELECT COUNT(*) AS count FROM telegram_invoice_queue q
+      WHERE q.chat_id = ? AND q.failed = 0 AND NOT EXISTS (
+        SELECT 1 FROM invoices i WHERE i.telegram_chat_id = q.chat_id AND i.telegram_message_id = q.message_id
+      )
+    `).get(chatId) as { count: number };
+    return { invoices, queuedCount: queued.count };
+  }
+
   getDailyStats(dateStr?: string, restaurantId = 'beyni'): DailyStats {
     const date = normalizeInvoiceDate(dateStr) || invoiceDateInMoscow();
     const midnight = `${date}T00:00:00+03:00`;

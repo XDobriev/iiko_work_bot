@@ -99,6 +99,8 @@ async function main() {
       });
       try {
         await bot.api.setMyCommands([
+          { command: 'work', description: 'Накладные в работе' },
+          { command: 'new', description: 'Начать новую накладную' },
           { command: 'webapp', description: '📱 Сенсорный редактор (Mini App)' },
           { command: 'today', description: '📊 Сводка за сегодня' },
           { command: 'history', description: '📋 Последние накладные' },
