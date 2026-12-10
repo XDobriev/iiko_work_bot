@@ -72,9 +72,14 @@ const parseModelList = (rawModels?: string, primary?: string, fallbackList?: str
   return result;
 };
 
-const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
 
-const generalModels = parseModelList(process.env.GEMINI_MODELS, primaryModel);
+const generalModels = parseModelList(process.env.GEMINI_MODELS, primaryModel, [
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview'
+]);
 
 export const normalizeWebappUrl = (raw?: string): string => {
   if (!raw || !raw.trim()) return '';
@@ -90,9 +95,9 @@ export const config: Config = {
     apiKey: process.env.GEMINI_API_KEY || '',
     model: primaryModel,
     models: generalModels,
-    photoModels: parseModelList(process.env.GEMINI_MODELS_PHOTO, undefined, [primaryModel, ...generalModels]),
-    voiceModels: parseModelList(process.env.GEMINI_MODELS_VOICE, undefined, ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.5-flash']),
-    complexModels: parseModelList(process.env.GEMINI_MODELS_COMPLEX, undefined, ['gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.5-flash-lite']),
+    photoModels: parseModelList(process.env.GEMINI_MODELS_PHOTO, undefined, ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', ...generalModels]),
+    voiceModels: parseModelList(process.env.GEMINI_MODELS_VOICE, undefined, ['gemini-3.5-transcribe', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite']),
+    complexModels: parseModelList(process.env.GEMINI_MODELS_COMPLEX, undefined, ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.5-flash-lite']),
     timeoutMs: parseInt(process.env.GEMINI_TIMEOUT_MS || '120000', 10) || 120000,
     stalledTimeoutMs: parseInt(process.env.GEMINI_STALLED_TIMEOUT_MS || '25000', 10) || 25000,
     pingTimeoutMs: parseInt(process.env.GEMINI_PING_TIMEOUT_MS || '35000', 10) || 35000

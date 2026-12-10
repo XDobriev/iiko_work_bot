@@ -382,12 +382,27 @@ export function rankModels(
 
   const expiresAt = new Date(timestamp.getTime() + ttlMs);
 
+  const isLiteModel = (name: string) => name.toLowerCase().includes('-lite');
+  const isPreviewModel = (name: string) => name.toLowerCase().includes('preview');
+
+  /** Quality-first comparator for handwritten OCR & escalation: newer generation -> non-lite -> stable -> reasoning -> faster. */
+  const compareOcrQuality = (a: BenchmarkedModel, b: BenchmarkedModel): number => {
+    if (b.generation !== a.generation) return b.generation - a.generation;
+    const aLite = isLiteModel(a.name) ? 1 : 0;
+    const bLite = isLiteModel(b.name) ? 1 : 0;
+    if (aLite !== bLite) return aLite - bLite;
+    const aPrev = isPreviewModel(a.name) ? 1 : 0;
+    const bPrev = isPreviewModel(b.name) ? 1 : 0;
+    if (aPrev !== bPrev) return aPrev - bPrev;
+    const aReason = a.hasReasoning ? 1 : 0;
+    const bReason = b.hasReasoning ? 1 : 0;
+    if (bReason !== aReason) return bReason - aReason;
+    return (a.latencyMs || 0) - (b.latencyMs || 0);
+  };
+
   const reasoningModels = passed
     .filter(m => m.hasReasoning)
-    .sort((a, b) => {
-      if (b.generation !== a.generation) return b.generation - a.generation;
-      return (a.latencyMs || 0) - (b.latencyMs || 0);
-    });
+    .sort(compareOcrQuality);
 
   const audioModels = passed
     .filter(m => m.isAudioSpecialized)
@@ -398,18 +413,15 @@ export function rankModels(
 
   const visionModels = passed
     .filter(m => !m.isAudioSpecialized)
-    .sort((a, b) => {
-      if (b.generation !== a.generation) return b.generation - a.generation;
-      const aIsFlash = a.name.includes('flash') ? 1 : 0;
-      const bIsFlash = b.name.includes('flash') ? 1 : 0;
-      if (bIsFlash !== aIsFlash) return bIsFlash - aIsFlash;
-      return (a.latencyMs || 0) - (b.latencyMs || 0);
-    });
+    .sort(compareOcrQuality);
 
   const fastModels = passed
     .filter(m => !m.isAudioSpecialized && !m.hasReasoning)
     .sort((a, b) => {
       if (b.generation !== a.generation) return b.generation - a.generation;
+      const aLite = isLiteModel(a.name) ? 1 : 0;
+      const bLite = isLiteModel(b.name) ? 1 : 0;
+      if (aLite !== bLite) return aLite - bLite;
       const aIsFlash = a.name.includes('flash') ? 1 : 0;
       const bIsFlash = b.name.includes('flash') ? 1 : 0;
       if (bIsFlash !== aIsFlash) return bIsFlash - aIsFlash;
@@ -418,17 +430,11 @@ export function rankModels(
   const fallbackFastList = fastModels.length > 0 ? fastModels : visionModels;
 
   const photoCandidates: string[] = [];
-  for (const rm of reasoningModels) {
-    if (!photoCandidates.includes(rm.name)) photoCandidates.push(rm.name);
-  }
   for (const vm of visionModels) {
     if (!photoCandidates.includes(vm.name)) photoCandidates.push(vm.name);
   }
 
   const complexCandidates: string[] = [];
-  for (const rm of reasoningModels) {
-    if (!complexCandidates.includes(rm.name)) complexCandidates.push(rm.name);
-  }
   for (const vm of visionModels) {
     if (!complexCandidates.includes(vm.name)) complexCandidates.push(vm.name);
   }

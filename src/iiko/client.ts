@@ -117,7 +117,7 @@ export class IikoClient implements IikoTransport {
   }
 
   private async fetchWithTimeout(path: string, init: Omit<RequestInit, 'signal'>, retryTransient: boolean): Promise<Response> {
-    const attempts = retryTransient ? 3 : 1;
+    const attempts = retryTransient ? 2 : 1;
     let lastErr: unknown;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {

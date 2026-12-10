@@ -1083,3 +1083,29 @@ test('IikoInvoiceSync hydrates static_meta/suppliers across restarts and refresh
   assert.equal(counts['GET /api/documents/conception/list'], 1, 'hydrated conception reused across restart');
   assert.equal(counts['GET /api/stores/list'], 1, 'hydrated store reused across restart');
 });
+
+test('IikoInvoiceSync fails fast on suppliers when products fail and returns partial SQLite cache immediately', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const paths: string[] = [];
+
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const path = new URL(input).pathname;
+    paths.push(path);
+    throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } });
+  });
+
+  const sync = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const empty = await sync.getReferences();
+  assert.equal(empty.products.length, 0);
+  assert.equal(empty.suppliers.length, 0);
+  assert.equal(paths.filter(p => p === '/api/auth/login').length, 1, 'must not retry login a second time for suppliers after products failed');
+
+  // Seed partial cache (only products present): getReferences() must return immediately without blocking
+  repo.saveIikoReferenceCache('products', [{ id: 'p1', name: '|Т| Сахар', unit: 'кг', type: 'GOODS' }]);
+  const partial = await sync.getReferences();
+  assert.equal(partial.fromCache, true);
+  assert.equal(partial.products.length, 1);
+  assert.equal(partial.suppliers.length, 0);
+});

@@ -208,6 +208,7 @@ export class IikoInvoiceSync {
     let products = prevProducts?.data ?? [];
     let productsUpdatedAt = prevProducts?.updatedAt;
     let refreshFailed = false;
+    let productsUnreachable = false;
     const shouldFetchProducts = refreshProducts && (
       forceRefresh ||
       !this.usesPersistentCache ||
@@ -239,13 +240,16 @@ export class IikoInvoiceSync {
         }
       } catch (err) {
         refreshFailed = true;
+        productsUnreachable = true;
         console.warn('[iiko] Каталог товаров недоступен:', referenceError(err));
       }
     }
 
     let suppliers = prevSuppliers?.data ?? [];
     let suppliersUpdatedAt = prevSuppliers?.updatedAt;
-    const shouldFetchSuppliers = refreshSuppliers && Boolean(this.transport.getSuppliers) && (
+    // Fail fast: if products just failed due to iiko being unreachable, skip suppliers in the same pass
+    // so HTTP callers don't wait 2x connect timeout (~40-60s) and hit ingress timeouts.
+    const shouldFetchSuppliers = !productsUnreachable && refreshSuppliers && Boolean(this.transport.getSuppliers) && (
       forceRefresh ||
       !this.usesPersistentCache ||
       !prevSuppliers?.data.length ||
@@ -301,20 +305,24 @@ export class IikoInvoiceSync {
 
     const cachedProducts = this.readCachedList<CatalogProduct>('products');
     const cachedSuppliers = this.readCachedList<{ id?: string; name: string }>('suppliers');
-    if (!forceRefresh && cachedProducts?.data.length && cachedSuppliers?.data.length) {
-      const stale =
-        cacheAgeMs(cachedProducts.updatedAt) >= PERSISTENT_FRESH_TTL_MS ||
-        cacheAgeMs(cachedSuppliers.updatedAt) >= PERSISTENT_FRESH_TTL_MS;
-      if (stale) {
+    const hasProducts = Boolean(cachedProducts?.data.length);
+    const hasSuppliers = Boolean(cachedSuppliers?.data.length);
+    if (!forceRefresh && (hasProducts || hasSuppliers)) {
+      const needsBackgroundRefresh =
+        !hasProducts ||
+        !hasSuppliers ||
+        cacheAgeMs(cachedProducts?.updatedAt) >= PERSISTENT_FRESH_TTL_MS ||
+        cacheAgeMs(cachedSuppliers?.updatedAt) >= PERSISTENT_FRESH_TTL_MS;
+      if (needsBackgroundRefresh) {
         if (waitForRefresh) {
           return this.refreshReferences(false);
         }
-        void this.refreshReferences(false);
+        void this.refreshReferences(false).catch(() => {});
       }
-      const updatedAt = [cachedProducts.updatedAt, cachedSuppliers.updatedAt].sort()[0];
+      const updatedAt = [cachedProducts?.updatedAt, cachedSuppliers?.updatedAt].filter(Boolean).sort()[0];
       return {
-        products: cachedProducts.data,
-        suppliers: cachedSuppliers.data,
+        products: cachedProducts?.data ?? [],
+        suppliers: cachedSuppliers?.data ?? [],
         updatedAt,
         fromCache: true
       };
@@ -329,7 +337,7 @@ export class IikoInvoiceSync {
       const cached = this.readCachedList<CatalogProduct>('products');
       if (!options?.forceRefresh && cached?.data.length) {
         if (cacheAgeMs(cached.updatedAt) >= PERSISTENT_FRESH_TTL_MS) {
-          void this.refreshReferences(false);
+          void this.refreshReferences(false).catch(() => {});
         }
         return cached.data;
       }
@@ -349,7 +357,7 @@ export class IikoInvoiceSync {
       const cached = this.readCachedList<{ id?: string; name: string }>('suppliers');
       if (!options?.forceRefresh && cached?.data.length) {
         if (cacheAgeMs(cached.updatedAt) >= PERSISTENT_FRESH_TTL_MS) {
-          void this.refreshReferences(false);
+          void this.refreshReferences(false).catch(() => {});
         }
         return cached.data;
       }
@@ -473,7 +481,7 @@ export class IikoInvoiceSync {
     if ('blocked' in planned) return planned.blocked;
     // Schedule a background SWR refresh after sync finishes if the cached catalog was stale.
     if (productsFromPersistentCache && cachedProductsAgeMs >= PERSISTENT_FRESH_TTL_MS) {
-      void this.refreshReferences(false);
+      void this.refreshReferences(false).catch(() => {});
     }
     const { drafts, unitWarnings, isSplit } = planned;
     const warnings = unitWarnings.length ? unitWarnings : undefined;
