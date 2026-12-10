@@ -274,7 +274,8 @@ export function createWebAppRequestHandler(
       const analysis = await workflow.matchItem(
         parsedUrl.searchParams.get('name') || '',
         parsedUrl.searchParams.get('unit') || undefined,
-        parsedUrl.searchParams.get('explicit') || undefined
+        parsedUrl.searchParams.get('explicit') || undefined,
+        parsedUrl.searchParams.get('explicitId') || undefined
       );
       sendJson(res, 200, { success: true, analysis });
       return;

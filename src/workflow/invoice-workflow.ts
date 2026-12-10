@@ -5,7 +5,7 @@ import { InvoicesRepository, ProductMappingInput, SaveInvoiceMeta, invoiceVersio
 import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
 import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
-import { IikoInvoiceSync, NomenclatureItemAnalysis, SyncInvoiceResult } from '../iiko/invoice-sync.js';
+import { IikoInvoiceSync, isLocalStandInId, NomenclatureItemAnalysis, SyncInvoiceResult } from '../iiko/invoice-sync.js';
 import { CatalogProduct, findUniqueIikoName, ItemMatchAnalysis, ProductCatalogMatcher } from '../iiko/matcher.js';
 import {
   InvoiceData,
@@ -234,7 +234,7 @@ export class InvoiceWorkflow {
   private async prefillCatalogMatches(data: InvoiceData): Promise<void> {
     // Keep an unavailable iiko instance from holding up the recognized invoice.
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<[]>(resolve => { timer = setTimeout(() => resolve([]), 2000); });
+    const deadline = new Promise<[]>(resolve => { timer = setTimeout(() => resolve([]), 5000); });
     try {
       const [products, suppliers] = await Promise.all([
         Promise.race([this.iikoSync.getProducts(), deadline]),
@@ -245,7 +245,7 @@ export class InvoiceWorkflow {
       if (products.length === 0) return;
       const matcher = new ProductCatalogMatcher(products, this.repo);
       for (const item of data.items) {
-        if (item.iiko_product_name) continue;
+        if (item.iiko_product_name && !isLocalStandInId(item.iiko_product_id)) continue;
         const analysis = matcher.analyzeItem(item.name, item.unit, undefined, false);
         if (analysis.status === 'matched' && analysis.match) {
           item.iiko_product_name = analysis.match.product.name;
@@ -375,9 +375,9 @@ export class InvoiceWorkflow {
     return { ...invoice, ...refs, matcherAnalysis: { items, hasUnmatched } };
   }
 
-  async matchItem(name: string, unit?: string, explicit?: string): Promise<ItemMatchAnalysis> {
+  async matchItem(name: string, unit?: string, explicit?: string, explicitId?: string): Promise<ItemMatchAnalysis> {
     const matcher = new ProductCatalogMatcher(await this.iikoSync.getProducts(), this.repo);
-    return matcher.analyzeItem(name, unit, explicit);
+    return matcher.analyzeItem(name, unit, explicit, true, explicitId);
   }
 
   saveProductMapping(rawName: string, iikoProductName: string, iikoProductId?: string): void {

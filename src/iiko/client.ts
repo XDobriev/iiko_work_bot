@@ -23,6 +23,30 @@ interface IikoStorage {
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30_000;
+const NETWORK_RETRY_DELAY_MS = 150;
+const TRANSIENT_NET_CODES = new Set([
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_CONNECT',
+  'UND_ERR_SOCKET',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'EPIPE'
+]);
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TimeoutError') return false;
+  const cause = err.cause as { code?: string; errors?: Array<{ code?: string }> } | undefined;
+  const code = cause?.code ?? cause?.errors?.find(e => typeof e?.code === 'string')?.code;
+  if (typeof code === 'string') return TRANSIENT_NET_CODES.has(code);
+  return err instanceof TypeError && /fetch failed/i.test(err.message);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
 class IikoResponseError extends Error {
   constructor(message: string, readonly rejected: boolean) {
@@ -56,11 +80,16 @@ export class IikoClient implements IikoTransport {
   private cookie: string | null = null;
   private cookieExpiresAt = 0;
   private authPromise: Promise<void> | null = null;
+  private productsPromise: Promise<CatalogProduct[]> | null = null;
+  private suppliersPromise: Promise<IikoSupplier[]> | null = null;
   private cachedProducts: CatalogProduct[] | null = null;
   private cachedSuppliers: IikoSupplier[] | null = null;
   private suppliersCachedAt = 0;
   private productsCachedAt = 0;
+  private productsCacheTtlMs = 60 * 60 * 1000;
+  private productsCacheEpoch = 0;
   private readonly PRODUCTS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+  private readonly PRODUCTS_PARTIAL_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes when unit enrichment failed
 
   constructor(settings: IikoConnectionSettings = config.iiko) {
     this.url = settings.url;
@@ -70,6 +99,27 @@ export class IikoClient implements IikoTransport {
 
   isConfigured(): boolean {
     return Boolean(this.url && this.login && this.password);
+  }
+
+  private async fetchWithTimeout(path: string, init: Omit<RequestInit, 'signal'>, retryTransient: boolean): Promise<Response> {
+    const attempts = retryTransient ? 2 : 1;
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        return await fetch(`${this.url}${path}`, {
+          ...init,
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+        });
+      } catch (err) {
+        lastErr = err;
+        if (attempt < attempts && isTransientNetworkError(err)) {
+          await sleep(NETWORK_RETRY_DELAY_MS);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   }
 
   private async authenticate(): Promise<void> {
@@ -82,12 +132,11 @@ export class IikoClient implements IikoTransport {
         throw new Error('IIKO_PASSWORD не задан в конфигурации.');
       }
 
-      const res = await fetch(`${this.url}/api/auth/login`, {
+      const res = await this.fetchWithTimeout('/api/auth/login', {
         method: 'POST',
         headers: { ...BASE_HEADERS },
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         body: JSON.stringify({ login: this.login, password: this.password })
-      });
+      }, true);
 
       const bodyText = await res.text();
       if (!res.ok) {
@@ -124,12 +173,13 @@ export class IikoClient implements IikoTransport {
       await this.authenticate();
     }
 
-    const res = await fetch(`${this.url}${path}`, {
-      method: init?.method || 'GET',
+    const method = (init?.method || 'GET').toUpperCase();
+    const retryTransient = method === 'GET' || path === '/api/documents/product/ids';
+    const res = await this.fetchWithTimeout(path, {
+      method,
       headers: { ...BASE_HEADERS, Cookie: this.cookie as string },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       body: init?.body === undefined ? undefined : JSON.stringify(init.body)
-    });
+    }, retryTransient);
 
     if ((res.status === 401 || res.status === 403) && !retried) {
       this.cookie = null;
@@ -170,10 +220,22 @@ export class IikoClient implements IikoTransport {
     if (!forceRefresh && this.cachedSuppliers && Date.now() - this.suppliersCachedAt < 5 * 60 * 1000) {
       return this.cachedSuppliers;
     }
-    const res = await this.request<{ data: Record<string, IikoSupplier> }>('/api/documents/suppliers/list');
-    this.cachedSuppliers = Object.values(res.data || {}).filter(s => !s.deleted);
-    this.suppliersCachedAt = Date.now();
-    return this.cachedSuppliers;
+    if (!forceRefresh && this.suppliersPromise) {
+      return this.suppliersPromise;
+    }
+    if (!this.isConfigured()) {
+      throw new Error('iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).');
+    }
+    const load = (async () => {
+      const res = await this.request<{ data: Record<string, IikoSupplier> }>('/api/documents/suppliers/list');
+      this.cachedSuppliers = Object.values(res.data || {}).filter(s => !s.deleted);
+      this.suppliersCachedAt = Date.now();
+      return this.cachedSuppliers;
+    })().finally(() => {
+      if (this.suppliersPromise === load) this.suppliersPromise = null;
+    });
+    if (!forceRefresh) this.suppliersPromise = load;
+    return load;
   }
 
   async getStorages(): Promise<IikoStorage[]> {
@@ -182,22 +244,75 @@ export class IikoClient implements IikoTransport {
   }
 
   clearProductsCache(): void {
+    this.productsCacheEpoch++;
+    this.productsPromise = null;
     this.cachedProducts = null;
     this.productsCachedAt = 0;
+    this.productsCacheTtlMs = this.PRODUCTS_CACHE_TTL_MS;
   }
 
   /** iiko catalog, cached for an hour. Throws when iiko is unreachable or not configured. */
   async getProducts(forceRefresh = false): Promise<CatalogProduct[]> {
-    if (!forceRefresh && this.cachedProducts && Date.now() - this.productsCachedAt < this.PRODUCTS_CACHE_TTL_MS) {
+    if (!forceRefresh && this.cachedProducts && Date.now() - this.productsCachedAt < this.productsCacheTtlMs) {
       return this.cachedProducts;
+    }
+    if (!forceRefresh && this.productsPromise) {
+      return this.productsPromise;
     }
     if (!this.isConfigured()) {
       throw new Error('iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).');
     }
-    const res = await this.request<CatalogProduct[]>('/api/documents/product/short_list');
-    this.cachedProducts = res.filter(p => !p.isDeleted && p.type !== 'MODIFIER');
-    this.productsCachedAt = Date.now();
-    return this.cachedProducts;
+    const epoch = this.productsCacheEpoch;
+    const load = (async () => {
+      const res = await this.request<CatalogProduct[]>('/api/documents/product/short_list');
+      const products = res
+        .filter(p => !p.isDeleted && (!p.type || p.type === 'GOODS'))
+        .map(p => ({ ...p }));
+
+      // short_list omits product units; enrich GOODS via product/ids so unit mismatch warnings work.
+      let unitEnrichmentFailed = false;
+      const missingUnits = products.filter(p => p.type === 'GOODS' && !p.unit);
+      if (missingUnits.length > 0) {
+        const unitById = new Map<string, string>();
+        try {
+          const chunkSize = 500;
+          for (let i = 0; i < missingUnits.length; i += chunkSize) {
+            const ids = missingUnits.slice(i, i + chunkSize).map(p => p.id);
+            const templates = await this.request<Array<{ id?: string; unitName?: string }>>('/api/documents/product/ids', {
+              method: 'POST',
+              body: ids
+            });
+            if (Array.isArray(templates)) {
+              for (const tpl of templates) {
+                if (tpl?.id && typeof tpl.unitName === 'string' && tpl.unitName.trim()) {
+                  unitById.set(tpl.id, tpl.unitName.trim());
+                }
+              }
+            }
+          }
+        } catch (err) {
+          unitEnrichmentFailed = true;
+          console.warn('[iiko] Не удалось загрузить единицы измерения товаров:', IikoClient.userMessage(err));
+        }
+        for (const product of products) {
+          const unit = unitById.get(product.id);
+          if (unit) product.unit = unit;
+        }
+      }
+
+      if (epoch === this.productsCacheEpoch) {
+        this.cachedProducts = products;
+        this.productsCachedAt = Date.now();
+        this.productsCacheTtlMs = unitEnrichmentFailed
+          ? this.PRODUCTS_PARTIAL_CACHE_TTL_MS
+          : this.PRODUCTS_CACHE_TTL_MS;
+      }
+      return products;
+    })().finally(() => {
+      if (this.productsPromise === load) this.productsPromise = null;
+    });
+    if (!forceRefresh) this.productsPromise = load;
+    return load;
   }
 
   private async getDefaultConceptionId(): Promise<string | undefined> {

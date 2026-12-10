@@ -1,4 +1,5 @@
 import { normalizeName } from '../db/invoices.repo.js';
+import { isLocalStandInId } from './stand-in-ids.js';
 
 export interface CatalogProduct {
   id: string;
@@ -126,17 +127,56 @@ export function checkUnitMismatch(rawUnit?: string, catalogUnit?: string): { mis
 export class ProductCatalogMatcher {
   private products: CatalogProduct[];
   private mappingStore?: ProductMappingStore;
+  private byExactRawName = new Map<string, CatalogProduct>();
   private byName = new Map<string, CatalogProduct>();
   private byId = new Map<string, CatalogProduct>();
 
   constructor(products: CatalogProduct[], mappingStore?: ProductMappingStore) {
     this.products = products.filter(p => !p.isDeleted);
     this.mappingStore = mappingStore;
+    const preferNew = (existing: CatalogProduct | undefined, candidate: CatalogProduct): boolean =>
+      !existing || (existing.type !== 'GOODS' && candidate.type === 'GOODS');
     for (const product of this.products) {
+      const exactRaw = product.name.trim().toLowerCase();
+      if (exactRaw && preferNew(this.byExactRawName.get(exactRaw), product)) {
+        this.byExactRawName.set(exactRaw, product);
+      }
       const name = normalizeIikoName(product.name);
-      if (!this.byName.has(name)) this.byName.set(name, product);
+      if (name && preferNew(this.byName.get(name), product)) {
+        this.byName.set(name, product);
+      }
       if (!this.byId.has(product.id)) this.byId.set(product.id, product);
     }
+  }
+
+  /** Resolves an explicit product by id/raw name/normalized name; if id conflicts with a new name, asks to re-select. */
+  private resolveProduct(name?: string, id?: string): CatalogProduct | undefined {
+    const trimmed = name?.trim() || '';
+    const exactRaw = trimmed ? this.byExactRawName.get(trimmed.toLowerCase()) : undefined;
+    if (id && !isLocalStandInId(id)) {
+      const byId = this.byId.get(id);
+      if (byId) {
+        if (!trimmed || byId.name.trim().toLowerCase() === trimmed.toLowerCase()) {
+          return byId;
+        }
+        if (!exactRaw && normalizeIikoName(byId.name) === normalizeIikoName(trimmed)) {
+          return byId;
+        }
+      }
+    }
+    if (exactRaw) return exactRaw;
+    return trimmed ? this.byName.get(normalizeIikoName(trimmed)) : undefined;
+  }
+
+  private findStoredMapping(rawName: string, normQuery: string): CatalogProduct | undefined {
+    if (!this.mappingStore) return undefined;
+    const mapping = this.mappingStore.findProductMapping(rawName) || this.mappingStore.findProductMapping(normQuery);
+    if (!mapping) return undefined;
+    // Legacy offline mappings saved stand-in ids (known-*, map-*) pointing back to the scanned name.
+    if (isLocalStandInId(mapping.iikoProductId) && normalizeIikoName(mapping.iikoProductName) === normQuery) {
+      return undefined;
+    }
+    return this.resolveProduct(mapping.iikoProductName, mapping.iikoProductId);
   }
 
   getAllProducts(): CatalogProduct[] {
@@ -202,12 +242,18 @@ export class ProductCatalogMatcher {
       score += 0.05;
     }
 
-    // Bonus if first word (head noun) matched well
-    if (candTokens.length > 0 && queryTokens.length > 0) {
+    // Bonus if first word (head noun) matched well — avoid boosting a lone generic prefix on a different multi-word product
+    // (e.g. "сыр пармезан" vs "Сыр Брынза"), while still rewarding a specific candidate fully covered by the query (e.g. "|Т| Пармезан").
+    let headBoostApplied = false;
+    if (candTokens.length > 0 && queryTokens.length > 0 && (candTokens.length === 1 || matchedCount >= 2 || queryTokens.length === 1)) {
       const headDist = levenshteinDistance(queryTokens[0], candTokens[0]);
       if (headDist <= 1 || (headDist <= 2 && queryTokens[0].length >= 5)) {
         score += 0.08;
+        headBoostApplied = true;
       }
+    }
+    if (!headBoostApplied && candTokens.length > 0 && matchedCount === candTokens.length && matchedWeight >= candTokens.length * 0.9 && candTokens.every(t => t.length >= 5)) {
+      score += 0.08;
     }
 
     const source: MatchSource = matchedCount === queryTokens.length && matchedWeight === queryTokens.length ? 'tokens' : 'fuzzy';
@@ -226,22 +272,16 @@ export class ProductCatalogMatcher {
     }
 
     // 1. Check explicit mapping in store
-    if (this.mappingStore) {
-      const mapping = this.mappingStore.findProductMapping(trimmed) || this.mappingStore.findProductMapping(normQuery);
-      if (mapping) {
-        const found = (mapping.iikoProductId && this.byId.get(mapping.iikoProductId))
-          || this.byName.get(normalizeIikoName(mapping.iikoProductName));
-        if (found) {
-          const unitCheck = checkUnitMismatch(rawUnit, found.unit);
-          return {
-            product: found,
-            score: 1.0,
-            source: 'mapping',
-            unitMismatch: unitCheck.mismatch,
-            unitWarning: unitCheck.warning
-          };
-        }
-      }
+    const mapped = this.findStoredMapping(trimmed, normQuery);
+    if (mapped) {
+      const unitCheck = checkUnitMismatch(rawUnit, mapped.unit);
+      return {
+        product: mapped,
+        score: 1.0,
+        source: 'mapping',
+        unitMismatch: unitCheck.mismatch,
+        unitWarning: unitCheck.warning
+      };
     }
 
     // 2. Exact normalized match
@@ -315,21 +355,15 @@ export class ProductCatalogMatcher {
     const seenIds = new Set<string>();
 
     // 1. Check explicit mapping
-    if (this.mappingStore) {
-      const mapping = this.mappingStore.findProductMapping(trimmed) || this.mappingStore.findProductMapping(normQuery);
-      if (mapping) {
-        const found = (mapping.iikoProductId && this.byId.get(mapping.iikoProductId))
-          || this.byName.get(normalizeIikoName(mapping.iikoProductName));
-        if (found) {
-          suggestions.push({ product: found, score: 1.0 });
-          seenIds.add(found.id);
-        }
-      }
+    const mapped = this.findStoredMapping(trimmed, normQuery);
+    if (mapped) {
+      suggestions.push({ product: mapped, score: 1.0 });
+      seenIds.add(mapped.id);
     }
 
-    // 2. Exact match
-    const exact = this.products.find(p => !seenIds.has(p.id) && normalizeIikoName(p.name) === normQuery);
-    if (exact) {
+    // 2. Exact match (prefer GOODS via byName index)
+    const exact = this.byName.get(normQuery);
+    if (exact && !seenIds.has(exact.id)) {
       suggestions.push({ product: exact, score: 1.0 });
       seenIds.add(exact.id);
     }
@@ -365,15 +399,26 @@ export class ProductCatalogMatcher {
     return suggestions.slice(0, maxSuggestions);
   }
 
-  analyzeItem(rawName: string, rawUnit?: string, explicitName?: string, includeAlternatives = true): ItemMatchAnalysis {
+  analyzeItem(
+    rawName: string,
+    rawUnit?: string,
+    explicitName?: string,
+    includeAlternatives = true,
+    explicitId?: string
+  ): ItemMatchAnalysis {
     if (!rawName || !rawName.trim()) {
       return { status: 'not_found', match: null, suggestions: [] };
     }
 
-    // 1. Explicit user selection / existing mapping name
-    if (explicitName && explicitName.trim()) {
-      const explicitNorm = normalizeIikoName(explicitName.trim());
-      const found = this.byName.get(explicitNorm);
+    // 1. Explicit user selection / existing mapping name or id
+    const hasExplicitId = Boolean(explicitId && !isLocalStandInId(explicitId));
+    const ignoreLegacyExplicit = Boolean(
+      isLocalStandInId(explicitId) &&
+      explicitName &&
+      normalizeIikoName(explicitName) === normalizeIikoName(rawName)
+    );
+    if (!ignoreLegacyExplicit && ((explicitName && explicitName.trim()) || hasExplicitId)) {
+      const found = this.resolveProduct(explicitName, explicitId);
       if (found) {
         const unitCheck = checkUnitMismatch(rawUnit, found.unit);
         const match: ProductMatch = {

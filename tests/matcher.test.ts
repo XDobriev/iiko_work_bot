@@ -248,3 +248,101 @@ test('IikoClient findEntityByName eliminates stop-word false positive matching',
   assert.equal(client.findEntityByName(similar, 'Иванов'), undefined);
   assert.equal(client.findEntityByName(similar, 'Иванов Алексей')?.id, '3');
 });
+
+test('IikoClient getProducts keeps only GOODS and enriches unitName via product/ids', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const url = new URL(input);
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    calls.push({ method, path: url.pathname, body });
+    if (url.pathname === '/api/auth/login') {
+      return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s1' } });
+    }
+    if (url.pathname === '/api/documents/product/short_list') {
+      return Response.json([
+        { id: 'prep-cuc', name: '|ПФ| Огурец', type: 'PREPARED', isDeleted: false },
+        { id: 'dish-potato', name: 'Картрофель бейби', type: 'DISH', isDeleted: false },
+        { id: 'svc-1', name: 'Доставка', type: 'SERVICE', isDeleted: false },
+        { id: 'mod-1', name: 'Соус к блюду', type: 'MODIFIER', isDeleted: false },
+        { id: 'goods-cuc', name: '|Т| Огурец ', type: 'GOODS', isDeleted: false },
+        { id: 'goods-oil', name: '|Т| Масло фритюрное', type: 'GOODS', isDeleted: false },
+        { id: 'goods-del', name: '|Т| Старый товар', type: 'GOODS', isDeleted: true }
+      ]);
+    }
+    if (url.pathname === '/api/documents/product/ids') {
+      return Response.json([
+        { id: 'goods-cuc', unitName: 'кг' },
+        { id: 'goods-oil', unitName: 'л' }
+      ]);
+    }
+    throw new Error(`unexpected ${method} ${url.pathname}`);
+  });
+
+  const products = await client.getProducts();
+  assert.deepEqual(products.map(p => ({ id: p.id, unit: p.unit })), [
+    { id: 'goods-cuc', unit: 'кг' },
+    { id: 'goods-oil', unit: 'л' }
+  ]);
+  const idsCall = calls.find(c => c.path === '/api/documents/product/ids');
+  assert.deepEqual(idsCall?.body, ['goods-cuc', 'goods-oil']);
+});
+
+test('ProductCatalogMatcher prevents PREPARED shadowing GOODS on explicit selection and normalization', () => {
+  const catalog: CatalogProduct[] = [
+    { id: 'prep-cuc', name: '|ПФ| Огурец', type: 'PREPARED', unit: 'кг' },
+    { id: 'goods-cuc', name: '|Т| Огурец ', type: 'GOODS', unit: 'кг' }
+  ];
+  const matcher = new ProductCatalogMatcher(catalog);
+
+  const byExactName = matcher.analyzeItem('огурцы', 'кг', '|Т| Огурец', false);
+  assert.equal(byExactName.status, 'matched');
+  assert.equal(byExactName.match?.product.id, 'goods-cuc');
+
+  const byExplicitId = matcher.analyzeItem('огурцы', 'кг', '|Т| Огурец ', false, 'goods-cuc');
+  assert.equal(byExplicitId.status, 'matched');
+  assert.equal(byExplicitId.match?.product.id, 'goods-cuc');
+
+  const byNorm = matcher.match('Огурец', 'кг');
+  assert.equal(byNorm?.product.id, 'goods-cuc');
+});
+
+test('ProductCatalogMatcher ranks specific products above generic prefix neighbors (сыр пармезан / маскарпоне)', () => {
+  const catalog: CatalogProduct[] = [
+    { id: 'brynza', name: '|Т| Сыр Брынза', type: 'GOODS', unit: 'кг' },
+    { id: 'viola', name: '|Т| Сыр Виола', type: 'GOODS', unit: 'кг' },
+    { id: 'burrata', name: '|Т| Сыр буратта', type: 'GOODS', unit: 'кг' },
+    { id: 'parmesan', name: '|Т| Пармезан', type: 'GOODS', unit: 'кг' },
+    { id: 'mascarpone', name: '|Т| Маскарпоне', type: 'GOODS', unit: 'кг' }
+  ];
+  const matcher = new ProductCatalogMatcher(catalog);
+
+  const parm = matcher.analyzeItem('сыр пармезан', 'кг');
+  assert.equal(parm.status, 'needs_selection');
+  assert.equal(parm.suggestions[0]?.product.id, 'parmesan');
+
+  const masc = matcher.analyzeItem('сыр маскарпоне', 'шт');
+  assert.equal(masc.status, 'needs_selection');
+  assert.equal(masc.suggestions[0]?.product.id, 'mascarpone');
+});
+
+test('ProductCatalogMatcher ignores legacy stand-in self-mappings (known-*) and matches real GOODS', () => {
+  const catalog: CatalogProduct[] = [
+    { id: 'goods-tomato', name: '|Т| Помидор', type: 'GOODS', unit: 'кг' }
+  ];
+  const legacyStore: ProductMappingStore = {
+    findProductMapping: (name) =>
+      normalizeIikoName(name) === 'помидоры'
+        ? { iikoProductName: 'помидоры', iikoProductId: 'known-24' }
+        : null,
+    saveProductMapping: () => {}
+  };
+  const matcher = new ProductCatalogMatcher(catalog, legacyStore);
+
+  const analysis = matcher.analyzeItem('помидоры', 'кг', 'помидоры', false, 'known-24');
+  assert.equal(analysis.status, 'matched');
+  assert.equal(analysis.match?.product.id, 'goods-tomato');
+});

@@ -964,6 +964,8 @@
     };
 
     let catalogProducts = [];
+    const catalogById = new Map();
+    const catalogByExactName = new Map();
     const catalogByName = new Map();
     let existingMappings = [];
     let supplierNames = [];
@@ -1004,8 +1006,26 @@
       return row[b.length];
     }
 
-    function findCatalogProduct(name) {
-      return name ? catalogByName.get(normalizeName(name)) : undefined;
+    function isStandInId(id) {
+      return Boolean(id) && (String(id).startsWith('known-') || String(id).startsWith('map-'));
+    }
+
+    function findCatalogProduct(name, id) {
+      const trimmed = String(name || '').trim();
+      const exactRaw = trimmed ? catalogByExactName.get(trimmed.toLowerCase()) : undefined;
+      if (id && !isStandInId(id)) {
+        const byId = catalogById.get(id);
+        if (byId) {
+          if (!trimmed || byId.name.trim().toLowerCase() === trimmed.toLowerCase()) {
+            return byId;
+          }
+          if (!exactRaw && normalizeName(byId.name) === normalizeName(trimmed)) {
+            return byId;
+          }
+        }
+      }
+      if (exactRaw) return exactRaw;
+      return trimmed ? catalogByName.get(normalizeName(trimmed)) : undefined;
     }
 
     function apiFetch(url, options = {}) {
@@ -1019,32 +1039,42 @@
     }
 
     // Auto-detect best iiko catalog match and suggestions for an item
-    function analyzeItemMatch(rawName, explicitVal) {
+    function analyzeItemMatch(rawName, explicitVal, explicitId) {
       if (!rawName || !rawName.trim()) {
-        return { status: 'not_found', matchedName: '', suggestions: [] };
+        return { status: 'not_found', matchedName: '', matchedId: '', suggestions: [] };
       }
 
       const clean = normalizeName(rawName);
+      const trimmedExplicit = (explicitVal || '').trim();
+      const ignoreLegacyExplicit = Boolean(
+        isStandInId(explicitId) && trimmedExplicit && normalizeName(trimmedExplicit) === clean
+      );
 
       // 1. Explicit user selection or pre-set mapping
-      const found = findCatalogProduct(explicitVal?.trim());
-      const mustChooseAgain = !!explicitVal?.trim() && !found;
+      const found = ignoreLegacyExplicit ? undefined : findCatalogProduct(trimmedExplicit, explicitId);
+      const mustChooseAgain = !ignoreLegacyExplicit && (Boolean(trimmedExplicit) || (Boolean(explicitId) && !isStandInId(explicitId))) && !found;
       if (found) {
         return {
           status: 'matched',
           matchedName: found.name,
+          matchedId: found.id,
           suggestions: []
         };
       }
 
       // 2. Check existing mapping table from database
       const m = existingMappings.find(x => x.raw_name && (x.raw_name.toLowerCase() === rawName.trim().toLowerCase() || normalizeName(x.raw_name) === clean));
-      const mapped = m && ((m.iiko_product_id && catalogProducts.find(p => p.id === m.iiko_product_id))
-        || findCatalogProduct(m.iiko_product_name));
+      const ignoreLegacyMapping = Boolean(
+        m && isStandInId(m.iiko_product_id) && normalizeName(m.iiko_product_name) === clean
+      );
+      const mapped = m && !ignoreLegacyMapping
+        ? findCatalogProduct(m.iiko_product_name, m.iiko_product_id)
+        : undefined;
       if (mapped && !mustChooseAgain) {
         return {
           status: 'matched',
           matchedName: mapped.name,
+          matchedId: mapped.id,
           suggestions: []
         };
       }
@@ -1053,11 +1083,12 @@
       const exact = catalogByName.get(clean);
       if (exact) {
         if (mustChooseAgain) {
-          return { status: 'needs_selection', matchedName: '', suggestions: [exact] };
+          return { status: 'needs_selection', matchedName: '', matchedId: '', suggestions: [exact] };
         }
         return {
           status: 'matched',
           matchedName: exact.name,
+          matchedId: exact.id,
           suggestions: []
         };
       }
@@ -1065,7 +1096,7 @@
       // 4. Score candidates
       const qTokens = tokenize(rawName);
       if (qTokens.length === 0) {
-        return { status: 'not_found', matchedName: '', suggestions: [] };
+        return { status: 'not_found', matchedName: '', matchedId: '', suggestions: [] };
       }
 
       const scored = [];
@@ -1108,9 +1139,16 @@
         const jaccard = weight / (pTokens.length + qTokens.length - weight);
         let score = (coverage * 0.65) + (jaccard * 0.35);
         if (prodNorm.includes(clean)) score += 0.05;
-        if (pTokens.length > 0 && qTokens.length > 0) {
+        let headBoostApplied = false;
+        if (pTokens.length > 0 && qTokens.length > 0 && (pTokens.length === 1 || count >= 2 || qTokens.length === 1)) {
           const hd = levenshtein(qTokens[0], pTokens[0]);
-          if (hd <= 1) score += 0.08;
+          if (hd <= 1 || (hd <= 2 && qTokens[0].length >= 5)) {
+            score += 0.08;
+            headBoostApplied = true;
+          }
+        }
+        if (!headBoostApplied && pTokens.length > 0 && count === pTokens.length && weight >= pTokens.length * 0.9 && pTokens.every(t => t.length >= 5)) {
+          score += 0.08;
         }
 
         if (score >= 0.35) {
@@ -1126,6 +1164,7 @@
         return {
           status: 'needs_selection',
           matchedName: '',
+          matchedId: '',
           suggestions: top3
         };
       }
@@ -1134,6 +1173,7 @@
         return {
           status: 'matched',
           matchedName: top3[0].name,
+          matchedId: top3[0].id,
           suggestions: top3
         };
       }
@@ -1142,6 +1182,7 @@
         return {
           status: 'needs_selection',
           matchedName: '',
+          matchedId: '',
           suggestions: top3
         };
       }
@@ -1149,6 +1190,7 @@
       return {
         status: 'not_found',
         matchedName: '',
+        matchedId: '',
         suggestions: []
       };
     }
@@ -1159,7 +1201,7 @@
         <div class="suggestion-chips-row">
           <span class="suggestion-chips-label">Подсказки:</span>
           ${suggestions.map(s => `
-            <button type="button" class="chip-suggestion-btn" data-index="${index}" data-name="${escapeHtml(s.name)}">
+            <button type="button" class="chip-suggestion-btn" data-index="${index}" data-id="${escapeHtml(s.id || '')}" data-name="${escapeHtml(s.name)}">
               💡 ${escapeHtml(s.name)}
             </button>
           `).join('')}
@@ -1169,13 +1211,13 @@
 
     function renderItemMatcherBox(item, index) {
       const explicitVal = item.iikoMapping || item.iiko_product_name || '';
-      const analysis = analyzeItemMatch(item.name, explicitVal);
+      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id);
 
       // Auto-assign if high-confidence match
-      if (analysis.status === 'matched' && !item.iikoMapping && analysis.matchedName) {
+      if (analysis.status === 'matched' && (!item.iikoMapping || isStandInId(item.iiko_product_id)) && analysis.matchedName) {
         item.iikoMapping = analysis.matchedName;
         item.iiko_product_name = analysis.matchedName;
-        const found = findCatalogProduct(analysis.matchedName);
+        const found = findCatalogProduct(analysis.matchedName, analysis.matchedId);
         if (found && typeof found === 'object' && found.id) {
           item.iiko_product_id = found.id;
         }
@@ -1223,16 +1265,15 @@
       `;
     }
 
-    function selectSuggestion(index, name) {
+    function selectSuggestion(index, name, id) {
       haptic('selection');
       syncItemsFromDom();
       if (!invoiceData.items[index]) return;
-      invoiceData.items[index].iikoMapping = name;
-      invoiceData.items[index].iiko_product_name = name;
-      const found = findCatalogProduct(name);
-      if (found && typeof found === 'object' && found.id) {
-        invoiceData.items[index].iiko_product_id = found.id;
-      }
+      const found = findCatalogProduct(name, id);
+      const chosenName = found?.name || name;
+      invoiceData.items[index].iikoMapping = chosenName;
+      invoiceData.items[index].iiko_product_name = chosenName;
+      invoiceData.items[index].iiko_product_id = found?.id || (id && !isStandInId(id) ? id : undefined);
       markDirty();
       updateItemMatcherBox(index);
       calculateTotals();
@@ -1260,13 +1301,13 @@
 
       const item = invoiceData.items[index];
       const explicitVal = item.iikoMapping || item.iiko_product_name || '';
-      const analysis = analyzeItemMatch(item.name, explicitVal);
+      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id);
 
       // Auto-assign if high-confidence match
-      if (analysis.status === 'matched' && !item.iikoMapping && analysis.matchedName) {
+      if (analysis.status === 'matched' && (!item.iikoMapping || isStandInId(item.iiko_product_id)) && analysis.matchedName) {
         item.iikoMapping = analysis.matchedName;
         item.iiko_product_name = analysis.matchedName;
-        const found = findCatalogProduct(analysis.matchedName);
+        const found = findCatalogProduct(analysis.matchedName, analysis.matchedId);
         if (found && typeof found === 'object' && found.id) {
           item.iiko_product_id = found.id;
         }
@@ -1388,11 +1429,23 @@
 
         if (mappingInput) {
           const mVal = mappingInput.value.trim();
-          invoiceData.items[index].iikoMapping = mVal;
-          invoiceData.items[index].iiko_product_name = mVal || undefined;
-          const found = findCatalogProduct(mVal);
+          const prevId = invoiceData.items[index].iiko_product_id;
+          const isLegacySelf = isStandInId(prevId) && Boolean(mVal) && normalizeName(mVal) === normalizeName(invoiceData.items[index].name);
+          const found = isLegacySelf ? undefined : findCatalogProduct(mVal, prevId);
           if (found && typeof found === 'object' && found.id) {
+            invoiceData.items[index].iikoMapping = found.name;
+            invoiceData.items[index].iiko_product_name = found.name;
             invoiceData.items[index].iiko_product_id = found.id;
+          } else if (isLegacySelf) {
+            invoiceData.items[index].iikoMapping = '';
+            invoiceData.items[index].iiko_product_name = undefined;
+            invoiceData.items[index].iiko_product_id = undefined;
+          } else {
+            invoiceData.items[index].iikoMapping = mVal;
+            invoiceData.items[index].iiko_product_name = mVal || undefined;
+            if (catalogProducts.length || isStandInId(prevId)) {
+              invoiceData.items[index].iiko_product_id = undefined;
+            }
           }
         }
         if (mappingCheckbox) {
@@ -1649,7 +1702,7 @@
       let unmatchedCount = 0;
       invoiceData.items.forEach(it => {
         const explicit = it.iikoMapping || it.iiko_product_name || '';
-        const an = analyzeItemMatch(it.name, explicit);
+        const an = analyzeItemMatch(it.name, explicit, it.iiko_product_id);
         if (an.status !== 'matched') {
           unmatchedCount++;
         }
@@ -1726,10 +1779,18 @@
       const mappingsToSave = [];
       invoiceData.items.forEach(it => {
         const val = (it.iikoMapping || it.iiko_product_name || '').trim();
-        const found = findCatalogProduct(val);
-        it.iikoMapping = found?.name || val;
-        it.iiko_product_name = it.iikoMapping || undefined;
-        if (found || catalogProducts.length) it.iiko_product_id = found?.id;
+        const isLegacySelf = isStandInId(it.iiko_product_id) && Boolean(val) && normalizeName(val) === normalizeName(it.name);
+        const found = isLegacySelf ? undefined : findCatalogProduct(val, it.iiko_product_id);
+        if (!found && isLegacySelf) {
+          it.iikoMapping = '';
+          it.iiko_product_name = undefined;
+          it.iiko_product_id = undefined;
+        } else {
+          it.iikoMapping = found?.name || val;
+          it.iiko_product_name = it.iikoMapping || undefined;
+          if (isStandInId(it.iiko_product_id)) it.iiko_product_id = undefined;
+          if (found || catalogProducts.length) it.iiko_product_id = found?.id;
+        }
         if (it.name && found && it.saveMapping !== false) {
           mappingsToSave.push({
             rawName: it.name,
@@ -1790,8 +1851,9 @@
       if (chipBtn) {
         const idx = parseInt(chipBtn.getAttribute('data-index'), 10);
         const name = chipBtn.getAttribute('data-name');
+        const id = chipBtn.getAttribute('data-id') || undefined;
         if (!isNaN(idx) && name) {
-          selectSuggestion(idx, name);
+          selectSuggestion(idx, name, id);
         }
       }
     });
@@ -1864,10 +1926,20 @@
         supplierNames = refs.suppliers || [];
         document.getElementById('suppliers-list').innerHTML = supplierNames.map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
         catalogProducts = refs.catalogProducts || [];
+        catalogById.clear();
+        catalogByExactName.clear();
         catalogByName.clear();
+        const preferProduct = (existing, candidate) => !existing || (existing.type !== 'GOODS' && candidate.type === 'GOODS');
         for (const product of catalogProducts) {
+          if (product.id && !catalogById.has(product.id)) catalogById.set(product.id, product);
+          const exactRaw = String(product.name || '').trim().toLowerCase();
+          if (exactRaw && preferProduct(catalogByExactName.get(exactRaw), product)) {
+            catalogByExactName.set(exactRaw, product);
+          }
           const name = normalizeName(product.name);
-          if (!catalogByName.has(name)) catalogByName.set(name, product);
+          if (name && preferProduct(catalogByName.get(name), product)) {
+            catalogByName.set(name, product);
+          }
         }
         document.getElementById('products-list').innerHTML = catalogProducts.map(product => `<option value="${escapeHtml(product.name)}"></option>`).join('');
         document.getElementById('recognized-products-list').innerHTML = (refs.knownItems || []).map(name => `<option value="${escapeHtml(name)}"></option>`).join('');

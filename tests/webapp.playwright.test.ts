@@ -582,3 +582,63 @@ test('Playwright: switching invoices protects unsaved edits and cannot save duri
     await browser.close();
   }
 });
+
+test('Playwright: Mini App clears legacy known-* ids, prefers GOODS over PREPARED, and ranks specific products first', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const iiko = new InMemoryIikoTransport({
+    products: [
+      { id: 'prep-cuc', name: '|ПФ| Огурец', type: 'PREPARED', unit: 'кг' },
+      { id: 'goods-cuc', name: '|Т| Огурец ', type: 'GOODS', unit: 'кг' },
+      { id: 'goods-tom', name: '|Т| Помидор', type: 'GOODS', unit: 'кг' },
+      { id: 'cheese-brynza', name: '|Т| Сыр Брынза', type: 'GOODS', unit: 'кг' },
+      { id: 'cheese-viola', name: '|Т| Сыр Виола', type: 'GOODS', unit: 'кг' },
+      { id: 'goods-parm', name: '|Т| Пармезан', type: 'GOODS', unit: 'кг' }
+    ]
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '29.11.2026',
+    supplier: 'ИП Оздоев (Пчелка)',
+    warehouse: 'kitchen',
+    total_written: 1000,
+    items: [
+      { name: 'помидоры', qty: 2, price: 200, sum: 400, unit: 'кг', warehouse: 'kitchen', iiko_product_name: 'помидоры', iiko_product_id: 'known-24' },
+      { name: 'огурцы', qty: 2, price: 150, sum: 300, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'сыр пармезан', qty: 1, price: 300, sum: 300, unit: 'кг', warehouse: 'kitchen' }
+    ]
+  });
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#iiko-badge-0.matched');
+
+    // Legacy known-24 self-mapping must auto-match to |Т| Помидор, not trigger false unmatched count
+    assert.match(await page.locator('#iiko-badge-0').innerText(), /\|Т\| Помидор/);
+
+    // сыр пармезан must put |Т| Пармезан first in suggestion chips
+    await page.waitForSelector('#item-card-2 .chip-suggestion-btn');
+    const parmChips = await page.locator('#item-card-2 .chip-suggestion-btn').allInnerTexts();
+    assert.match(parmChips[0] || '', /\|Т\| Пармезан/);
+
+    // Select |Т| Огурец and |Т| Пармезан via suggestion chips
+    await page.locator('#item-card-1 .chip-suggestion-btn', { hasText: '|Т| Огурец' }).click();
+    await page.locator('#item-card-2 .chip-suggestion-btn', { hasText: '|Т| Пармезан' }).click();
+    await page.waitForSelector('#iiko-badge-1.matched');
+    await page.waitForSelector('#iiko-badge-2.matched');
+
+    // Summary unmatched warning must disappear once all 3 items are matched
+    assert.equal(await page.locator('#unmatched-warning-container .unmatched-warning-box').count(), 0);
+
+    await page.evaluate(() => (window as any).saveInvoice());
+    await page.waitForFunction(() => document.getElementById('toast')?.classList.contains('show'));
+
+    const saved = repo.getInvoiceData(invoiceId);
+    assert.equal(saved?.items[0].iiko_product_id, 'goods-tom');
+    assert.equal(saved?.items[1].iiko_product_id, 'goods-cuc');
+    assert.equal(saved?.items[2].iiko_product_id, 'goods-parm');
+  } finally {
+    await browser.close();
+  }
+});

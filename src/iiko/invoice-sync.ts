@@ -9,6 +9,7 @@ import {
   ProductSuggestion,
   metricUnitFactor
 } from './matcher.js';
+import { IikoClient } from './client.js';
 import { IikoDraft, IikoDraftLine, IikoDraftResult, IikoTransport } from './transport.js';
 import { isLocalStandInId } from './stand-in-ids.js';
 
@@ -107,7 +108,7 @@ export class IikoInvoiceSync {
     const matcher = new ProductCatalogMatcher(products, this.repo);
     const unmatchedNames: string[] = [];
     const analyzed = items.map((it, index) => {
-      const a = matcher.analyzeItem(it.name, it.unit, it.iiko_product_name, false);
+      const a = matcher.analyzeItem(it.name, it.unit, it.iiko_product_name, false, it.iiko_product_id);
       if (a.status !== 'matched' || !a.match) unmatchedNames.push(it.name);
       return {
         index,
@@ -170,10 +171,10 @@ export class IikoInvoiceSync {
     let products: CatalogProduct[];
     try {
       products = await this.transport.getProducts();
-    } catch (err: any) {
+    } catch (err: unknown) {
       return {
         success: false,
-        message: `Номенклатура iiko недоступна (${err?.message || err}). Накладная не отправлена, повторите позже.`
+        message: `Номенклатура iiko недоступна (${IikoClient.userMessage(err)}). Накладная не отправлена, повторите позже.`
       };
     }
     const planned = this.plan(domain.data, products);
@@ -281,7 +282,7 @@ export class IikoInvoiceSync {
     for (const item of data.items) {
       const line: IikoDraftLine = { name: item.name, qty: item.qty, price: item.price, sum: lineSum(item) };
       if (matcher) {
-        const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name, false);
+        const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name, false, item.iiko_product_id);
         const match = analysis.match;
         if (analysis.status !== 'matched' || !match) {
           unmatched.push(item.name);
@@ -364,11 +365,13 @@ function joinMessages(message: string | undefined, unitWarnings: string[]): stri
 
 function referenceError(err: unknown): string {
   if (!(err instanceof Error)) return 'неизвестная ошибка';
-  const cause = err.cause as { code?: string } | undefined;
-  const code = cause?.code;
+  const cause = err.cause as { code?: string; errors?: Array<{ code?: string }> } | undefined;
+  const code = cause?.code ?? cause?.errors?.find(e => typeof e?.code === 'string')?.code;
   if (typeof code === 'string' && /^[A-Z0-9_]+$/.test(code)) return code;
   const status = err.message.match(/\(([1-5]\d\d)\)/)?.[1];
-  return status ? `HTTP ${status}` : err.name;
+  if (status) return `HTTP ${status}`;
+  if (err.name === 'TimeoutError') return 'TIMEOUT';
+  return IikoClient.userMessage(err) || err.name;
 }
 
 export type { IikoDraftResult };

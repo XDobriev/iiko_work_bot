@@ -661,3 +661,186 @@ test('split sync: a failed household save reports partial success without promis
   assert.doesNotMatch(res.message || '', /можно повторить|\.\./);
   assert.match(res.message || '', /Незавершённый черновик №0002 в iiko удалён/);
 });
+
+test('IikoClient retries safe GET/login requests on transient network timeout without retrying create', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const counts: Record<string, number> = {};
+  const connectTimeout = () =>
+    new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const key = `${init?.method ?? 'GET'} ${new URL(input).pathname}`;
+    counts[key] = (counts[key] || 0) + 1;
+    if (key === 'POST /api/auth/login') {
+      if (counts[key] === 1) throw connectTimeout();
+      return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=ok' } });
+    }
+    if (key === 'GET /api/documents/suppliers/list') {
+      if (counts[key] === 1) throw connectTimeout();
+      return Response.json({ data: { s1: { id: 's1', name: 'ИП Оздоев (Пчелка)' } } });
+    }
+    if (key === 'GET /api/documents/storage/list') {
+      return Response.json({ data: [{ id: 'k', name: 'Склад Кухня' }] });
+    }
+    if (key === 'GET /api/documents/conception/list') {
+      return Response.json({ data: {} });
+    }
+    if (key === 'POST /api/documents/product/ids') {
+      return Response.json([{ id: 'p1', product: 'p1', unitName: 'кг' }]);
+    }
+    if (key === 'GET /api/stores/list') {
+      return Response.json({ stores: [{ id: 'store' }] });
+    }
+    if (key === 'POST /api/documents/create') {
+      throw connectTimeout();
+    }
+    throw new Error(`unexpected ${key}`);
+  });
+
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const suppliers = await client.getSuppliers(true);
+  assert.equal(suppliers.length, 1);
+  assert.equal(counts['POST /api/auth/login'], 2, 'login retried once after connect timeout');
+  assert.equal(counts['GET /api/documents/suppliers/list'], 2, 'GET retried once after connect timeout');
+
+  const draftRes = await client.createDraft({
+    data: { ...tomatoes(), supplier: 'ИП Оздоев (Пчелка)' },
+    lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }]
+  });
+  assert.equal(draftRes.success, false);
+  assert.equal(draftRes.requiresReview, true);
+  assert.equal(counts['POST /api/documents/create'], 1, 'document creation must never be retried automatically');
+});
+
+test('IikoInvoiceSync hides raw fetch failed in catalog-unavailable error message', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const sync = new IikoInvoiceSync({
+    getProducts: async () => { throw new TypeError('fetch failed'); },
+    createDraft: async () => ({ success: true, documentNumber: 'DOC-1' })
+  }, repo);
+  const { invoiceId } = repo.saveInvoice(tomatoes());
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /Нет связи с iiko/);
+  assert.doesNotMatch(res.message || '', /fetch failed/i);
+});
+
+test('IikoInvoiceSync warns on unit mismatch after product/ids enriches unitName', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const key = `${init?.method ?? 'GET'} ${new URL(input).pathname}`;
+    switch (key) {
+      case 'POST /api/auth/login': return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+      case 'GET /api/documents/suppliers/list': return Response.json({ data: { s: { id: 's', name: 'Овощи' } } });
+      case 'GET /api/documents/storage/list': return Response.json({ data: [{ id: 'k', name: 'Склад Кухня' }] });
+      case 'GET /api/documents/product/short_list': return Response.json([
+        { id: 'oil-1', name: '|Т| Масло фритюрное', type: 'GOODS', isDeleted: false }
+      ]);
+      case 'GET /api/documents/conception/list': return Response.json({ data: {} });
+      case 'POST /api/documents/product/ids': return Response.json([
+        { id: 'oil-1', product: 'oil-1', unitName: 'л' }
+      ]);
+      case 'GET /api/stores/list': return Response.json({ stores: [{ id: 'store' }] });
+      case 'POST /api/documents/create': return Response.json({ data: { id: 'd1', documentNumber: '0011' } });
+      case 'POST /api/documents/save/d1': return Response.json({ error: false });
+    }
+    throw new Error(`unexpected ${key}`);
+  });
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const sync = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const { invoiceId } = repo.saveInvoice({
+    date: '29.11.2026',
+    supplier: 'Овощи',
+    warehouse: 'kitchen',
+    total_written: 3000,
+    items: [{
+      name: 'масло фри',
+      qty: 3,
+      unit: 'уп',
+      price: 1000,
+      sum: 3000,
+      warehouse: 'kitchen',
+      iiko_product_name: '|Т| Масло фритюрное',
+      iiko_product_id: 'oil-1'
+    }]
+  });
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, true);
+  assert.ok(res.unitWarnings?.some(w => /расхождение единиц/i.test(w) && /уп/.test(w) && /л/.test(w)));
+});
+
+test('IikoClient deduplicates concurrent getProducts calls, respects clearProductsCache, and survives product/ids failure', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  let shortListCalls = 0;
+  let releaseFirst!: () => void;
+  const gate = new Promise<void>(resolve => { releaseFirst = resolve; });
+
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const path = new URL(input).pathname;
+    if (path === '/api/auth/login') {
+      return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+    }
+    if (path === '/api/documents/product/short_list') {
+      shortListCalls++;
+      if (shortListCalls === 1) await gate;
+      return Response.json([
+        { id: `p-${shortListCalls}`, name: '|Т| Товар', type: 'GOODS', isDeleted: false }
+      ]);
+    }
+    if (path === '/api/documents/product/ids') {
+      throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const p1 = client.getProducts();
+  const p2 = client.getProducts();
+  releaseFirst();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(shortListCalls, 1, 'concurrent calls share one fetch');
+  assert.equal(r1[0].id, 'p-1');
+  assert.equal(r2[0].id, 'p-1');
+
+  // Clearing cache invalidates cache and triggers a fresh fetch even without forceRefresh
+  client.clearProductsCache();
+  const r3 = await client.getProducts();
+  assert.equal(shortListCalls, 2);
+  assert.equal(r3[0].id, 'p-2');
+});
+
+test('IikoClient never retries POST /api/documents/save or permanent DNS errors (ENOTFOUND)', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const counts: Record<string, number> = {};
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const key = `${init?.method ?? 'GET'} ${new URL(input).pathname}`;
+    counts[key] = (counts[key] || 0) + 1;
+    if (key === 'POST /api/auth/login') return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+    if (key === 'GET /api/documents/suppliers/list') {
+      if (counts[key] === 1) throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } });
+      return Response.json({ data: { s: { id: 's', name: 'Овощи' } } });
+    }
+    if (key === 'GET /api/documents/storage/list') return Response.json({ data: [{ id: 'k', name: 'Склад Кухня' }] });
+    if (key === 'GET /api/documents/conception/list') return Response.json({ data: {} });
+    if (key === 'POST /api/documents/product/ids') return Response.json([{ id: 'p1', product: 'p1', unitName: 'кг' }]);
+    if (key === 'GET /api/stores/list') return Response.json({ stores: [{ id: 'store' }] });
+    if (key === 'POST /api/documents/create') return Response.json({ data: { id: 'd1', documentNumber: '0099' } });
+    if (key === 'POST /api/documents/save/d1') {
+      throw new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+    }
+    throw new Error(`unexpected ${key}`);
+  });
+
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  await assert.rejects(() => client.getSuppliers(true));
+  assert.equal(counts['GET /api/documents/suppliers/list'], 1, 'ENOTFOUND must not be retried');
+
+  const draftRes = await client.createDraft({
+    data: tomatoes(),
+    lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }]
+  });
+  assert.equal(draftRes.success, false);
+  assert.equal(draftRes.requiresReview, true);
+  assert.equal(counts['POST /api/documents/save/d1'], 1, 'save must never be retried automatically');
+});
