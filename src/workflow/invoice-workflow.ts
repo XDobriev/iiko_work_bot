@@ -60,6 +60,10 @@ export interface EditorReferences {
   mappings: ReturnType<InvoicesRepository['getAllProductMappings']>;
   /** The server's household keyword roots, so the editor classifies renamed lines by the same rule. */
   householdRoots: readonly string[];
+  /** ISO timestamp when iiko reference lists were last fetched from iikoWeb (if cached). */
+  referencesUpdatedAt?: string;
+  /** True when an awaited refresh encountered an error (previous cached lists may still be returned). */
+  refreshFailed?: boolean;
 }
 
 /** Everything the Mini App editor shows for one invoice. */
@@ -234,11 +238,13 @@ export class InvoiceWorkflow {
   private async prefillCatalogMatches(data: InvoiceData): Promise<void> {
     // Keep an unavailable iiko instance from holding up the recognized invoice.
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<[]>(resolve => { timer = setTimeout(() => resolve([]), 5000); });
+    const deadline = new Promise<{ products: CatalogProduct[]; suppliers: Array<{ name: string }> }>(
+      resolve => { timer = setTimeout(() => resolve({ products: [], suppliers: [] }), 5000); }
+    );
     try {
-      const [products, suppliers] = await Promise.all([
-        Promise.race([this.iikoSync.getProducts(), deadline]),
-        Promise.race([this.iikoSync.getSuppliers(), deadline])
+      const { products, suppliers } = await Promise.race([
+        this.iikoSync.getReferences(),
+        deadline
       ]);
       const supplier = findUniqueIikoName(suppliers, data.supplier || '');
       if (supplier) data.supplier = supplier.name;
@@ -332,16 +338,19 @@ export class InvoiceWorkflow {
       : { success: false, message: res.message };
   }
 
-  async editorReferences(knownItemsLimit = 80): Promise<EditorReferences> {
-    const [catalogProducts, suppliers] = await Promise.all([
-      this.iikoSync.getProducts(), this.iikoSync.getSuppliers()
-    ]);
+  async editorReferences(
+    knownItemsLimit = 80,
+    options?: { forceRefresh?: boolean; waitForRefresh?: boolean }
+  ): Promise<EditorReferences> {
+    const { products: catalogProducts, suppliers, updatedAt, refreshFailed } = await this.iikoSync.getReferences(options);
     return {
       catalogProducts,
       knownItems: this.repo.getKnownItems(knownItemsLimit),
       suppliers: suppliers.map(supplier => supplier.name),
       mappings: this.repo.getAllProductMappings(),
-      householdRoots: HOUSEHOLD_KEYWORD_ROOTS
+      householdRoots: HOUSEHOLD_KEYWORD_ROOTS,
+      ...(updatedAt ? { referencesUpdatedAt: updatedAt } : {}),
+      ...(refreshFailed ? { refreshFailed: true } : {})
     };
   }
 

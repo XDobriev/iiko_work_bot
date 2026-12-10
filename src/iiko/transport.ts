@@ -28,13 +28,18 @@ export interface IikoDraftResult {
   message?: string;
 }
 
+export interface IikoGetProductsOptions {
+  forceRefresh?: boolean;
+  knownUnits?: ReadonlyMap<string, string>;
+}
+
 /**
  * Seam between iiko invoice sync and the iiko accounting system.
  * Adapters: IikoClient (iikoWeb HTTP) and InMemoryIikoTransport (tests and demo mode).
  */
 export interface IikoTransport {
-  getProducts(): Promise<CatalogProduct[]>;
-  getSuppliers?(): Promise<Array<{ name: string }>>;
+  getProducts(options?: IikoGetProductsOptions): Promise<CatalogProduct[]>;
+  getSuppliers?(forceRefresh?: boolean): Promise<Array<{ id?: string; name: string }>>;
   createDraft(draft: IikoDraft): Promise<IikoDraftResult>;
   clearProductsCache?(): void;
 }

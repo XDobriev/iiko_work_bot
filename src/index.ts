@@ -54,12 +54,52 @@ async function main() {
   }
 
   const bot = createBot(workflow);
-  if (config.webapp.enabled && config.iiko.url && config.iiko.login && config.iiko.password) {
-    void workflow.editorReferences().then(({ suppliers, catalogProducts }) => {
-      console.log(`[iiko] Справочники при запуске — поставщиков: ${suppliers.length}, товаров: ${catalogProducts.length}`);
-    }).catch(() => {
-      console.warn('[iiko] Не удалось загрузить справочники при запуске');
-    });
+  let referenceTimer: ReturnType<typeof setTimeout> | null = null;
+  let referenceWarmupStopped = false;
+  if (config.iiko.url && config.iiko.login && config.iiko.password) {
+    const backoffDelaysMs = [30_000, 120_000, 300_000, 600_000];
+    const periodicRefreshMs = 6 * 60 * 60 * 1000;
+    let retryAttempt = 0;
+
+    const scheduleReferenceWarmup = (delayMs: number) => {
+      if (referenceWarmupStopped) return;
+      if (referenceTimer) clearTimeout(referenceTimer);
+      referenceTimer = setTimeout(() => {
+        referenceTimer = null;
+        void runReferenceWarmup();
+      }, delayMs);
+      referenceTimer.unref();
+    };
+
+    const runReferenceWarmup = async () => {
+      if (referenceWarmupStopped) return;
+      try {
+        const { suppliers, catalogProducts, referencesUpdatedAt, refreshFailed } = await workflow.editorReferences(80, {
+          forceRefresh: false,
+          waitForRefresh: true
+        });
+        if (referenceWarmupStopped) return;
+        console.log(`[iiko] Справочники — поставщиков: ${suppliers.length}, товаров: ${catalogProducts.length}`);
+        if (suppliers.length === 0 || catalogProducts.length === 0 || refreshFailed) {
+          const delay = backoffDelaysMs[Math.min(retryAttempt++, backoffDelaysMs.length - 1)];
+          scheduleReferenceWarmup(delay);
+        } else {
+          retryAttempt = 0;
+          const updatedMs = referencesUpdatedAt ? Date.parse(referencesUpdatedAt) : NaN;
+          const remainingMs = Number.isFinite(updatedMs)
+            ? Math.max(5_000, updatedMs + periodicRefreshMs - Date.now() + 5_000)
+            : periodicRefreshMs;
+          scheduleReferenceWarmup(remainingMs);
+        }
+      } catch {
+        if (referenceWarmupStopped) return;
+        console.warn('[iiko] Не удалось загрузить справочники');
+        const delay = backoffDelaysMs[Math.min(retryAttempt++, backoffDelaysMs.length - 1)];
+        scheduleReferenceWarmup(delay);
+      }
+    };
+
+    void runReferenceWarmup();
   }
 
   // 6. Start Telegram Mini App Server (if enabled)
@@ -142,6 +182,11 @@ async function main() {
 
   const stop = async () => {
     console.log('🛑 Остановка бота...');
+    referenceWarmupStopped = true;
+    if (referenceTimer) {
+      clearTimeout(referenceTimer);
+      referenceTimer = null;
+    }
     bot.stop();
     dailyBackup?.stop();
     if (webappInstance) {

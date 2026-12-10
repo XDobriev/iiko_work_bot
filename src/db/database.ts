@@ -156,6 +156,13 @@ export function getDatabase(customPath?: string): DatabaseSync {
       failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
       UNIQUE (chat_id, message_id)
     );
+
+    -- Persistent snapshot of official iiko reference lists (products, suppliers, storages/meta)
+    CREATE TABLE IF NOT EXISTS iiko_reference_cache (
+      kind TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   if (!customPath) {

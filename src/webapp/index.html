@@ -849,7 +849,7 @@
     </div>
     <p class="reference-status" id="catalog-status" role="status" hidden></p>
     <div class="reference-status" id="retry-references" hidden>
-      <button type="button" onclick="loadEditorReferences()">Обновить справочники iiko</button>
+      <button type="button" onclick="loadEditorReferences(true)">Обновить справочники iiko</button>
     </div>
 
     <div id="items-list">
@@ -1910,7 +1910,7 @@
       }
     }
 
-    async function loadEditorReferences() {
+    async function loadEditorReferences(forceRefresh = false) {
       if (referencesLoading) return;
       referencesLoading = true;
       const catalogStatus = document.getElementById('catalog-status');
@@ -1920,28 +1920,34 @@
       retry.hidden = true;
       renderSupplierStatus();
       try {
-        const res = await apiFetch('/api/products');
+        const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products');
         if (!res.ok) throw new Error('Справочники недоступны');
         const refs = await res.json();
-        supplierNames = refs.suppliers || [];
-        document.getElementById('suppliers-list').innerHTML = supplierNames.map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
-        catalogProducts = refs.catalogProducts || [];
-        catalogById.clear();
-        catalogByExactName.clear();
-        catalogByName.clear();
-        const preferProduct = (existing, candidate) => !existing || (existing.type !== 'GOODS' && candidate.type === 'GOODS');
-        for (const product of catalogProducts) {
-          if (product.id && !catalogById.has(product.id)) catalogById.set(product.id, product);
-          const exactRaw = String(product.name || '').trim().toLowerCase();
-          if (exactRaw && preferProduct(catalogByExactName.get(exactRaw), product)) {
-            catalogByExactName.set(exactRaw, product);
-          }
-          const name = normalizeName(product.name);
-          if (name && preferProduct(catalogByName.get(name), product)) {
-            catalogByName.set(name, product);
-          }
+        const nextSuppliers = refs.suppliers || [];
+        if (nextSuppliers.length || !supplierNames.length) {
+          supplierNames = nextSuppliers;
+          document.getElementById('suppliers-list').innerHTML = supplierNames.map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
         }
-        document.getElementById('products-list').innerHTML = catalogProducts.map(product => `<option value="${escapeHtml(product.name)}"></option>`).join('');
+        const nextCatalog = refs.catalogProducts || [];
+        if (nextCatalog.length || !catalogProducts.length) {
+          catalogProducts = nextCatalog;
+          catalogById.clear();
+          catalogByExactName.clear();
+          catalogByName.clear();
+          const preferProduct = (existing, candidate) => !existing || (existing.type !== 'GOODS' && candidate.type === 'GOODS');
+          for (const product of catalogProducts) {
+            if (product.id && !catalogById.has(product.id)) catalogById.set(product.id, product);
+            const exactRaw = String(product.name || '').trim().toLowerCase();
+            if (exactRaw && preferProduct(catalogByExactName.get(exactRaw), product)) {
+              catalogByExactName.set(exactRaw, product);
+            }
+            const name = normalizeName(product.name);
+            if (name && preferProduct(catalogByName.get(name), product)) {
+              catalogByName.set(name, product);
+            }
+          }
+          document.getElementById('products-list').innerHTML = catalogProducts.map(product => `<option value="${escapeHtml(product.name)}"></option>`).join('');
+        }
         document.getElementById('recognized-products-list').innerHTML = (refs.knownItems || []).map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
         existingMappings = refs.mappings || [];
         if (invoiceId && !isSaving) {

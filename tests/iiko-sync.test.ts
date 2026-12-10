@@ -844,3 +844,242 @@ test('IikoClient never retries POST /api/documents/save or permanent DNS errors 
   assert.equal(draftRes.requiresReview, true);
   assert.equal(counts['POST /api/documents/save/d1'], 1, 'save must never be retried automatically');
 });
+
+test('IikoInvoiceSync persists products and suppliers in SQLite, survives restarts offline, and keeps cache on failed refresh', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  let offline = false;
+  let fetchCalls = 0;
+
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    fetchCalls++;
+    if (offline) throw new TypeError('fetch failed', { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+    const path = new URL(input).pathname;
+    if (path === '/api/auth/login') return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+    if (path === '/api/documents/product/short_list') {
+      return Response.json([{ id: 'p1', name: '|Т| Помидор', type: 'GOODS', isDeleted: false }]);
+    }
+    if (path === '/api/documents/product/ids') {
+      return Response.json([{ id: 'p1', unitName: 'кг' }]);
+    }
+    if (path === '/api/documents/suppliers/list') {
+      return Response.json({ data: { s1: { id: 's1', name: 'ИП Оздоев (Пчелка)' } } });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const firstSync = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const firstRefs = await firstSync.getReferences();
+  assert.equal(firstRefs.products.length, 1);
+  assert.equal(firstRefs.products[0].unit, 'кг');
+  assert.equal(firstRefs.suppliers.length, 1);
+  assert.equal(firstRefs.fromCache, false);
+
+  // Simulate process restart with new IikoClient + offline network
+  offline = true;
+  const callsBeforeRestart = fetchCalls;
+  const restartedSync = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const cachedRefs = await restartedSync.getReferences();
+  assert.equal(cachedRefs.fromCache, true);
+  assert.equal(fetchCalls, callsBeforeRestart, 'fresh SQLite cache must not hit network');
+  assert.equal(cachedRefs.products[0].id, 'p1');
+  assert.equal(cachedRefs.suppliers[0].name, 'ИП Оздоев (Пчелка)');
+
+  // Forced refresh while offline must preserve the existing SQLite snapshot
+  const failedRefresh = await restartedSync.getReferences({ forceRefresh: true });
+  assert.equal(failedRefresh.products.length, 1);
+  assert.equal(failedRefresh.suppliers.length, 1);
+});
+
+test('IikoClient getProducts uses differential product/ids enrichment when knownUnits are provided', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const requestedIds: string[][] = [];
+
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const path = new URL(input).pathname;
+    if (path === '/api/auth/login') return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+    if (path === '/api/documents/product/short_list') {
+      return Response.json([
+        { id: 'old-1', name: '|Т| Сахар', type: 'GOODS', isDeleted: false },
+        { id: 'new-2', name: '|Т| Соль', type: 'GOODS', isDeleted: false }
+      ]);
+    }
+    if (path === '/api/documents/product/ids') {
+      const ids = JSON.parse(String(init?.body || '[]')) as string[];
+      requestedIds.push(ids);
+      return Response.json(ids.map(id => ({ id, unitName: 'кг' })));
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const products = await client.getProducts({ knownUnits: new Map([['old-1', 'кг']]) });
+  assert.deepEqual(requestedIds, [['new-2']], 'only newly added GOODS without cached unit must be fetched');
+  assert.deepEqual(products.map(p => ({ id: p.id, unit: p.unit })), [
+    { id: 'old-1', unit: 'кг' },
+    { id: 'new-2', unit: 'кг' }
+  ]);
+});
+
+test('IikoClient createDraft reuses cached references and refreshes once if a new supplier is missing from cache', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const counts: Record<string, number> = {};
+  let supplierVersion = 1;
+
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const key = `${init?.method ?? 'GET'} ${new URL(input).pathname}`;
+    counts[key] = (counts[key] || 0) + 1;
+    switch (key) {
+      case 'POST /api/auth/login': return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+      case 'GET /api/documents/suppliers/list':
+        return Response.json({
+          data: supplierVersion === 1
+            ? { s1: { id: 's1', name: 'Овощи' } }
+            : { s1: { id: 's1', name: 'Овощи' }, s2: { id: 's2', name: 'Новый поставщик' } }
+        });
+      case 'GET /api/documents/storage/list': return Response.json({ data: [{ id: 'k', name: 'Склад Кухня' }] });
+      case 'GET /api/documents/conception/list': return Response.json({ data: { c1: { id: 'c1', code: 'no_concept' } } });
+      case 'GET /api/stores/list': return Response.json({ stores: [{ id: 'store-1' }] });
+      case 'POST /api/documents/product/ids': return Response.json([{ id: 'p1', product: 'p1', unitName: 'кг' }]);
+      case 'POST /api/documents/create': return Response.json({ data: { id: 'd1', documentNumber: '0010' } });
+      case 'POST /api/documents/save/d1': return Response.json({ error: false });
+    }
+    throw new Error(`unexpected ${key}`);
+  });
+
+  const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
+  const first = await client.createDraft({
+    data: tomatoes(),
+    lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }]
+  });
+  assert.equal(first.success, true);
+
+  // Second draft with same supplier must reuse cached suppliers/storages/conception/store (0 extra GETs)
+  const second = await client.createDraft({
+    data: tomatoes(),
+    lines: [{ name: 'Томаты', qty: 2, price: 100, sum: 200, productId: 'p1' }]
+  });
+  assert.equal(second.success, true);
+  assert.equal(counts['GET /api/documents/suppliers/list'], 1);
+  assert.equal(counts['GET /api/documents/storage/list'], 1);
+  assert.equal(counts['GET /api/documents/conception/list'], 1);
+  assert.equal(counts['GET /api/stores/list'], 1);
+
+  // Third draft with a newly added supplier triggers one forceRefresh of suppliers and succeeds
+  supplierVersion = 2;
+  const third = await client.createDraft({
+    data: { ...tomatoes(), supplier: 'Новый поставщик' },
+    lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }]
+  });
+  assert.equal(third.success, true);
+  assert.equal(counts['GET /api/documents/suppliers/list'], 2);
+});
+
+test('IikoInvoiceSync preserves known units and backdates SQLite TTL when product/ids fails during forceRefresh', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  let failProductIds = false;
+
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const path = new URL(input).pathname;
+    if (path === '/api/auth/login') return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+    if (path === '/api/documents/product/short_list') {
+      return Response.json([{ id: 'p1', name: '|Т| Помидор', type: 'GOODS', isDeleted: false }]);
+    }
+    if (path === '/api/documents/product/ids') {
+      if (failProductIds) throw new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } });
+      return Response.json([{ id: 'p1', unitName: 'кг' }]);
+    }
+    if (path === '/api/documents/suppliers/list') {
+      return Response.json({ data: { s1: { id: 's1', name: 'Овощи' } } });
+    }
+    throw new Error(`unexpected ${path}`);
+  });
+
+  const sync = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const initial = await sync.getReferences();
+  assert.equal(initial.products[0].unit, 'кг');
+
+  // Force refresh while product/ids fails: must keep unit='кг' from fallbackUnits and mark refreshFailed
+  failProductIds = true;
+  const partial = await sync.getReferences({ forceRefresh: true });
+  assert.equal(partial.products[0].unit, 'кг', 'existing unit must never be wiped on product/ids failure');
+  assert.equal(partial.refreshFailed, true);
+
+  const stored = repo.getIikoReferenceCache<Array<{ id: string; unit?: string }>>('products');
+  assert.equal(stored?.data[0].unit, 'кг');
+  const ageMs = Date.now() - Date.parse(stored!.updatedAt);
+  assert.ok(ageMs > 5 * 60 * 60 * 1000, 'partial enrichment must backdate updatedAt for 5-min retry, not 6h');
+});
+
+test('IikoInvoiceSync hydrates static_meta/suppliers across restarts and refreshes differentially on unmatched item', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const counts: Record<string, number> = {};
+  let catalogVersion = 1;
+
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const key = `${init?.method ?? 'GET'} ${new URL(input).pathname}`;
+    counts[key] = (counts[key] || 0) + 1;
+    switch (key) {
+      case 'POST /api/auth/login': return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
+      case 'GET /api/documents/suppliers/list':
+        return Response.json({ data: { s1: { id: 's1', name: 'Овощи' } } });
+      case 'GET /api/documents/storage/list':
+        return Response.json({ data: [{ id: 'k', name: 'Склад Кухня' }] });
+      case 'GET /api/documents/conception/list':
+        return Response.json({ data: { c1: { id: 'c1', code: 'no_concept' } } });
+      case 'GET /api/stores/list':
+        return Response.json({ stores: [{ id: 'store-1' }] });
+      case 'GET /api/documents/product/short_list':
+        return Response.json(
+          catalogVersion === 1
+            ? [{ id: 'p1', name: 'Томаты', type: 'GOODS', isDeleted: false }]
+            : [
+                { id: 'p1', name: 'Томаты', type: 'GOODS', isDeleted: false },
+                { id: 'p2', name: 'Кинза свежая', type: 'GOODS', isDeleted: false }
+              ]
+        );
+      case 'POST /api/documents/product/ids': {
+        const ids = JSON.parse(String(init?.body || '[]')) as string[];
+        return Response.json(ids.map(id => ({ id, product: id, unitName: 'кг' })));
+      }
+      case 'POST /api/documents/create':
+        return Response.json({ data: { id: `d-${counts[key]}`, documentNumber: `000${counts[key]}` } });
+      case 'POST /api/documents/save/d-1':
+      case 'POST /api/documents/save/d-2':
+        return Response.json({ error: false });
+    }
+    throw new Error(`unexpected ${key}`);
+  });
+
+  // First sync populates SQLite cache (products, suppliers, static_meta)
+  const sync1 = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const { invoiceId: id1 } = repo.saveInvoice(tomatoes());
+  assert.equal((await sync1.sync(id1)).success, true);
+  assert.equal(counts['GET /api/documents/suppliers/list'], 1);
+  assert.equal(counts['GET /api/documents/storage/list'], 1);
+
+  // Backdate products snapshot by 10 minutes (> 5m SYNC_STALE_RETRY_MS) and restart with a new IikoClient
+  const prevProducts = repo.getIikoReferenceCache('products')!;
+  repo.saveIikoReferenceCache('products', prevProducts.data, new Date(Date.now() - 10 * 60 * 1000).toISOString());
+  catalogVersion = 2;
+
+  const sync2 = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const { invoiceId: id2 } = repo.saveInvoice({
+    date: '29.11.2026',
+    supplier: 'Овощи',
+    warehouse: 'kitchen',
+    total_written: 150,
+    items: [{ name: 'Кинза свежая', qty: 1, unit: 'кг', price: 150, sum: 150, warehouse: 'kitchen' }]
+  });
+  const res2 = await sync2.sync(id2);
+  assert.equal(res2.success, true, 'newly added product is picked up via differential refresh on unmatched item');
+  assert.equal(counts['GET /api/documents/suppliers/list'], 1, 'hydrated suppliers reused across restart');
+  assert.equal(counts['GET /api/documents/storage/list'], 1, 'hydrated storages reused across restart');
+  assert.equal(counts['GET /api/documents/conception/list'], 1, 'hydrated conception reused across restart');
+  assert.equal(counts['GET /api/stores/list'], 1, 'hydrated store reused across restart');
+});

@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { CatalogProduct, findUniqueIikoName, normalizeIikoName, tokenizeName } from './matcher.js';
-import { IikoDraft, IikoDraftResult, IikoTransport } from './transport.js';
+import { IikoDraft, IikoDraftResult, IikoGetProductsOptions, IikoTransport } from './transport.js';
 import { invoiceDateInMoscow, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 
 export interface IikoConnectionSettings {
@@ -9,16 +9,23 @@ export interface IikoConnectionSettings {
   password?: string;
 }
 
-interface IikoSupplier {
+export interface IikoSupplier {
   id: string;
   name: string;
   deleted?: boolean;
 }
 
-interface IikoStorage {
+export interface IikoStorage {
   id: string;
   name: string;
   deleted?: boolean;
+}
+
+export interface IikoStaticMeta {
+  storages: IikoStorage[];
+  conceptionId?: string;
+  storeId?: string;
+  updatedAtMs?: number;
 }
 
 const SESSION_TTL_MS = 15 * 60 * 1000;
@@ -84,12 +91,20 @@ export class IikoClient implements IikoTransport {
   private suppliersPromise: Promise<IikoSupplier[]> | null = null;
   private cachedProducts: CatalogProduct[] | null = null;
   private cachedSuppliers: IikoSupplier[] | null = null;
+  private cachedStorages: IikoStorage[] | null = null;
+  private cachedConceptionId: string | undefined;
+  private cachedStoreId: string | undefined;
   private suppliersCachedAt = 0;
+  private storagesCachedAt = 0;
+  private conceptionCachedAt = 0;
+  private storeCachedAt = 0;
   private productsCachedAt = 0;
   private productsCacheTtlMs = 60 * 60 * 1000;
   private productsCacheEpoch = 0;
+  private lastProductsUnitEnrichmentFailed = false;
   private readonly PRODUCTS_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
   private readonly PRODUCTS_PARTIAL_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes when unit enrichment failed
+  private readonly REFERENCE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours — aligned with SQLite SWR TTL
 
   constructor(settings: IikoConnectionSettings = config.iiko) {
     this.url = settings.url;
@@ -102,7 +117,7 @@ export class IikoClient implements IikoTransport {
   }
 
   private async fetchWithTimeout(path: string, init: Omit<RequestInit, 'signal'>, retryTransient: boolean): Promise<Response> {
-    const attempts = retryTransient ? 2 : 1;
+    const attempts = retryTransient ? 3 : 1;
     let lastErr: unknown;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
@@ -113,7 +128,7 @@ export class IikoClient implements IikoTransport {
       } catch (err) {
         lastErr = err;
         if (attempt < attempts && isTransientNetworkError(err)) {
-          await sleep(NETWORK_RETRY_DELAY_MS);
+          await sleep(NETWORK_RETRY_DELAY_MS * attempt);
           continue;
         }
         throw err;
@@ -216,8 +231,68 @@ export class IikoClient implements IikoTransport {
     }
   }
 
+  /** Hydrates in-memory reference caches from persistent SQLite snapshots with independent timestamps. */
+  hydrateReferences(snapshot: {
+    suppliers?: IikoSupplier[];
+    suppliersCachedAtMs?: number;
+    storages?: IikoStorage[];
+    conceptionId?: string;
+    storeId?: string;
+    staticMetaCachedAtMs?: number;
+  }): void {
+    if (snapshot.suppliers?.length && !this.cachedSuppliers && typeof snapshot.suppliersCachedAtMs === 'number' && Number.isFinite(snapshot.suppliersCachedAtMs)) {
+      const valid = snapshot.suppliers.filter(s => s?.id && s?.name && !s.deleted);
+      if (valid.length > 0) {
+        this.cachedSuppliers = valid;
+        this.suppliersCachedAt = snapshot.suppliersCachedAtMs;
+      }
+    }
+    if (typeof snapshot.staticMetaCachedAtMs === 'number' && Number.isFinite(snapshot.staticMetaCachedAtMs)) {
+      const metaTs = snapshot.staticMetaCachedAtMs;
+      if (snapshot.storages?.length && !this.cachedStorages) {
+        const validStorages = snapshot.storages.filter(s => s?.id && s?.name && !s.deleted);
+        if (validStorages.length > 0) {
+          this.cachedStorages = validStorages;
+          this.storagesCachedAt = metaTs;
+        }
+      }
+      if (snapshot.conceptionId && !this.conceptionCachedAt) {
+        this.cachedConceptionId = snapshot.conceptionId;
+        this.conceptionCachedAt = metaTs;
+      }
+      if (snapshot.storeId && !this.storeCachedAt) {
+        this.cachedStoreId = snapshot.storeId;
+        this.storeCachedAt = metaTs;
+      }
+    }
+  }
+
+  /** Exports currently cached static iiko metadata for persistent SQLite storage. */
+  getCachedStaticMeta(): IikoStaticMeta | null {
+    if (!this.cachedStorages?.length || !this.storagesCachedAt) return null;
+    return {
+      storages: this.cachedStorages.map(s => ({ id: s.id, name: s.name })),
+      conceptionId: this.cachedConceptionId,
+      storeId: this.cachedStoreId,
+      updatedAtMs: this.storagesCachedAt
+    };
+  }
+
+  /** Exports currently cached suppliers with their real fetch timestamp. */
+  getCachedSuppliersSnapshot(): { suppliers: IikoSupplier[]; updatedAtMs: number } | null {
+    if (!this.cachedSuppliers?.length || !this.suppliersCachedAt) return null;
+    return {
+      suppliers: this.cachedSuppliers.map(s => ({ id: s.id, name: s.name })),
+      updatedAtMs: this.suppliersCachedAt
+    };
+  }
+
+  wasLastProductsEnrichmentIncomplete(): boolean {
+    return this.lastProductsUnitEnrichmentFailed;
+  }
+
   async getSuppliers(forceRefresh = false): Promise<IikoSupplier[]> {
-    if (!forceRefresh && this.cachedSuppliers && Date.now() - this.suppliersCachedAt < 5 * 60 * 1000) {
+    if (!forceRefresh && this.cachedSuppliers && Date.now() - this.suppliersCachedAt < this.REFERENCE_CACHE_TTL_MS) {
       return this.cachedSuppliers;
     }
     if (!forceRefresh && this.suppliersPromise) {
@@ -238,9 +313,14 @@ export class IikoClient implements IikoTransport {
     return load;
   }
 
-  async getStorages(): Promise<IikoStorage[]> {
+  async getStorages(forceRefresh = false): Promise<IikoStorage[]> {
+    if (!forceRefresh && this.cachedStorages && Date.now() - this.storagesCachedAt < this.REFERENCE_CACHE_TTL_MS) {
+      return this.cachedStorages;
+    }
     const res = await this.request<{ data: IikoStorage[] }>('/api/documents/storage/list');
-    return (res.data || []).filter(s => !s.deleted);
+    this.cachedStorages = (res.data || []).filter(s => !s.deleted);
+    this.storagesCachedAt = Date.now();
+    return this.cachedStorages;
   }
 
   clearProductsCache(): void {
@@ -249,10 +329,25 @@ export class IikoClient implements IikoTransport {
     this.cachedProducts = null;
     this.productsCachedAt = 0;
     this.productsCacheTtlMs = this.PRODUCTS_CACHE_TTL_MS;
+    this.lastProductsUnitEnrichmentFailed = false;
+    this.cachedSuppliers = null;
+    this.suppliersCachedAt = 0;
+    this.suppliersPromise = null;
+    this.cachedStorages = null;
+    this.storagesCachedAt = 0;
+    this.cachedConceptionId = undefined;
+    this.conceptionCachedAt = 0;
+    this.cachedStoreId = undefined;
+    this.storeCachedAt = 0;
   }
 
   /** iiko catalog, cached for an hour. Throws when iiko is unreachable or not configured. */
-  async getProducts(forceRefresh = false): Promise<CatalogProduct[]> {
+  async getProducts(forceRefreshOrOptions: boolean | IikoGetProductsOptions = false): Promise<CatalogProduct[]> {
+    const forceRefresh = typeof forceRefreshOrOptions === 'boolean'
+      ? forceRefreshOrOptions
+      : Boolean(forceRefreshOrOptions?.forceRefresh);
+    const knownUnits = typeof forceRefreshOrOptions === 'object' ? forceRefreshOrOptions?.knownUnits : undefined;
+
     if (!forceRefresh && this.cachedProducts && Date.now() - this.productsCachedAt < this.productsCacheTtlMs) {
       return this.cachedProducts;
     }
@@ -263,13 +358,32 @@ export class IikoClient implements IikoTransport {
       throw new Error('iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).');
     }
     const epoch = this.productsCacheEpoch;
+    // Always collect fallback units so a failed product/ids call during forceRefresh never wipes known units.
+    const fallbackUnits = new Map<string, string>();
+    if (knownUnits) {
+      for (const [id, unit] of knownUnits) {
+        if (unit) fallbackUnits.set(id, unit);
+      }
+    }
+    if (this.cachedProducts) {
+      for (const p of this.cachedProducts) {
+        if (p.id && p.unit && !fallbackUnits.has(p.id)) fallbackUnits.set(p.id, p.unit);
+      }
+    }
+
     const load = (async () => {
       const res = await this.request<CatalogProduct[]>('/api/documents/product/short_list');
       const products = res
         .filter(p => !p.isDeleted && (!p.type || p.type === 'GOODS'))
-        .map(p => ({ ...p }));
+        .map(p => {
+          const copy: CatalogProduct = { id: p.id, name: p.name, unit: p.unit, type: p.type, isDeleted: p.isDeleted };
+          if (!forceRefresh && !copy.unit && fallbackUnits.has(copy.id)) {
+            copy.unit = fallbackUnits.get(copy.id);
+          }
+          return copy;
+        });
 
-      // short_list omits product units; enrich GOODS via product/ids so unit mismatch warnings work.
+      // short_list omits product units; enrich GOODS missing a unit (all GOODS on forceRefresh, differential otherwise).
       let unitEnrichmentFailed = false;
       const missingUnits = products.filter(p => p.type === 'GOODS' && !p.unit);
       if (missingUnits.length > 0) {
@@ -295,12 +409,13 @@ export class IikoClient implements IikoTransport {
           console.warn('[iiko] Не удалось загрузить единицы измерения товаров:', IikoClient.userMessage(err));
         }
         for (const product of products) {
-          const unit = unitById.get(product.id);
+          const unit = unitById.get(product.id) ?? (unitEnrichmentFailed ? fallbackUnits.get(product.id) : undefined);
           if (unit) product.unit = unit;
         }
       }
 
       if (epoch === this.productsCacheEpoch) {
+        this.lastProductsUnitEnrichmentFailed = unitEnrichmentFailed;
         this.cachedProducts = products;
         this.productsCachedAt = Date.now();
         this.productsCacheTtlMs = unitEnrichmentFailed
@@ -315,10 +430,26 @@ export class IikoClient implements IikoTransport {
     return load;
   }
 
-  private async getDefaultConceptionId(): Promise<string | undefined> {
+  private async getDefaultConceptionId(forceRefresh = false): Promise<string | undefined> {
+    if (!forceRefresh && this.conceptionCachedAt && Date.now() - this.conceptionCachedAt < this.REFERENCE_CACHE_TTL_MS) {
+      return this.cachedConceptionId;
+    }
     const res = await this.request<{ data: Record<string, { id: string; code?: string }> }>('/api/documents/conception/list');
     const all = Object.values(res.data || {});
-    return (all.find(c => c.code === 'no_concept') || all[0])?.id;
+    this.cachedConceptionId = (all.find(c => c.code === 'no_concept') || all[0])?.id;
+    this.conceptionCachedAt = Date.now();
+    return this.cachedConceptionId;
+  }
+
+  private async getDefaultStoreId(forceRefresh = false): Promise<string> {
+    if (!forceRefresh && this.storeCachedAt && Date.now() - this.storeCachedAt < this.REFERENCE_CACHE_TTL_MS) {
+      return this.cachedStoreId ?? '';
+    }
+    const res = await this.request<{ stores?: Array<{ id?: string | number }> }>('/api/stores/list');
+    const storeId = String(res.stores?.[0]?.id ?? '');
+    this.cachedStoreId = storeId;
+    if (storeId) this.storeCachedAt = Date.now();
+    return storeId;
   }
 
   findEntityByName<T extends { name: string }>(list: T[], rawName: string): T | undefined {
@@ -400,13 +531,14 @@ export class IikoClient implements IikoTransport {
     let createdId: string | null = null;
     let createdNumber: string | null = null;
     try {
-      const [suppliers, storages, conceptionId] = await Promise.all([
-        this.getSuppliers(true),
-        this.getStorages(),
-        this.getDefaultConceptionId()
-      ]);
-
-      const supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
+      // Run reference lookups sequentially on one keep-alive connection instead of opening parallel sockets.
+      const suppliersWasCached = Boolean(this.cachedSuppliers && Date.now() - this.suppliersCachedAt < this.REFERENCE_CACHE_TTL_MS);
+      let suppliers = await this.getSuppliers(false);
+      let supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
+      if (!supplier && suppliersWasCached) {
+        suppliers = await this.getSuppliers(true);
+        supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
+      }
       if (!supplier) {
         return {
           success: false,
@@ -414,19 +546,32 @@ export class IikoClient implements IikoTransport {
         };
       }
 
-      const household = invoice.warehouse === 'household';
-      const warehouse = household ? 'Хоз склад' : 'Кухня';
-      const keywords = household ? ['хоз', 'household'] : ['кухн', 'kitchen'];
-      const matches = storages.filter(s => keywords.some(k => s.name.toLowerCase().includes(k)));
-      const canonicalNames = household ? ['хоз склад', 'хоз', 'household'] : ['склад кухня', 'кухня', 'kitchen'];
-      const exact = matches.filter(s => canonicalNames.includes(normalizeIikoName(s.name)));
-      const [storage, second] = exact.length ? exact : matches;
+      const resolveStorage = (list: IikoStorage[]) => {
+        const household = invoice.warehouse === 'household';
+        const keywords = household ? ['хоз', 'household'] : ['кухн', 'kitchen'];
+        const matches = list.filter(s => keywords.some(k => s.name.toLowerCase().includes(k)));
+        const canonicalNames = household ? ['хоз склад', 'хоз', 'household'] : ['склад кухня', 'кухня', 'kitchen'];
+        const exact = matches.filter(s => canonicalNames.includes(normalizeIikoName(s.name)));
+        return exact.length ? exact : matches;
+      };
+
+      const warehouse = invoice.warehouse === 'household' ? 'Хоз склад' : 'Кухня';
+      const storagesWasCached = Boolean(this.cachedStorages && Date.now() - this.storagesCachedAt < this.REFERENCE_CACHE_TTL_MS);
+      let storages = await this.getStorages(false);
+      let [storage, second] = resolveStorage(storages);
+      if ((!storage || second) && storagesWasCached) {
+        storages = await this.getStorages(true);
+        [storage, second] = resolveStorage(storages);
+      }
       if (!storage) {
         return { success: false, message: `Склад «${warehouse}» не найден в iiko. Проверьте название склада в iikoWeb.` };
       }
       if (second) {
         return { success: false, message: `В iiko найдено несколько складов «${warehouse}». Уточните название склада в iikoWeb.` };
       }
+
+      const conceptionId = await this.getDefaultConceptionId(false);
+      const storeId = await this.getDefaultStoreId(false);
 
       const templates = await this.request<any[]>('/api/documents/product/ids', {
         method: 'POST',
@@ -448,7 +593,7 @@ export class IikoClient implements IikoTransport {
         dateIncoming: `${isoDate}T09:00:00+03:00`,
         comment: draftComment(invoice.notes),
         conception: conceptionId,
-        store: String((await this.request<any>('/api/stores/list')).stores?.[0]?.id ?? ''),
+        store: storeId,
         editable: true,
         isAutomatic: false,
         invoice: '',

@@ -9,7 +9,7 @@ import {
   ProductSuggestion,
   metricUnitFactor
 } from './matcher.js';
-import { IikoClient } from './client.js';
+import { IikoClient, IikoStaticMeta, IikoSupplier } from './client.js';
 import { IikoDraft, IikoDraftLine, IikoDraftResult, IikoTransport } from './transport.js';
 import { isLocalStandInId } from './stand-in-ids.js';
 
@@ -68,14 +68,57 @@ interface SyncPlan {
  */
 export { isLocalStandInId } from './stand-in-ids.js';
 
+const PERSISTENT_FRESH_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const PERSISTENT_PARTIAL_TTL_MS = 5 * 60 * 1000; // 5 minutes when unitName enrichment failed
+const FULL_UNITS_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const SYNC_STALE_RETRY_MS = 5 * 60 * 1000; // re-check iiko on unmatched line if cache is older than 5 min
+
+export interface IikoReferenceSnapshot {
+  products: CatalogProduct[];
+  suppliers: Array<{ id?: string; name: string }>;
+  updatedAt?: string;
+  fromCache: boolean;
+  refreshFailed?: boolean;
+}
+
+export interface IikoInvoiceSyncOptions {
+  persistentCache?: boolean;
+}
+
+interface RefreshLockedOptions {
+  forceRefresh: boolean;
+  refreshProducts?: boolean;
+  refreshSuppliers?: boolean;
+  allowDifferentialUnits?: boolean;
+}
+
+function compactProduct(p: CatalogProduct): CatalogProduct {
+  const out: CatalogProduct = { id: p.id, name: p.name };
+  if (p.unit) out.unit = p.unit;
+  if (p.type) out.type = p.type;
+  return out;
+}
+
+function cacheAgeMs(updatedAt?: string): number {
+  if (!updatedAt) return Infinity;
+  const ts = Date.parse(updatedAt);
+  return Number.isFinite(ts) ? Math.max(0, Date.now() - ts) : Infinity;
+}
+
 export class IikoInvoiceSync {
   private inFlight = new Set<number>();
   private chain: Promise<unknown> = Promise.resolve();
+  private refRefreshPromise: Promise<IikoReferenceSnapshot> | null = null;
+  private forceRefreshPromise: Promise<IikoReferenceSnapshot> | null = null;
+  private readonly usesPersistentCache: boolean;
 
   constructor(
     private transport: IikoTransport,
-    private repo: InvoicesRepository
-  ) {}
+    private repo: InvoicesRepository,
+    options?: IikoInvoiceSyncOptions
+  ) {
+    this.usesPersistentCache = options?.persistentCache ?? (this.transport instanceof IikoClient);
+  }
 
   isInFlight(invoiceId: number): boolean {
     return this.inFlight.has(invoiceId);
@@ -83,21 +126,238 @@ export class IikoInvoiceSync {
 
   clearCache(): void {
     this.transport.clearProductsCache?.();
+    if (this.usesPersistentCache) {
+      this.repo.clearIikoReferenceCache();
+    }
   }
 
-  /** Products verified against the iiko catalog, including its in-memory cache. */
-  async getProducts(): Promise<CatalogProduct[]> {
+  private readCachedList<T>(kind: string): { data: T[]; updatedAt: string } | null {
+    const cached = this.repo.getIikoReferenceCache<unknown>(kind);
+    if (!cached || !Array.isArray(cached.data)) return null;
+    return { data: cached.data as T[], updatedAt: cached.updatedAt };
+  }
+
+  private hydrateClientFromCache(): void {
+    if (!this.usesPersistentCache || !(this.transport instanceof IikoClient)) return;
+    const cachedSuppliers = this.readCachedList<IikoSupplier>('suppliers');
+    const cachedMeta = this.repo.getIikoReferenceCache<IikoStaticMeta>('static_meta');
+    const suppliersCachedAtMs = cachedSuppliers?.updatedAt ? Date.parse(cachedSuppliers.updatedAt) : undefined;
+    const staticMetaCachedAtMs = cachedMeta?.updatedAt ? Date.parse(cachedMeta.updatedAt) : undefined;
+    const storages = cachedMeta && Array.isArray(cachedMeta.data?.storages) ? cachedMeta.data.storages : undefined;
+    this.transport.hydrateReferences({
+      suppliers: cachedSuppliers?.data,
+      suppliersCachedAtMs: suppliersCachedAtMs && Number.isFinite(suppliersCachedAtMs) ? suppliersCachedAtMs : undefined,
+      storages,
+      conceptionId: cachedMeta?.data?.conceptionId,
+      storeId: cachedMeta?.data?.storeId,
+      staticMetaCachedAtMs: staticMetaCachedAtMs && Number.isFinite(staticMetaCachedAtMs) ? staticMetaCachedAtMs : undefined
+    });
+  }
+
+  private persistClientStaticMeta(): void {
+    if (!this.usesPersistentCache || !(this.transport instanceof IikoClient)) return;
+    const meta = this.transport.getCachedStaticMeta();
+    if (meta && meta.storages.length > 0 && meta.updatedAtMs) {
+      const prevMeta = this.repo.getIikoReferenceCache<IikoStaticMeta>('static_meta');
+      const prevTs = prevMeta?.updatedAt ? Date.parse(prevMeta.updatedAt) : 0;
+      if (!Number.isFinite(prevTs) || meta.updatedAtMs > prevTs) {
+        const { updatedAtMs, ...payload } = meta;
+        this.repo.saveIikoReferenceCache('static_meta', payload, new Date(updatedAtMs).toISOString());
+      }
+    }
+    const supSnap = this.transport.getCachedSuppliersSnapshot();
+    if (supSnap && supSnap.suppliers.length > 0) {
+      const prevSup = this.readCachedList<IikoSupplier>('suppliers');
+      const prevTs = prevSup?.updatedAt ? Date.parse(prevSup.updatedAt) : 0;
+      if (!Number.isFinite(prevTs) || supSnap.updatedAtMs > prevTs) {
+        this.repo.saveIikoReferenceCache('suppliers', supSnap.suppliers, new Date(supSnap.updatedAtMs).toISOString());
+      }
+    }
+  }
+
+  /** Must be called inside `this.serialized(...)` so it never shares an iikoWeb cookie session with createDraft(). */
+  private async refreshReferencesLocked(options: RefreshLockedOptions): Promise<IikoReferenceSnapshot> {
+    const {
+      forceRefresh,
+      refreshProducts = true,
+      refreshSuppliers = true,
+      allowDifferentialUnits = true
+    } = options;
+
+    const prevProducts = this.usesPersistentCache
+      ? this.readCachedList<CatalogProduct>('products')
+      : null;
+    const prevSuppliers = this.usesPersistentCache
+      ? this.readCachedList<{ id?: string; name: string }>('suppliers')
+      : null;
+    const prevFullUnits = this.usesPersistentCache
+      ? this.repo.getIikoReferenceCache<string>('products_units_full_at')
+      : null;
+
+    // Always collect known units as fallback so a failed product/ids call never wipes existing units.
+    const knownUnits = new Map<string, string>();
+    if (prevProducts?.data.length) {
+      for (const p of prevProducts.data) {
+        if (p.id && p.unit) knownUnits.set(p.id, p.unit);
+      }
+    }
+    const fullUnitsExpired = !prevFullUnits || cacheAgeMs(prevFullUnits.updatedAt) >= FULL_UNITS_TTL_MS;
+    const requestFullUnits = !allowDifferentialUnits || forceRefresh || fullUnitsExpired || knownUnits.size === 0;
+
+    // 1. Products first, then 2. Suppliers — strictly sequential on one keep-alive connection.
+    let products = prevProducts?.data ?? [];
+    let productsUpdatedAt = prevProducts?.updatedAt;
+    let refreshFailed = false;
+    const shouldFetchProducts = refreshProducts && (
+      forceRefresh ||
+      !this.usesPersistentCache ||
+      !prevProducts?.data.length ||
+      cacheAgeMs(prevProducts.updatedAt) >= PERSISTENT_FRESH_TTL_MS
+    );
+    if (shouldFetchProducts) {
+      try {
+        const fresh = (await this.transport.getProducts(
+          this.usesPersistentCache
+            ? { forceRefresh: requestFullUnits, knownUnits: knownUnits.size ? knownUnits : undefined }
+            : (forceRefresh ? { forceRefresh: true } : undefined)
+        )).map(compactProduct);
+        if (fresh.length > 0 || !prevProducts?.data.length) {
+          products = fresh;
+        }
+        if (this.usesPersistentCache && fresh.length > 0) {
+          const incomplete = this.transport instanceof IikoClient && this.transport.wasLastProductsEnrichmentIncomplete();
+          // If unit enrichment failed, backdate updatedAt so SWR retries in 5 minutes instead of 6 hours.
+          const effectiveTs = incomplete
+            ? new Date(Date.now() - (PERSISTENT_FRESH_TTL_MS - PERSISTENT_PARTIAL_TTL_MS)).toISOString()
+            : new Date().toISOString();
+          productsUpdatedAt = effectiveTs;
+          this.repo.saveIikoReferenceCache('products', fresh, effectiveTs);
+          if (requestFullUnits && !incomplete) {
+            this.repo.saveIikoReferenceCache('products_units_full_at', 'ok', effectiveTs);
+          }
+          if (incomplete) refreshFailed = true;
+        }
+      } catch (err) {
+        refreshFailed = true;
+        console.warn('[iiko] Каталог товаров недоступен:', referenceError(err));
+      }
+    }
+
+    let suppliers = prevSuppliers?.data ?? [];
+    let suppliersUpdatedAt = prevSuppliers?.updatedAt;
+    const shouldFetchSuppliers = refreshSuppliers && Boolean(this.transport.getSuppliers) && (
+      forceRefresh ||
+      !this.usesPersistentCache ||
+      !prevSuppliers?.data.length ||
+      cacheAgeMs(prevSuppliers.updatedAt) >= PERSISTENT_FRESH_TTL_MS
+    );
+    if (shouldFetchSuppliers) {
+      try {
+        const freshRaw = (await this.transport.getSuppliers!(forceRefresh)) ?? [];
+        const fresh = freshRaw.map(s => (s.id ? { id: s.id, name: s.name } : { name: s.name }));
+        if (fresh.length > 0 || !prevSuppliers?.data.length) {
+          suppliers = fresh;
+        }
+        if (this.usesPersistentCache && fresh.length > 0) {
+          suppliersUpdatedAt = new Date().toISOString();
+          this.repo.saveIikoReferenceCache('suppliers', fresh, suppliersUpdatedAt);
+        }
+      } catch (err) {
+        refreshFailed = true;
+        console.warn('[iiko] Справочник поставщиков недоступен:', referenceError(err));
+      }
+    }
+
+    const updatedAt = [productsUpdatedAt, suppliersUpdatedAt].filter(Boolean).sort()[0];
+    return { products, suppliers, updatedAt, fromCache: false, refreshFailed };
+  }
+
+  private refreshReferences(forceRefresh: boolean): Promise<IikoReferenceSnapshot> {
+    if (forceRefresh) {
+      if (this.forceRefreshPromise) return this.forceRefreshPromise;
+      const run = this.serialized(() => this.refreshReferencesLocked({ forceRefresh: true })).finally(() => {
+        if (this.forceRefreshPromise === run) this.forceRefreshPromise = null;
+      });
+      this.forceRefreshPromise = run;
+      return run;
+    }
+    if (this.refRefreshPromise) return this.refRefreshPromise;
+    const run = this.serialized(() => this.refreshReferencesLocked({ forceRefresh: false })).finally(() => {
+      if (this.refRefreshPromise === run) this.refRefreshPromise = null;
+    });
+    this.refRefreshPromise = run;
+    return run;
+  }
+
+  /** Returns official iiko products and suppliers using SQLite Stale-While-Revalidate + sequential loading. */
+  async getReferences(options?: { forceRefresh?: boolean; waitForRefresh?: boolean }): Promise<IikoReferenceSnapshot> {
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const waitForRefresh = Boolean(options?.waitForRefresh);
+    if (!this.usesPersistentCache) {
+      const products = await this.getProducts();
+      const suppliers = await this.getSuppliers();
+      return { products, suppliers, fromCache: false };
+    }
+
+    const cachedProducts = this.readCachedList<CatalogProduct>('products');
+    const cachedSuppliers = this.readCachedList<{ id?: string; name: string }>('suppliers');
+    if (!forceRefresh && cachedProducts?.data.length && cachedSuppliers?.data.length) {
+      const stale =
+        cacheAgeMs(cachedProducts.updatedAt) >= PERSISTENT_FRESH_TTL_MS ||
+        cacheAgeMs(cachedSuppliers.updatedAt) >= PERSISTENT_FRESH_TTL_MS;
+      if (stale) {
+        if (waitForRefresh) {
+          return this.refreshReferences(false);
+        }
+        void this.refreshReferences(false);
+      }
+      const updatedAt = [cachedProducts.updatedAt, cachedSuppliers.updatedAt].sort()[0];
+      return {
+        products: cachedProducts.data,
+        suppliers: cachedSuppliers.data,
+        updatedAt,
+        fromCache: true
+      };
+    }
+
+    return this.refreshReferences(forceRefresh);
+  }
+
+  /** Products verified against the iiko catalog, including SQLite/in-memory cache. */
+  async getProducts(options?: { forceRefresh?: boolean }): Promise<CatalogProduct[]> {
+    if (this.usesPersistentCache) {
+      const cached = this.readCachedList<CatalogProduct>('products');
+      if (!options?.forceRefresh && cached?.data.length) {
+        if (cacheAgeMs(cached.updatedAt) >= PERSISTENT_FRESH_TTL_MS) {
+          void this.refreshReferences(false);
+        }
+        return cached.data;
+      }
+      const refreshed = await this.refreshReferences(Boolean(options?.forceRefresh));
+      return refreshed.products;
+    }
     try {
-      return await this.transport.getProducts();
+      return (await this.transport.getProducts(options)).map(compactProduct);
     } catch (err) {
       console.warn('[iiko] Каталог товаров недоступен:', referenceError(err));
       return [];
     }
   }
 
-  async getSuppliers(): Promise<Array<{ name: string }>> {
+  async getSuppliers(options?: { forceRefresh?: boolean }): Promise<Array<{ id?: string; name: string }>> {
+    if (this.usesPersistentCache) {
+      const cached = this.readCachedList<{ id?: string; name: string }>('suppliers');
+      if (!options?.forceRefresh && cached?.data.length) {
+        if (cacheAgeMs(cached.updatedAt) >= PERSISTENT_FRESH_TTL_MS) {
+          void this.refreshReferences(false);
+        }
+        return cached.data;
+      }
+      const refreshed = await this.refreshReferences(Boolean(options?.forceRefresh));
+      return refreshed.suppliers;
+    }
     try {
-      return (await this.transport.getSuppliers?.()) ?? [];
+      return (await this.transport.getSuppliers?.(options?.forceRefresh)) ?? [];
     } catch (err) {
       console.warn('[iiko] Справочник поставщиков недоступен:', referenceError(err));
       return [];
@@ -168,17 +428,53 @@ export class IikoInvoiceSync {
     }
 
     // Only the real iiko catalog: the local stand-in has fake ids and would poison product_mappings.
+    this.hydrateClientFromCache();
     let products: CatalogProduct[];
-    try {
-      products = await this.transport.getProducts();
-    } catch (err: unknown) {
-      return {
-        success: false,
-        message: `Номенклатура iiko недоступна (${IikoClient.userMessage(err)}). Накладная не отправлена, повторите позже.`
-      };
+    let productsFromPersistentCache = false;
+    let cachedProductsAgeMs = Infinity;
+    const cachedSnapshot = this.usesPersistentCache
+      ? this.readCachedList<CatalogProduct>('products')
+      : null;
+    if (cachedSnapshot?.data.length) {
+      products = cachedSnapshot.data;
+      productsFromPersistentCache = true;
+      cachedProductsAgeMs = cacheAgeMs(cachedSnapshot.updatedAt);
+    } else {
+      try {
+        products = (await this.transport.getProducts()).map(compactProduct);
+        if (this.usesPersistentCache && products.length > 0) {
+          const incomplete = this.transport instanceof IikoClient && this.transport.wasLastProductsEnrichmentIncomplete();
+          const effectiveTs = incomplete
+            ? new Date(Date.now() - (PERSISTENT_FRESH_TTL_MS - PERSISTENT_PARTIAL_TTL_MS)).toISOString()
+            : new Date().toISOString();
+          this.repo.saveIikoReferenceCache('products', products, effectiveTs);
+          if (!incomplete) this.repo.saveIikoReferenceCache('products_units_full_at', 'ok', effectiveTs);
+        }
+      } catch (err: unknown) {
+        return {
+          success: false,
+          message: `Номенклатура iiko недоступна (${IikoClient.userMessage(err)}). Накладная не отправлена, повторите позже.`
+        };
+      }
     }
-    const planned = this.plan(domain.data, products);
+    let planned = this.plan(domain.data, products);
+    // If an item didn't match against an older SQLite snapshot, refresh products differentially (already inside serialized()).
+    if ('blocked' in planned && planned.blocked.unmatched?.length && productsFromPersistentCache && cachedProductsAgeMs >= SYNC_STALE_RETRY_MS) {
+      const refreshed = await this.refreshReferencesLocked({
+        forceRefresh: true,
+        refreshProducts: true,
+        refreshSuppliers: false,
+        allowDifferentialUnits: true
+      });
+      if (refreshed.products.length > 0) {
+        planned = this.plan(domain.data, refreshed.products);
+      }
+    }
     if ('blocked' in planned) return planned.blocked;
+    // Schedule a background SWR refresh after sync finishes if the cached catalog was stale.
+    if (productsFromPersistentCache && cachedProductsAgeMs >= PERSISTENT_FRESH_TTL_MS) {
+      void this.refreshReferences(false);
+    }
     const { drafts, unitWarnings, isSplit } = planned;
     const warnings = unitWarnings.length ? unitWarnings : undefined;
     const attemptToken = this.repo.reserveForIiko(invoiceId, domain.invoice.raw_json);
@@ -250,7 +546,9 @@ export class IikoInvoiceSync {
 
   private async createDraft(draft: IikoDraft): Promise<IikoDraftResult> {
     try {
-      return await this.transport.createDraft(draft);
+      const result = await this.transport.createDraft(draft);
+      if (result.success) this.persistClientStaticMeta();
+      return result;
     } catch (err) {
       console.warn('[iiko] Не удалось получить результат отправки:', err);
       return { success: false, requiresReview: true, message: 'Нет подтверждения от iiko. Проверьте документы в iikoWeb.' };
