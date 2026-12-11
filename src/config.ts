@@ -1,7 +1,29 @@
 import dotenv from 'dotenv';
 import path from 'node:path';
+import { z } from 'zod';
 
 dotenv.config();
+
+const PackageRuleSchema = z.object({
+  supplier: z.string().trim().min(1),
+  item: z.string().trim().min(1),
+  product: z.string().trim().min(1),
+  sourceUnit: z.string().trim().min(1),
+  unitsPerPackage: z.number().finite().positive(),
+  targetUnit: z.enum(['кг', 'г', 'л', 'мл'])
+});
+
+export type PackageRule = z.infer<typeof PackageRuleSchema>;
+
+function parsePackageRules(raw?: string): PackageRule[] {
+  if (!raw?.trim()) return [];
+  try {
+    return z.array(PackageRuleSchema).parse(JSON.parse(raw));
+  } catch {
+    console.warn('[iiko] Проверьте формат IIKO_PACKAGE_RULES. Правила фасовки пропущены.');
+    return [];
+  }
+}
 
 export interface Config {
   gemini: {
@@ -24,6 +46,7 @@ export interface Config {
     url: string;
     login: string;
     password?: string;
+    packageRules: PackageRule[];
   };
   db: {
     path: string;
@@ -114,7 +137,8 @@ export const config: Config = {
   iiko: {
     url: (process.env.IIKO_URL || 'https://beyni.iikoweb.ru').replace(/\/+$/, ''),
     login: process.env.IIKO_LOGIN || '',
-    password: process.env.IIKO_PASSWORD || ''
+    password: process.env.IIKO_PASSWORD || '',
+    packageRules: parsePackageRules(process.env.IIKO_PACKAGE_RULES)
   },
   db: {
     path: path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/invoices.db')

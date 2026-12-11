@@ -9,6 +9,15 @@ export const OcrInvoiceFields = z.array(z.enum(OCR_INVOICE_FIELDS)).optional().c
 export const OcrItemFields = z.array(z.enum(OCR_ITEM_FIELDS)).optional().catch(undefined)
   .transform(fields => fields?.length ? [...new Set(fields)] : undefined);
 
+export const PackageConversionSchema = z.object({
+  supplier: z.string(),
+  productId: z.string(),
+  sourceQty: z.number().int().positive(),
+  sourceUnit: z.string(),
+  unitsPerPackage: z.number().finite().positive(),
+  targetUnit: z.enum(['кг', 'г', 'л', 'мл'])
+}).optional().catch(undefined);
+
 export const InvoiceItemSchema = z.object({
   name: z.preprocess((val) => String(val || 'Товар').trim(), z.string().min(1)),
   qty: z.preprocess((val) => {
@@ -33,7 +42,9 @@ export const InvoiceItemSchema = z.object({
   }, z.enum(['kitchen', 'household']).optional()),
   iiko_product_name: z.string().optional(),
   iiko_product_id: z.string().optional(),
+  iiko_mapping_scope: z.enum(['invoice', 'supplier']).optional().catch(undefined),
   iikoMapping: z.string().optional(),
+  package_conversion: PackageConversionSchema,
   ocr_uncertain_fields: OcrItemFields
 });
 

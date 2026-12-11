@@ -48,7 +48,7 @@ export function createInvoiceKeyboard(
   const link = webAppLink(invoiceId, webAppUrl);
   const hasEditor = addEditorButton(kb, invoiceId, 'Сверить и исправить', link, chatId);
   if (!hasEditor) {
-    kb.text('🎙 Наговорить / Написать правку', `edit:${invoiceId}`);
+    kb.text('✏️ Правка в чате', `edit:${invoiceId}`);
   }
 
   kb.text('🔄 Склад', `toggle_wh:${invoiceId}`);
@@ -59,7 +59,7 @@ export function createInvoiceKeyboard(
   // Row 3: quick actions (voice/text assistant & undo)
   if (hasEditor || canUndo) {
     const row3 = kb.row();
-    if (hasEditor) row3.text('🎙 Наговорить / Написать правку', `edit:${invoiceId}`);
+    if (hasEditor) row3.text('✏️ Правка в чате', `edit:${invoiceId}`);
     if (canUndo) row3.text('↩️ Отменить правку', `undo:${invoiceId}`);
   }
 
@@ -187,7 +187,13 @@ export function withEditableBlock(intro: string, editableText: string, label: st
 export function editPromptText(invoiceId: number, editableText: string): string {
   return withEditableBlock(
     `✏️ <b>Редактирование накладной #${invoiceId}</b>\n\n` +
-      'Напишите или скажите, что исправить. Например, «Помидоры по 180 рублей».',
+      'Можно написать или наговорить правку.\n' +
+      '<code>1: 10 кг = 5200</code> — количество и сумма.\n' +
+      '<code>товар 1: Куриное филе</code> — поиск в iiko.\n' +
+      '<code>фасовка 1: 10 кг</code> — вес одной упаковки.\n' +
+      'Начните команду с «запомнить», чтобы использовать правило для этого поставщика в следующих фото.\n' +
+      '<code>память 1</code> — посмотреть запомненное правило.\n' +
+      '<code>забыть фасовку 1</code> или <code>забыть товар 1</code> — убрать правило.',
     editableText,
     '📋 <i>Нажмите на текст ниже, чтобы скопировать и отредактировать:</i>'
   );

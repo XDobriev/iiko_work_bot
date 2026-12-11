@@ -1,4 +1,5 @@
 import { InvoiceData, InvoiceDataSchema, InvoiceItem, WarehouseType } from '../types/index.js';
+import { convertMetricAmount, normalizeIikoName } from '../iiko/matcher.js';
 import { classifyItemWarehouse } from './warehouse-classifier.js';
 
 /**
@@ -23,6 +24,28 @@ export function invoiceTotal(data: Pick<InvoiceData, 'items'>): number {
   return roundMoney((data.items || []).reduce((acc, it) => acc + lineSum(it), 0));
 }
 
+export function currentPackageConversion(item: InvoiceItem, supplier: string) {
+  const conversion = item.package_conversion;
+  if (!conversion || conversion.supplier !== supplier || conversion.productId !== item.iiko_product_id
+    || conversion.targetUnit !== item.unit) return undefined;
+  const { qty } = convertMetricAmount(conversion.sourceQty, 0, conversion.unitsPerPackage);
+  return qty === item.qty ? conversion : undefined;
+}
+
+/** Restore document quantities when the draft is switched to a different supplier. */
+export function removePreviousSupplierRules(data: InvoiceData, previousSupplier: string): InvoiceData {
+  if (normalizeIikoName(data.supplier) === normalizeIikoName(previousSupplier)) return data;
+  return { ...data, items: data.items.map(item => {
+    const conversion = currentPackageConversion(item, previousSupplier);
+    const source = conversion ? { qty: conversion.sourceQty, unit: conversion.sourceUnit,
+      price: lineSum(item) / conversion.sourceQty, package_conversion: undefined } : {};
+    const product = item.iiko_mapping_scope === 'supplier'
+      ? { iiko_product_id: undefined, iiko_product_name: undefined, iikoMapping: undefined, iiko_mapping_scope: undefined }
+      : {};
+    return { ...item, ...source, ...product };
+  }) };
+}
+
 /** Enforces schema invariants: non-negative qty/price, recomputed sums, warehouse and unit per line. */
 export function normalizeInvoiceData(data: InvoiceData): InvoiceData {
   const fallbackWh: WarehouseType = data.warehouse || 'kitchen';
@@ -35,7 +58,8 @@ export function normalizeInvoiceData(data: InvoiceData): InvoiceData {
       price,
       sum: roundMoney(qty * price),
       warehouse: item.warehouse || classifyItemWarehouse(item.name, undefined, fallbackWh),
-      unit: item.unit || 'шт'
+      unit: item.unit || 'шт',
+      package_conversion: currentPackageConversion(item, data.supplier)
     };
   });
 
@@ -56,7 +80,9 @@ export function haveItemsChanged(a: InvoiceItem[], b: InvoiceItem[]): boolean {
       (itemA.warehouse || 'kitchen') !== (itemB.warehouse || 'kitchen') ||
       (itemA.unit || 'шт') !== (itemB.unit || 'шт') ||
       (itemA.iiko_product_name || '') !== (itemB.iiko_product_name || '') ||
-      (itemA.iiko_product_id || '') !== (itemB.iiko_product_id || '')
+      (itemA.iiko_product_id || '') !== (itemB.iiko_product_id || '') ||
+      itemA.iiko_mapping_scope !== itemB.iiko_mapping_scope ||
+      JSON.stringify(itemA.package_conversion ?? null) !== JSON.stringify(itemB.package_conversion ?? null)
     ) {
       return true;
     }

@@ -1280,7 +1280,7 @@
             value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}" 
             oninput="applyIikoMapping(${index}, this.value)">
           <label class="mapping-save-checkbox-label">
-            <input type="checkbox" class="mapping-checkbox" ${item.saveMapping !== false ? 'checked' : ''} onchange="markDirty()">
+            <input type="checkbox" class="mapping-checkbox" ${(item.saveMapping ?? !item.iiko_mapping_scope) ? 'checked' : ''} onchange="markDirty()">
             Запомнить сопоставление в справочнике ресторана
           </label>
         </div>
@@ -1557,6 +1557,9 @@
         const priceVal = Number(item.price) || 0;
         const sumVal = roundMoney(item.sum || qtyVal * priceVal);
         const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
+        const pack = item.package_conversion;
+        const packageNote = pack && pack.productId === item.iiko_product_id && pack.targetUnit === item.unit && pack.supplier === invoiceData.supplier
+          ? `Фасовка поставщика · ${pack.sourceQty} ${pack.sourceUnit} × ${pack.unitsPerPackage} ${pack.targetUnit} за упаковку` : '';
 
       const units = ['кг', 'шт', 'л', 'мл', 'г', 'уп', 'бан', 'бут', 'порц'];
       const currentUnit = item.unit || 'шт';
@@ -1605,6 +1608,7 @@
             </div>
           </div>
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
+          ${packageNote ? `<p class="ocr-review-note">${escapeHtml(packageNote)}</p>` : ''}
           ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly ? 'hidden' : ''}>
             <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
           </label>` : ''}
@@ -1881,7 +1885,7 @@
           if (isStandInId(it.iiko_product_id)) it.iiko_product_id = undefined;
           if (found || catalogProducts.length) it.iiko_product_id = found?.id;
         }
-        if (it.name && found && it.saveMapping !== false) {
+        if (it.name && found && (it.saveMapping ?? !it.iiko_mapping_scope)) {
           mappingsToSave.push({
             rawName: it.name,
             iikoProductName: found.name,

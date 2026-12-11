@@ -10,6 +10,7 @@ import { MAX_OCR_DATASET_PHOTO_BYTES, ocrObservationSchema, type OcrLabel, type 
 import { GeminiInvoiceRecognizer } from '../gemini/recognizer.js';
 import type { InvoiceData } from '../types/index.js';
 import { normalizeInvoiceDate } from '../workflow/invoice-date.js';
+import { currentPackageConversion } from '../workflow/invoice-rules.js';
 
 interface Example {
   photoPath: string;
@@ -45,7 +46,13 @@ function labelFor(data: InvoiceData): OcrLabel | undefined {
     supplier: data.supplier,
     warehouse: data.warehouse,
     total_written: data.total_written,
-    items: data.items.map(({ name, qty, unit, price, sum, warehouse }) => ({ name, qty, unit, price, sum, warehouse }))
+    items: data.items.map(item => {
+      const { name, qty, unit, price, sum, warehouse } = item;
+      const pack = currentPackageConversion(item, data.supplier);
+      return pack
+        ? { name, qty: pack.sourceQty, unit: pack.sourceUnit, price: sum / pack.sourceQty, sum, warehouse }
+        : { name, qty, unit, price, sum, warehouse };
+    })
   };
 }
 

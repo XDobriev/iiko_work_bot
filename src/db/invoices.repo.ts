@@ -16,7 +16,8 @@ import {
   WarehouseType,
   ModelUsageStat,
   OcrInvoiceFields,
-  OcrItemFields
+  OcrItemFields,
+  PackageConversionSchema
 } from '../types/index.js';
 import { classifyItemWarehouse, partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 import { haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
@@ -44,6 +45,16 @@ export interface ProductMappingInput {
   iikoProductName: string;
   iikoProductId?: string;
 }
+
+export type SupplierItemKey = { supplier: string; item: string; sourceUnit: string };
+
+export interface SupplierItemRule extends SupplierItemKey {
+  productId: string;
+  unitsPerPackage?: number;
+  targetUnit?: 'кг' | 'г' | 'л' | 'мл';
+}
+
+export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean };
 
 type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review' | 'partially_synced';
 
@@ -216,6 +227,12 @@ export class InvoicesRepository {
         warehouse: (it.warehouse as WarehouseType) || classifyItemWarehouse(it.name, undefined, invoice.warehouse || 'kitchen'),
         iiko_product_name: it.iiko_product_name || undefined,
         iiko_product_id: it.iiko_product_id || undefined,
+        ...(rawItems[index]?.iiko_mapping_scope === 'invoice' || rawItems[index]?.iiko_mapping_scope === 'supplier' ? {
+          iiko_mapping_scope: rawItems[index].iiko_mapping_scope
+        } : {}),
+        ...(rawItems[index]?.package_conversion ? {
+          package_conversion: PackageConversionSchema.parse(rawItems[index].package_conversion)
+        } : {}),
         ...(rawItems[index]?.ocr_uncertain_fields ? {
           ocr_uncertain_fields: OcrItemFields.parse(rawItems[index].ocr_uncertain_fields)
         } : {})
@@ -313,6 +330,8 @@ export class InvoicesRepository {
     next: InvoiceData,
     options: {
       mappings?: ProductMappingInput[];
+      supplierRule?: SupplierRuleChange;
+      unchanged?: boolean;
       /** raw_json read before the edit started; the edit is refused if the invoice changed since. */
       expectedRawJson?: string | null;
     } = {}
@@ -324,11 +343,14 @@ export class InvoicesRepository {
         const row = this.db.prepare('SELECT raw_json FROM invoices WHERE id = ?').get(id) as { raw_json: string | null } | undefined;
         if ((row?.raw_json ?? null) !== (options.expectedRawJson ?? null)) return { ok: false, reason: 'stale' };
       }
-      this.insertSnapshot(id, previous);
-      if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+      if (!options.unchanged) {
+        this.insertSnapshot(id, previous);
+        if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+      }
       for (const m of options.mappings || []) {
         this.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
       }
+      if (options.supplierRule) this.changeSupplierRule(options.supplierRule);
       return { ok: true, data: next };
     }, recoverWriteFailed);
   }
@@ -928,6 +950,46 @@ export class InvoicesRepository {
     return stmt.all() as unknown as ProductMappingRecord[];
   }
 
+  findSupplierRule(key: SupplierItemKey): SupplierItemRule | undefined {
+    const stored = this.db.prepare(`
+      SELECT product_id AS productId, units_per_package AS unitsPerPackage, target_unit AS targetUnit
+      FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?
+    `).get(normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)) as
+      { productId: string; unitsPerPackage: number | null; targetUnit: SupplierItemRule['targetUnit'] | null } | undefined;
+    if (stored) return { ...key, productId: stored.productId, unitsPerPackage: stored.unitsPerPackage ?? undefined, targetUnit: stored.targetUnit ?? undefined };
+    return undefined;
+  }
+
+  private changeSupplierRule(change: SupplierRuleChange): void {
+    const key = 'save' in change ? change.save : change.forget;
+    const params = [normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)];
+    if ('forget' in change) {
+      const statement = change.packageOnly
+        ? 'UPDATE supplier_item_rules SET units_per_package = NULL, target_unit = NULL WHERE supplier = ? AND item = ? AND source_unit = ?'
+        : 'DELETE FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?';
+      this.db.prepare(statement).run(...params);
+      return;
+    }
+    const { productId, unitsPerPackage, targetUnit } = change.save;
+    this.db.prepare(`
+      INSERT INTO supplier_item_rules (supplier, item, source_unit, product_id, units_per_package, target_unit)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
+        product_id = excluded.product_id,
+        units_per_package = COALESCE(excluded.units_per_package, CASE WHEN supplier_item_rules.product_id = excluded.product_id THEN supplier_item_rules.units_per_package END),
+        target_unit = COALESCE(excluded.target_unit, CASE WHEN supplier_item_rules.product_id = excluded.product_id THEN supplier_item_rules.target_unit END)
+    `).run(...params, productId, unitsPerPackage ?? null, targetUnit ?? null);
+  }
+
+  getRecognitionSource(id: number): RecognitionSource | undefined {
+    const row = this.db.prepare('SELECT recognition_source FROM invoices WHERE id = ?').get(id) as { recognition_source: string | null } | undefined;
+    if (!row?.recognition_source) return undefined;
+    try {
+      const source = JSON.parse(row.recognition_source) as RecognitionSource;
+      return Array.isArray(source?.items) ? source : undefined;
+    } catch { return undefined; }
+  }
+
   // --- Memory Context & Analytics ---
 
   getRecognitionCorrections(restaurantId = 'beyni'): RecognitionCorrection[] {
@@ -977,7 +1039,7 @@ export class InvoicesRepository {
         return result;
       };
       const originals = byAmount(source.items);
-      for (const [key, approved] of byAmount(verified.items)) {
+      for (const [key, approved] of byAmount(verified.items.filter(item => !item.package_conversion))) {
         const original = originals.get(key);
         if (!original || !approved) continue;
         const label = (item: Pick<InvoiceItem, 'name' | 'unit'>) => [item.name, item.unit].filter(Boolean).join(' · ');

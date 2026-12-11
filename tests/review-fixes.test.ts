@@ -44,7 +44,7 @@ test('createInvoiceKeyboard: adds row 3 when canUndo is true or url is present',
   const kbWithUrl = createInvoiceKeyboard(103, true, 'https://example.com', false);
   assert.strictEqual(kbWithUrl.inline_keyboard.length, 3);
   const rowWithEdit = kbWithUrl.inline_keyboard[2];
-  assert.ok(rowWithEdit.some(btn => btn.text.includes('Наговорить')));
+  assert.ok(rowWithEdit.some(btn => 'callback_data' in btn && btn.callback_data === 'edit:103'));
 });
 
 // 2. [CRITICAL] Cookie session race condition in split sync & partial failure handling

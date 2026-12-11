@@ -1,4 +1,5 @@
 import { Bot, Context, GrammyError, InlineKeyboard, InputFile } from 'grammy';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config, backupAdminId } from '../config.js';
@@ -32,12 +33,43 @@ import {
   formatAutopilotReportHtml
 } from '../gemini/model-selection.js';
 import { InvoiceQueue, InvoiceProcessingError } from './invoice-queue.js';
+import type { EditInvoiceResult } from '../workflow/invoice-workflow.js';
 
 export interface EditSession {
   invoiceId: number;
   cardMessageId: number;
   chatId: number;
   editPromptMessageId?: number;
+}
+
+type CatalogEditCommand =
+  | { kind: 'product'; index: number; query: string; remember: boolean }
+  | { kind: 'package'; index: number; unitsPerPackage: number; targetUnit: 'кг' | 'г' | 'л' | 'мл'; remember: boolean }
+  | { kind: 'memory'; index: number }
+  | { kind: 'forget'; index: number; packageOnly: boolean }
+  | { kind: 'invalid' };
+
+function parseCatalogEdit(text: string): CatalogEditCommand | undefined {
+  const command = text.trim();
+  if (!/^(?:(?:запомнить|запомни)\s+)?(?:товар|фасовк[ау]|память)(?:\s+#?\d|$)|^забыть\s+(?:товар|фасовку)(?:\s|$)/i.test(command)) return undefined;
+  const memory = command.match(/^память\s+#?(\d+)$/i);
+  if (memory) return { kind: 'memory', index: Number(memory[1]) - 1 };
+  const forget = command.match(/^забыть\s+(товар|фасовку)\s+#?(\d+)$/i);
+  if (forget) return { kind: 'forget', index: Number(forget[2]) - 1, packageOnly: forget[1].toLowerCase() === 'фасовку' };
+  const parts = command.match(/^(?:(запомнить|запомни)\s+)?(товар|фасовк[ау])\s+#?(\d+)\s*:\s*(.+)$/i);
+  if (!parts) return { kind: 'invalid' };
+  const index = Number(parts[3]) - 1;
+  const remember = Boolean(parts[1]);
+  const argument = parts[4].trim();
+  if (parts[2].toLowerCase() === 'товар' && argument.length <= 120) return { kind: 'product', index, query: argument, remember };
+  const packing = argument.toLowerCase().match(/^(?:(\d+)\s*(?:шт\.?|уп\.?|упаковк[аи]|упаковок|коробк[аи]|коробок|ящик(?:а|ов)?)\s*=\s*)?(\d+(?:[.,]\d+)?)\s*(кг|г|л|мл)$/);
+  if (parts[2].toLowerCase() !== 'товар' && packing) {
+    const unitsPerPackage = Number(packing[2].replace(',', '.')) / Number(packing[1] || 1);
+    if (Number.isFinite(unitsPerPackage) && unitsPerPackage > 0) {
+      return { kind: 'package', index, unitsPerPackage, targetUnit: packing[3] as 'кг' | 'г' | 'л' | 'мл', remember };
+    }
+  }
+  return { kind: 'invalid' };
 }
 
 export { createInvoiceKeyboard, createEditKeyboard, updateTelegramInvoiceCard };
@@ -1126,6 +1158,33 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
 
   const inFlightCallbacks = new Set<string>();
   const reviewReplies = new Map<number, { invoiceId: number; token: string; chatId: number; promptId: number }>();
+  const catalogChoices = new Map<number, {
+    token: string; chatId: number; messageId: number; invoiceId: number; version: string;
+    index: number; productIds: string[]; remember: boolean; expiresAt: number;
+  }>();
+
+  const showCatalogEdit = async (ctx: Context, invoiceId: number, result: EditInvoiceResult) => {
+    if (result.success) await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+    await ctx.reply(result.message, {
+      reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
+    });
+  };
+
+  bot.callbackQuery(/^catalog_pick:([a-f0-9]{12}):(\d)$/, async ctx => {
+    const choice = catalogChoices.get(ctx.from.id);
+    const target = choice?.productIds[Number(ctx.match[2])];
+    if (!choice || choice.token !== ctx.match[1] || !target || choice.chatId !== ctx.chat?.id
+      || choice.messageId !== ctx.callbackQuery.message?.message_id || choice.expiresAt < Date.now()) {
+      await ctx.answerCallbackQuery({ text: 'Поиск устарел. Повторите команду «товар».' });
+      return;
+    }
+    catalogChoices.delete(ctx.from.id);
+    await ctx.answerCallbackQuery();
+    const result = await workflow.editCatalogLine(choice.invoiceId, choice.index, choice.version,
+      { productId: target, remember: choice.remember });
+    await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard() }).catch(() => {});
+    await showCatalogEdit(ctx, choice.invoiceId, result);
+  });
 
   // Callback query dispatcher
   bot.on('callback_query:data', async (ctx) => {
@@ -1228,10 +1287,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     }
 
     const invoiceId = resolveEditTarget(workflow, ctx);
+    const catalogEdit = parseCatalogEdit(ctx.message.text);
 
     if (!invoiceId) {
       const text = ctx.message.text.trim();
-      const isEditCommand =
+      const isEditCommand = catalogEdit ||
         /^\d+[\s:]/.test(text) ||
         /^удалить\s+\d+/i.test(text) ||
         /^\+\s+/i.test(text) ||
@@ -1240,12 +1300,57 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       if (isEditCommand) {
         await ctx.reply(
           '⚠️ В этом чате не выбрана накладная для редактирования.\n' +
-          'Пожалуйста, нажмите кнопку <b>«🎙 Наговорить / Написать правку»</b> под карточкой накладной или ответьте (Reply) на карточку накладной.',
+          'Нажмите <b>«Правка в чате»</b> под карточкой или ответьте на сообщение с накладной.',
           { parse_mode: 'HTML' }
         );
         return;
       }
       return next();
+    }
+
+    if (catalogEdit) {
+      if (catalogEdit.kind === 'invalid') {
+        await ctx.reply('Примеры: «товар 1: Куриное филе», «фасовка 1: 10 кг», «запомнить фасовку 1: 10 кг», «забыть фасовку 1».');
+        return;
+      }
+      const card = workflow.getInvoiceCard(invoiceId);
+      const domain = card?.domain;
+      const belongsHere = domain && (domain.invoice.telegram_chat_id === ctx.chat.id
+        || (!domain.invoice.telegram_chat_id && ctx.chat.type === 'private' && domain.invoice.telegram_user_id === ctx.from.id));
+      if (!domain || !belongsHere || !domain.data.items[catalogEdit.index]) {
+        await ctx.reply('Строка накладной не найдена в этом чате. Проверьте номер в карточке.');
+        return;
+      }
+      const version = invoiceVersion(domain.invoice.raw_json);
+      if (catalogEdit.kind === 'memory') {
+        await ctx.reply(await workflow.describeSupplierRule(invoiceId, catalogEdit.index, version));
+        return;
+      }
+      if (catalogEdit.kind === 'product') {
+        const products = await workflow.searchCatalog(catalogEdit.query);
+        if (!products.length) {
+          await ctx.reply('Товар не найден. Попробуйте другое название из каталога iiko.');
+          return;
+        }
+        const token = randomBytes(6).toString('hex');
+        const keyboard = new InlineKeyboard();
+        products.forEach((product, index) => {
+          const label = product.unit ? `${product.name} (${product.unit})` : product.name;
+          keyboard.text([...label].slice(0, 60).join(''), `catalog_pick:${token}:${index}`).row();
+        });
+        const memory = catalogEdit.remember ? ` Выбранное соответствие будет сохранено для «${domain.data.supplier}».` : '';
+        const message = await ctx.reply(`Выберите товар для строки №${catalogEdit.index + 1} накладной #${invoiceId}.${memory}`, { reply_markup: keyboard });
+        const now = Date.now();
+        for (const [user, choice] of catalogChoices) if (choice.expiresAt < now) catalogChoices.delete(user);
+        catalogChoices.set(ctx.from.id, { token, chatId: ctx.chat.id, messageId: message.message_id, invoiceId, version,
+          index: catalogEdit.index, productIds: products.map(product => product.id), remember: catalogEdit.remember, expiresAt: now + 5 * 60_000 });
+        return;
+      }
+      const result = await workflow.editCatalogLine(invoiceId, catalogEdit.index, version, catalogEdit.kind === 'forget'
+        ? { forget: true, packageOnly: catalogEdit.packageOnly }
+        : { unitsPerPackage: catalogEdit.unitsPerPackage, targetUnit: catalogEdit.targetUnit, remember: catalogEdit.remember });
+      await showCatalogEdit(ctx, invoiceId, result);
+      return;
     }
 
     await safeReact(ctx, '✍️');

@@ -639,7 +639,7 @@ export class IikoInvoiceSync {
             blocked: { success: false, message: `Проверьте количество и цену позиции «${item.name}». Значения слишком велики для iiko.` }
           };
         }
-        if (match.source === 'mapping' || match.source === 'exact' || match.score >= 0.88) {
+        if (!item.iiko_mapping_scope && (match.source === 'mapping' || match.source === 'exact' || match.score >= 0.88)) {
           matcher.saveMapping(item.name, match.product);
         }
         line.productId = match.product.id;

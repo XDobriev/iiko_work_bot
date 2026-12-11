@@ -42,7 +42,11 @@ test('prepares approved OCR labels and an invoice-level holdout without touching
   add(fixture, first);
   add(fixture, jpegVariant('same invoice with another photo'));
   add(fixture, first);
-  add({ ...fixture, date: '09.12.2026' }, jpegVariant('another invoice'));
+  add({ ...fixture, date: '09.12.2026', items: [{
+    ...fixture.items[0], package_conversion: {
+      supplier: 'Ферма', productId: 'internal-id', sourceQty: 1, sourceUnit: 'уп', unitsPerPackage: 2, targetUnit: 'кг'
+    }
+  }] }, jpegVariant('another invoice'));
   const ambiguous = jpegVariant('same photo with conflicting labels');
   add({ ...fixture, date: '10.12.2026' }, ambiguous);
   add({ ...fixture, date: '10.12.2026', supplier: 'Другой поставщик' }, ambiguous);
@@ -91,6 +95,9 @@ test('prepares approved OCR labels and an invoice-level holdout without touching
   assert.deepEqual(firstInvoice[0].baseline, {
     supplier: 'Фирма', items: [{ name: 'Лукк', unit: 'кг', qty: 2, price: 120 }]
   });
+  assert.deepEqual(rows.find(row => row.expected.date === '09.12.2026')?.expected.items, [
+    { name: 'Лук', unit: 'уп', qty: 1, price: 240, sum: 240, warehouse: 'kitchen' }
+  ]);
   assert.ok(rows.every(row => fs.existsSync(path.join(outDir, row.image))));
   const vertexTrain = fs.readFileSync(path.join(outDir, 'vertex-train.jsonl'), 'utf8').trim().split('\n');
   assert.deepEqual(JSON.parse(vertexTrain[0]).contents, [

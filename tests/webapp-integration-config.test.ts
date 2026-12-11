@@ -33,7 +33,7 @@ test('createInvoiceKeyboard strictly enforces HTTPS for Telegram web_app button'
   const row2Http = kbHttp.inline_keyboard[1];
   const miniAppBtnHttp = row2Http.find(b => 'web_app' in b);
   assert.strictEqual(miniAppBtnHttp, undefined, 'Must not use web_app button with http://');
-  assert.ok(row2Http.some(b => b.text.includes('Наговорить')), 'Falls back safely to text edit button');
+  assert.ok(row2Http.some(b => 'callback_data' in b && b.callback_data === 'edit:42'), 'Falls back safely to chat editing');
 
   // 3. Empty url falls back cleanly
   const kbEmpty = createInvoiceKeyboard(42, true, '', false);

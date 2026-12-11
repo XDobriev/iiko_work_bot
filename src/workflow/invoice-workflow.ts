@@ -1,23 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
-import { InvoicesRepository, ProductMappingInput, SaveInvoiceMeta, invoiceVersion } from '../db/invoices.repo.js';
+import { InvoicesRepository, ProductMappingInput, SaveInvoiceMeta, SupplierItemKey, SupplierItemRule, invoiceVersion } from '../db/invoices.repo.js';
 import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
 import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
 import { formatSplitDocumentLabel, IikoInvoiceSync, isLocalStandInId, NomenclatureItemAnalysis, SyncInvoiceResult } from '../iiko/invoice-sync.js';
-import { CatalogProduct, findUniqueIikoName, ItemMatchAnalysis, ProductCatalogMatcher } from '../iiko/matcher.js';
+import { CatalogProduct, convertMetricAmount, findUniqueIikoName, getUnitCategory, ItemMatchAnalysis, metricUnitFactor, normalizeIikoName, ProductCatalogMatcher } from '../iiko/matcher.js';
 import {
   InvoiceData,
   InvoiceDataSchema,
   HistoricalComparison,
   InvoiceDomainRecord,
+  InvoiceItem,
   InvoiceStatus
 } from '../types/index.js';
 import { InvoiceMutationEngine } from './mutation-engine.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
 import { HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
+import { currentPackageConversion, lineSum, roundMoney } from './invoice-rules.js';
 import {
   InvoicePresentationAdapter,
   TelegramPresentationAdapter
@@ -240,13 +242,14 @@ export class InvoiceWorkflow {
     data: InvoiceData,
     meta: SaveInvoiceMeta
   ): Promise<{ invoiceId: number; comparison: HistoricalComparison }> {
-    await this.prefillCatalogMatches(data);
+    for (const item of data.items) delete item.package_conversion;
+    await this.prefillCatalogMatches(data, Boolean(meta.recognitionSource));
     const comparison = this.repo.compareWithHistory(data);
     const { invoiceId } = this.repo.saveInvoice(data, { ...meta, modelUsed: data.model_used });
     return { invoiceId, comparison };
   }
 
-  private async prefillCatalogMatches(data: InvoiceData): Promise<void> {
+  private async prefillCatalogMatches(data: InvoiceData, isPhoto: boolean): Promise<void> {
     // Keep an unavailable iiko instance from holding up the recognized invoice.
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<{ products: CatalogProduct[]; suppliers: Array<{ name: string }> }>(
@@ -261,7 +264,26 @@ export class InvoiceWorkflow {
       if (supplier) data.supplier = supplier.name;
       if (products.length === 0) return;
       const matcher = new ProductCatalogMatcher(products, this.repo);
+      const knowsSupplier = isPhoto && supplier && !data.ocr_uncertain_fields?.some(field => field === 'supplier' || field === 'items');
+      const rules = knowsSupplier
+        ? config.iiko.packageRules.filter(rule => normalizeIikoName(rule.supplier) === normalizeIikoName(supplier.name)) : [];
       for (const item of data.items) {
+        const key = { supplier: data.supplier, item: item.name, sourceUnit: item.unit || '' };
+        const remembered = knowsSupplier && !item.ocr_uncertain_fields?.includes('name') && this.repo.findSupplierRule(key);
+        if (remembered) {
+          const product = products.find(entry => entry.id === remembered.productId && !entry.isDeleted);
+          if (product) {
+            item.iiko_product_name = product.name;
+            item.iiko_product_id = product.id;
+            item.iiko_mapping_scope = 'supplier';
+            if (item.unit && remembered.unitsPerPackage && remembered.targetUnit && !item.ocr_uncertain_fields?.length
+              && getUnitCategory(item.unit) === 'piece' && roundMoney(item.qty * item.price) === lineSum(item)) {
+              this.convertPackageLine(data.supplier, item, product, item.qty, item.unit, remembered.unitsPerPackage, remembered.targetUnit);
+            }
+          }
+          continue;
+        }
+        if (rules.length && this.applyPackageRule(data.supplier, item, products, rules)) continue;
         if (item.iiko_product_name && !isLocalStandInId(item.iiko_product_id)) continue;
         const analysis = matcher.analyzeItem(item.name, item.unit, undefined, false);
         if (analysis.status === 'matched' && analysis.match) {
@@ -274,6 +296,120 @@ export class InvoiceWorkflow {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private applyPackageRule(
+    supplier: string, item: InvoiceItem, products: CatalogProduct[], rules: typeof config.iiko.packageRules
+  ): boolean {
+    const sourceUnit = item.unit;
+    if (!sourceUnit || getUnitCategory(sourceUnit) !== 'piece' || item.ocr_uncertain_fields?.length
+      || !Number.isSafeInteger(item.qty) || item.qty <= 0) return false;
+    const matching = rules.filter(rule => normalizeIikoName(rule.item) === normalizeIikoName(item.name)
+      && normalizeIikoName(rule.sourceUnit) === normalizeIikoName(sourceUnit));
+    if (matching.length !== 1) return false;
+
+    const rule = matching[0];
+    const product = findUniqueIikoName(products.filter(entry => !entry.isDeleted), rule.product);
+    if (!product) return false;
+    if (item.iiko_product_id && !isLocalStandInId(item.iiko_product_id) && item.iiko_product_id !== product.id) return false;
+    if (Math.abs(lineSum(item) - roundMoney(item.qty * item.price)) > 0.01) return false;
+    const converted = this.convertPackageLine(supplier, item, product, item.qty, sourceUnit, rule.unitsPerPackage, rule.targetUnit);
+    if (converted) item.iiko_mapping_scope = 'supplier';
+    return converted;
+  }
+
+  private convertPackageLine(
+    supplier: string, item: InvoiceItem, product: CatalogProduct, sourceQty: number, sourceUnit: string,
+    unitsPerPackage: number, targetUnit: NonNullable<SupplierItemRule['targetUnit']>
+  ): boolean {
+    if (!product.unit || getUnitCategory(product.unit) !== getUnitCategory(targetUnit)
+      || metricUnitFactor(targetUnit, product.unit) !== 1 || getUnitCategory(sourceUnit) !== 'piece'
+      || !Number.isSafeInteger(sourceQty) || sourceQty <= 0 || !Number.isFinite(unitsPerPackage) || unitsPerPackage <= 0) return false;
+    const sum = lineSum(item);
+    if (sum <= 0 || !Number.isFinite(sum)) return false;
+    const { qty, price } = convertMetricAmount(sourceQty, sum / sourceQty, unitsPerPackage);
+    if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || roundMoney(qty * price) !== sum) return false;
+
+    Object.assign(item, {
+      qty, price, sum, unit: targetUnit, iiko_product_name: product.name, iiko_product_id: product.id,
+      package_conversion: { supplier, productId: product.id, sourceQty, sourceUnit, unitsPerPackage, targetUnit }
+    });
+    return true;
+  }
+
+  async searchCatalog(query: string): Promise<CatalogProduct[]> {
+    const wanted = normalizeIikoName(query);
+    if (!wanted) return [];
+    const products = (await this.iikoSync.getProducts()).filter(product => !product.isDeleted && !isLocalStandInId(product.id));
+    const words = wanted.split(' ');
+    const hits = products.filter(product => words.every(word => normalizeIikoName(product.name).includes(word)));
+    const exact = hits.filter(product => normalizeIikoName(product.name) === wanted);
+    const partial = hits.filter(product => !exact.includes(product));
+    if (hits.length) return [...exact, ...partial].slice(0, 6);
+    return new ProductCatalogMatcher(products).findSuggestions(query, 6).map(hit => hit.product);
+  }
+
+  private supplierLine(invoiceId: number, data: InvoiceData, item: InvoiceItem): { key: SupplierItemKey; sourceQty: number } {
+    const matching = this.repo.getRecognitionSource(invoiceId)?.items.filter(original =>
+      typeof original?.name === 'string' && normalizeIikoName(original.name) === normalizeIikoName(item.name));
+    const original = matching?.length === 1 ? matching[0] : undefined;
+    const conversion = currentPackageConversion(item, data.supplier);
+    const source = conversion ? { unit: conversion.sourceUnit, qty: conversion.sourceQty }
+      : getUnitCategory(item.unit) === 'piece' ? item : original || item;
+    return { key: { supplier: data.supplier, item: item.name, sourceUnit: source.unit || '' }, sourceQty: source.qty };
+  }
+
+  async describeSupplierRule(invoiceId: number, index: number, version: string): Promise<string> {
+    const domain = this.repo.getInvoice(invoiceId);
+    const item = domain?.data.items[index];
+    if (!domain || !item || invoiceVersion(domain.invoice.raw_json) !== version) return 'Откройте свежую карточку и выберите строку заново.';
+    const { key } = this.supplierLine(invoiceId, domain.data, item);
+    const rule = this.repo.findSupplierRule(key);
+    if (!rule) return `Для строки №${index + 1} нет правила, запомненного в чате.`;
+    const product = (await this.iikoSync.getProducts()).find(entry => entry.id === rule.productId && !entry.isDeleted);
+    const name = product?.name || 'Товар сейчас не найден в каталоге iiko';
+    const packing = rule.unitsPerPackage && rule.targetUnit ? `\nФасовка: 1 ${key.sourceUnit} = ${rule.unitsPerPackage} ${rule.targetUnit}.` : '';
+    return `Поставщик: ${key.supplier}\nСтрока: ${key.item}\nТовар: ${name}${packing}`;
+  }
+
+  async editCatalogLine(invoiceId: number, index: number, version: string, edit:
+    | { productId: string; remember: boolean }
+    | { unitsPerPackage: number; targetUnit: NonNullable<SupplierItemRule['targetUnit']>; remember: boolean }
+    | { forget: true; packageOnly?: boolean }): Promise<EditInvoiceResult> {
+    const domain = this.repo.getInvoice(invoiceId);
+    const current = domain?.data.items[index];
+    if (!domain || !current || invoiceVersion(domain.invoice.raw_json) !== version) {
+      return { success: false, message: 'Накладная изменилась. Откройте свежую карточку и выберите строку заново.' };
+    }
+    const { key, sourceQty } = this.supplierLine(invoiceId, domain.data, current);
+    if ('forget' in edit) {
+      const rule = this.repo.findSupplierRule(key);
+      if (!rule || (edit.packageOnly && !rule.unitsPerPackage)) return { success: false, message: 'Для этой строки и поставщика нет такого правила, запомненного в чате.' };
+      const message = edit.packageOnly ? 'Фасовка забыта. Связь с товаром iiko сохранена.' : 'Правило для следующих накладных удалено.';
+      return this.mutationEngine.applyCatalogEdit(invoiceId, version, domain.data, message, { forget: key, packageOnly: edit.packageOnly });
+    }
+    if (edit.remember && (!key.supplier.trim() || normalizeIikoName(key.supplier) === 'не указан')) {
+      return { success: false, message: 'Укажите поставщика перед сохранением правила.' };
+    }
+
+    const productId = 'productId' in edit ? edit.productId : current.iiko_product_id;
+    const products = await this.iikoSync.getProducts();
+    const product = products.find(entry => entry.id === productId && !entry.isDeleted && !isLocalStandInId(entry.id));
+    if (!product) return { success: false, message: 'Сначала выберите действующий товар из каталога iiko.' };
+    const item: InvoiceItem = { ...current, iiko_product_name: product.name, iiko_product_id: product.id,
+      iiko_mapping_scope: edit.remember ? 'supplier' : 'invoice' };
+    const next = { ...domain.data, items: domain.data.items.map((row, at) => at === index ? item : row) };
+    const remembered: SupplierItemRule = { ...key, productId: product.id };
+    let message = `Строка №${index + 1} связана с товаром «${product.name}»${product.unit ? ` (${product.unit})` : ''}.`;
+    if ('unitsPerPackage' in edit) {
+      if (!this.convertPackageLine(key.supplier, item, product, sourceQty, key.sourceUnit, edit.unitsPerPackage, edit.targetUnit)) {
+        return { success: false, message: 'Пересчёт не выполнен. Проверьте число упаковок, сумму и единицу товара в iiko.' };
+      }
+      Object.assign(remembered, { unitsPerPackage: edit.unitsPerPackage, targetUnit: edit.targetUnit });
+      message += ` ${sourceQty} ${key.sourceUnit} × ${edit.unitsPerPackage} ${edit.targetUnit} = ${item.qty} ${item.unit}. Сумма ${item.sum} ₽.`;
+    }
+    if (edit.remember) message += ` Правило сохранено для «${key.supplier}».`;
+    return this.mutationEngine.applyCatalogEdit(invoiceId, version, next, message, edit.remember ? { save: remembered } : undefined);
   }
 
   // --- Edits -----------------------------------------------------------------
@@ -329,7 +465,7 @@ export class InvoiceWorkflow {
           .filter((m: any) => m && m.rawName && m.iikoProductName)
           .map((m: any) => ({ rawName: String(m.rawName), iikoProductName: String(m.iikoProductName), iikoProductId: m.iikoProductId ? String(m.iikoProductId) : undefined }))
       : parsed.data.items
-          .filter(it => it.name && it.iiko_product_name)
+          .filter(it => it.name && it.iiko_product_name && !it.iiko_mapping_scope)
           .map(it => ({ rawName: it.name, iikoProductName: it.iiko_product_name!, iikoProductId: it.iiko_product_id }));
 
     // Version check and write run synchronously (no await in between), so nothing can slip in.

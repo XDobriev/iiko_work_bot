@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { config } from '../src/config.js';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
@@ -88,6 +89,79 @@ test('photo intake uses canonical iiko suppliers and leaves unverified product n
   assert.deepEqual(references.suppliers, ['ООО Ферма']);
   assert.deepEqual(references.catalogProducts, []);
   assert.ok(references.knownItems.includes(data.items[0].name));
+});
+
+test('printed chicken breast line keeps its source text and displays the actual iiko product', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-catalog-test-'));
+  t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));
+  const name = 'Филе кур. грудки ОХЛАЖДЕННОЕ';
+  const data: InvoiceData = {
+    date: '02.12.2026', supplier: 'Fast Food Market', warehouse: 'kitchen', total_written: 5200,
+    items: [{ name, qty: 1, unit: 'шт', price: 5200, sum: 5200 }]
+  };
+  const iiko = new InMemoryIikoTransport({ products: [
+    { id: 'chicken-fillet', name: '|Т| Куриное филе', unit: 'кг' },
+    { id: 'fish-fillet', name: '|Т| Тунец филе', unit: 'кг' }
+  ] });
+  const workflow = new InvoiceWorkflow({ repo: new InvoicesRepository(db), iiko, recognizer: new MockRecognizer(data), photosDir });
+
+  const result = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('original') });
+  assert.equal(result.data.items[0].name, name);
+  assert.equal(result.data.items[0].unit, 'шт');
+  assert.equal(result.data.items[0].iiko_product_id, 'chicken-fillet');
+  assert.match(result.cardText, /Номенклатура iiko<\/b>\n№1 — \|Т\| Куриное филе/);
+  assert.match(workflow.getInvoiceCard(result.invoiceId)?.cardText || '', /№1 — \|Т\| Куриное филе/);
+
+  const analysis = await workflow.matchItem(name, 'шт');
+  assert.equal(analysis.match?.unitMismatch, true);
+  assert.equal(analysis.match?.product.unit, 'кг');
+  assert.notEqual((await workflow.matchItem('Филе кур. грудки замороженное')).status, 'matched');
+});
+
+test('a configured supplier package converts the matched photo line without changing the amount or source', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-package-test-'));
+  t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));
+  const data: InvoiceData = {
+    date: '02.12.2026', supplier: 'Fast-Food Market', warehouse: 'kitchen', total_written: 5200,
+    items: [{ name: 'Филе кур. грудки охлажденное', qty: 1, unit: 'шт', price: 5200, sum: 5200 }]
+  };
+  const previous = config.iiko.packageRules;
+  t.after(() => { config.iiko.packageRules = previous; });
+  config.iiko.packageRules = [{
+    supplier: 'Fast Food Market', item: data.items[0].name, product: '|Т| Куриное филе',
+    sourceUnit: 'шт', unitsPerPackage: 10, targetUnit: 'кг'
+  }];
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'chicken-fillet', name: '|Т| Куриное филе', unit: 'кг' }] });
+  Object.assign(iiko, { getSuppliers: async () => [{ id: 'fast-food', name: 'Fast Food Market' }, { id: 'other', name: 'Другой поставщик' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer(data), photosDir });
+
+  const invoice = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('original') });
+  const { qty, unit, price, sum, iiko_product_id: productId } = invoice.data.items[0];
+  assert.deepEqual({ qty, unit, price, sum, productId }, { qty: 10, unit: 'кг', price: 520, sum: 5200, productId: 'chicken-fillet' });
+  assert.match(workflow.getInvoiceCard(invoice.invoiceId)?.cardText || '', /1 шт × 10 кг = 10 кг/);
+  const source = db.prepare('SELECT recognition_source FROM invoices WHERE id = ?').get(invoice.invoiceId);
+  assert.equal(JSON.parse(String(source?.recognition_source)).items[0].qty, 1);
+  assert.equal((await workflow.confirmAndSync(invoice.invoiceId, invoice.version)).success, true);
+  assert.equal(iiko.drafts[0].lines[0].productId, 'chicken-fillet');
+  assert.equal(iiko.drafts[0].lines[0].qty, 10);
+  assert.equal(iiko.drafts[0].lines[0].price, 520);
+  assert.equal(iiko.drafts[0].lines[0].sum, 5200);
+
+  const other = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer({ ...data, supplier: 'Другой поставщик' }), photosDir });
+  const otherInvoice = await other.processPhotoInvoice({ photoBuffer: Buffer.from('other invoice') });
+  assert.equal(otherInvoice.data.items[0].qty, 1);
+  assert.equal(otherInvoice.data.items[0].unit, 'шт');
+
+  const uncertain = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer({ ...data, items: [
+    { ...data.items[0], ocr_uncertain_fields: ['qty'] }
+  ] }), photosDir });
+  const unclearInvoice = await uncertain.processPhotoInvoice({ photoBuffer: Buffer.from('uncertain invoice') });
+  assert.equal(unclearInvoice.data.items[0].package_conversion, undefined);
 });
 
 test('the legacy filename fallback cannot attach an archived photo to a voice invoice', t => {

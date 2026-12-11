@@ -147,6 +147,16 @@ export function getDatabase(customPath?: string): DatabaseSync {
       updated_at TEXT DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS supplier_item_rules (
+      supplier TEXT NOT NULL,
+      item TEXT NOT NULL,
+      source_unit TEXT NOT NULL,
+      product_id TEXT NOT NULL,
+      units_per_package REAL,
+      target_unit TEXT,
+      PRIMARY KEY (supplier, item, source_unit)
+    );
+
     -- Active editing sessions to survive server/process restarts
     CREATE TABLE IF NOT EXISTS bot_edit_sessions (
       user_id INTEGER PRIMARY KEY,

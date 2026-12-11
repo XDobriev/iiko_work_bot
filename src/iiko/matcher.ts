@@ -1,4 +1,3 @@
-import { normalizeName } from '../db/invoices.repo.js';
 import { isLocalStandInId } from './stand-in-ids.js';
 
 export interface CatalogProduct {
@@ -187,6 +186,17 @@ export class ProductCatalogMatcher {
     return this.resolveProduct(mapping.iikoProductName, mapping.iikoProductId);
   }
 
+  private findExactMatch(normQuery: string): CatalogProduct | undefined {
+    const exact = this.byName.get(normQuery);
+    if (exact) return exact;
+
+    // Supplier invoices may describe the cut in more detail than the stock catalog.
+    if (/^филе (?:кур|куриной) грудки(?: охл(?:ажденное)?)?$/.test(normQuery)) {
+      return findUniqueIikoName(this.products, 'Куриное филе');
+    }
+    return undefined;
+  }
+
   getAllProducts(): CatalogProduct[] {
     return [...this.products];
   }
@@ -293,7 +303,7 @@ export class ProductCatalogMatcher {
     }
 
     // 2. Exact normalized match
-    const exactMatch = this.byName.get(normQuery);
+    const exactMatch = this.findExactMatch(normQuery);
     if (exactMatch) {
       const unitCheck = checkUnitMismatch(rawUnit, exactMatch.unit);
       return {
@@ -370,7 +380,7 @@ export class ProductCatalogMatcher {
     }
 
     // 2. Exact match (prefer GOODS via byName index)
-    const exact = this.byName.get(normQuery);
+    const exact = this.findExactMatch(normQuery);
     if (exact && !seenIds.has(exact.id)) {
       suggestions.push({ product: exact, score: 1.0 });
       seenIds.add(exact.id);

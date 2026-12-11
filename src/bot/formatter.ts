@@ -1,7 +1,8 @@
 import { InvoiceData, InvoiceItem, HistoricalComparison } from '../types/index.js';
 import { DailyStats } from '../db/invoices.repo.js';
+import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
-import { lineSum } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, lineSum } from '../workflow/invoice-rules.js';
 
 const tableAmount = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 2 });
 const tableQuantity = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 6 });
@@ -118,6 +119,30 @@ export function formatInvoiceMessage(
   const review = [...ocrHeader, ...ocrRows.slice(0, 6)];
   if (ocrRows.length > 6) review.push(`ещё позиций: ${ocrRows.length - 6}`);
   if (review.length) lines.push(`⚠️ <b>Сверка с фото</b>\n${escapeHtml(review.join(' · '))}\n`);
+
+  if (data.items.length) {
+    const catalogRows = data.items.flatMap((item, index) => {
+      const name = item.iiko_product_name?.trim();
+      if (!name || !item.iiko_product_id || isLocalStandInId(item.iiko_product_id)) return [];
+      return [`№${index + 1} — ${escapeHtml(name)}`];
+    });
+    const catalogSummary = catalogRows.slice(0, 5);
+    if (catalogRows.length > 5) catalogSummary.push(`Ещё сопоставлено: ${catalogRows.length - 5}`);
+    const unmatchedCount = data.items.length - catalogRows.length;
+    if (unmatchedCount) catalogSummary.push(`⚠️ Позиций без привязки: ${unmatchedCount}`);
+    lines.push(`<b>Номенклатура iiko</b>\n${catalogSummary.join('\n')}\n`);
+  }
+
+  const packageRows = data.items.flatMap((item, index) => {
+    const p = currentPackageConversion(item, data.supplier);
+    if (!p) return [];
+    return [`№${index + 1} — ${tableQuantity.format(p.sourceQty)} ${escapeHtml(p.sourceUnit)} × ${tableQuantity.format(p.unitsPerPackage)} ${p.targetUnit} = ${tableQuantity.format(item.qty)} ${p.targetUnit}`];
+  });
+  if (packageRows.length) {
+    const shown = packageRows.slice(0, 5);
+    if (packageRows.length > 5) shown.push(`Ещё пересчитано: ${packageRows.length - 5}`);
+    lines.push(`<b>Фасовка поставщика</b>\n${shown.join('\n')}\n`);
+  }
 
   // Duplicate warning
   if (comparison.isDuplicate) {

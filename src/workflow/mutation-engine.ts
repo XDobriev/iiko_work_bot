@@ -1,4 +1,4 @@
-import { CommitEditOutcome, InvoicesRepository, ProductMappingInput } from '../db/invoices.repo.js';
+import { CommitEditOutcome, InvoicesRepository, ProductMappingInput, SupplierRuleChange, invoiceVersion } from '../db/invoices.repo.js';
 import type { InvoiceRecognizer } from '../gemini/recognizer.js';
 import {
   InvoiceData,
@@ -14,6 +14,7 @@ import {
   invoiceTotal,
   normalizeInvoiceData,
   removeItemAt,
+  removePreviousSupplierRules,
   toggleInvoiceWarehouse
 } from './invoice-rules.js';
 
@@ -64,7 +65,7 @@ export interface MutationEngineDeps {
  * message), or a rejection that leaves the invoice untouched.
  */
 type EditDecision<Extra = object> =
-  | ({ ok: true; next: InvoiceData; message: string; mappings?: ProductMappingInput[] } & Extra)
+  | ({ ok: true; next: InvoiceData; message: string; mappings?: ProductMappingInput[]; supplierRule?: SupplierRuleChange } & Extra)
   | { ok: false; message: string };
 
 type Committed<Extra = object> = {
@@ -108,6 +109,13 @@ export class InvoiceMutationEngine {
    */
   public applyData(invoiceId: number, data: InvoiceData, mappings: ProductMappingInput[] = []): EditInvoiceResult {
     return this.commitSync(invoiceId, () => ({ ok: true, next: data, mappings, message: 'Накладная успешно обновлена' }));
+  }
+
+  public applyCatalogEdit(invoiceId: number, version: string, data: InvoiceData, message: string, supplierRule?: SupplierRuleChange): EditInvoiceResult {
+    const current = this.loadEditable(invoiceId);
+    if ('success' in current) return current;
+    if (invoiceVersion(current.invoice.raw_json) !== version) return { success: false, message: BLOCK_MESSAGES.stale };
+    return this.persist(invoiceId, current, { ok: true, next: data, message, supplierRule });
   }
 
   public applyHouseholdData(
@@ -238,14 +246,15 @@ export class InvoiceMutationEngine {
     // A long AI call may have overlapped with a sync that started meanwhile.
     if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
 
-    const { ok: _ok, next, message, mappings, ...extra } = decision;
-    const normalized = normalizeInvoiceData(next);
+    const { ok: _ok, next, message, mappings, supplierRule, ...extra } = decision;
+    const normalized = normalizeInvoiceData(removePreviousSupplierRules(next, current.data.supplier));
     if (!Number.isFinite(invoiceTotal(normalized))) {
       return { success: false, message: 'Сумма позиций слишком велика. Проверьте количество и цены.' };
     }
 
     // A repeated or no-op save must not grow the undo stack or rewrite the invoice.
-    if (!hasInvoiceChanged(current.data, normalized)) {
+    const unchanged = !hasInvoiceChanged(current.data, normalized);
+    if (unchanged && !supplierRule) {
       for (const m of mappings || []) {
         this.deps.repo.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
       }
@@ -253,8 +262,10 @@ export class InvoiceMutationEngine {
     }
 
     // Optimistic check: a concurrent edit during a long AI call must not be overwritten.
-    const outcome = this.deps.repo.commitEdit(invoiceId, current.data, normalized, {
+    const outcome = this.deps.repo.commitEdit(invoiceId, current.data, unchanged ? current.data : normalized, {
       mappings,
+      supplierRule,
+      unchanged,
       expectedRawJson: current.invoice.raw_json ?? null
     });
     return this.finish(invoiceId, outcome, message, extra as unknown as Extra, current);

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { createBot } from '../src/bot/bot.js';
 import { config } from '../src/config.js';
 import { getDatabase } from '../src/db/database.js';
@@ -9,6 +10,7 @@ import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { GeminiInvoiceRecognizer, type InvoiceRecognizer } from '../src/gemini/recognizer.js';
 import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
+import type { InvoiceData } from '../src/types/index.js';
 
 const user = { id: 123, is_bot: false, first_name: 'Сотрудник' };
 const privateChat = { id: user.id, type: 'private' as const, first_name: user.first_name };
@@ -37,6 +39,73 @@ function gate() {
   const promise = new Promise<void>(resolve => { release = resolve; });
   return { promise, release };
 }
+
+test('Telegram selects a catalog item, remembers a supplier package and forgets the factor independently', async t => {
+  const { bot, repo, workflow, iiko } = setup();
+  const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
+  const chat = { ...privateChat, id: from.id };
+  const photosDir = mkdtempSync(join(tmpdir(), 'iiko-telegram-packing-'));
+  t.after(() => rmSync(photosDir, { recursive: true, force: true }));
+  const data: InvoiceData = {
+    date: '02.12.2026', supplier: 'Fast Food Market', warehouse: 'kitchen', total_written: 5200,
+    items: [{ name: 'Филе кур. грудки охлажденное', qty: 1, unit: 'шт', price: 5200, sum: 5200 }]
+  };
+  const { invoiceId } = repo.saveInvoice(data, { userId: from.id, chatId: chat.id, cardMessageId: 50, recognitionSource: data });
+  t.mock.method(iiko, 'getProducts', async () => [
+    { id: 'chicken-fillet', name: '|Т| Куриное филе', unit: 'кг' },
+    { id: 'fish-fillet', name: '|Т| Тунец филе', unit: 'кг' }
+  ]);
+  Object.assign(iiko, { getSuppliers: async () => [{ id: 'fast-food', name: data.supplier }] });
+
+  const messages: Array<{ text: string; reply_markup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } }> = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'sendMessage') messages.push(payload as typeof messages[number]);
+    return { ok: true, result: { message_id: 50 + messages.length } } as any;
+  });
+  const original = { message_id: 50, date: 0, from: botInfo, chat, text: `Накладная #${invoiceId}` };
+  const send = async (text: string, update: number) => bot.handleUpdate({
+    update_id: update, message: { message_id: 200 + update, from, date: 0, chat, text, reply_to_message: original }
+  });
+  const choose = async (data: string, messageId: number, update: number) => bot.handleUpdate({
+    update_id: update, callback_query: { id: `choice-${update}`, from, chat_instance: 'test', data,
+      message: { ...original, message_id: messageId } }
+  });
+
+  await send('запомнить товар 1: куриное филе', 1);
+  const staleChoice = messages.at(-1)?.reply_markup?.inline_keyboard[0][0];
+  assert.match(staleChoice?.text || '', /Куриное филе \(кг\)/);
+  const staleMessageId = 50 + messages.length;
+  assert.equal(workflow.applyTextEdit(invoiceId, 'дата: 03.12.2026').success, true);
+  await choose(staleChoice!.callback_data, staleMessageId, 2);
+  assert.match(messages.at(-1)?.text || '', /изменилась/i);
+  assert.equal(repo.getInvoiceData(invoiceId)?.items[0].iiko_product_id, undefined);
+
+  await send('запомнить товар 1: куриное филе', 3);
+  const choice = messages.at(-1)!.reply_markup!.inline_keyboard[0][0];
+  await choose(choice.callback_data, 50 + messages.length, 4);
+  await send('запомнить фасовку 1: 1 коробка = 10 кг', 5);
+  const saved = repo.getInvoiceData(invoiceId)?.items[0];
+  assert.deepEqual([saved?.iiko_product_id, saved?.qty, saved?.unit, saved?.price, saved?.sum],
+    ['chicken-fillet', 10, 'кг', 520, 5200]);
+  await send('память 1', 6);
+  assert.match(messages.at(-1)?.text || '', /1 шт = 10 кг/);
+  assert.deepEqual(iiko.drafts, []);
+
+  const newPhoto = new InvoiceWorkflow({ repo, iiko, photosDir, recognizer: {
+    recognize: async () => structuredClone(data)
+  } as InvoiceRecognizer });
+  const next = await newPhoto.processPhotoInvoice({ photoBuffer: Buffer.from('new invoice') });
+  assert.equal(next.data.items[0].qty, 10);
+  const changedSupplier = newPhoto.applyTextEdit(next.invoiceId, 'поставщик: Другой');
+  assert.deepEqual([changedSupplier.data?.items[0].qty, changedSupplier.data?.items[0].unit, changedSupplier.data?.items[0].iiko_product_id],
+    [1, 'шт', undefined]);
+  const synced = await newPhoto.processPhotoInvoice({ photoBuffer: Buffer.from('synced invoice') });
+  assert.equal((await newPhoto.confirmAndSync(synced.invoiceId, synced.version)).success, true);
+  assert.equal(repo.findProductMapping(data.items[0].name), null);
+  await send('забыть фасовку 1', 7);
+  const after = await newPhoto.processPhotoInvoice({ photoBuffer: Buffer.from('another invoice') });
+  assert.deepEqual([after.data.items[0].iiko_product_id, after.data.items[0].qty], ['chicken-fillet', 1]);
+});
 
 test('Telegram lets staff reopen a saved invoice after delivery fails', async t => {
   const { bot, repo, invoiceId } = setup();
