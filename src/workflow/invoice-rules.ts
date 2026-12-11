@@ -32,6 +32,12 @@ export function currentPackageConversion(item: InvoiceItem, supplier: string) {
   return qty === item.qty ? conversion : undefined;
 }
 
+export function currentPackageSuggestion(item: InvoiceItem, supplier: string) {
+  const suggestion = item.package_suggestion;
+  return suggestion && suggestion.supplier === supplier && suggestion.productId === item.iiko_product_id
+    && suggestion.sourceUnit === item.unit && suggestion.sourceQty === item.qty ? suggestion : undefined;
+}
+
 /** Restore document quantities when the draft is switched to a different supplier. */
 export function removePreviousSupplierRules(data: InvoiceData, previousSupplier: string): InvoiceData {
   if (normalizeIikoName(data.supplier) === normalizeIikoName(previousSupplier)) return data;
@@ -59,7 +65,8 @@ export function normalizeInvoiceData(data: InvoiceData): InvoiceData {
       sum: roundMoney(qty * price),
       warehouse: item.warehouse || classifyItemWarehouse(item.name, undefined, fallbackWh),
       unit: item.unit || 'шт',
-      package_conversion: currentPackageConversion(item, data.supplier)
+      package_conversion: currentPackageConversion(item, data.supplier),
+      package_suggestion: currentPackageSuggestion(item, data.supplier)
     };
   });
 

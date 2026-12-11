@@ -164,6 +164,59 @@ test('a configured supplier package converts the matched photo line without chan
   assert.equal(unclearInvoice.data.items[0].package_conversion, undefined);
 });
 
+test('approved photo corrections teach supplier packaging without a remember command', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-learning-test-'));
+  t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));
+  const supplier = 'Fast Food Market';
+  const name = 'Филе кур. грудки охлажденное';
+  const source: InvoiceData = {
+    date: '04.12.2026', supplier, warehouse: 'kitchen', total_written: 5200,
+    items: [{ name, qty: 1, unit: 'шт', price: 5200, sum: 5200 }]
+  };
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'chicken-fillet', name: '|Т| Куриное филе', unit: 'кг' }] });
+  Object.assign(iiko, { getSuppliers: async () => [{ id: 'ffm', name: supplier }, { id: 'other', name: 'Другой поставщик' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer(source), photosDir });
+
+  function record(date: string, factor: number, status: 'pending' | 'synced' = 'synced', saveConversion = false) {
+    const data: InvoiceData = { ...source, date, items: [{
+      name, qty: factor, unit: 'кг', price: 5200 / factor, sum: 5200, iiko_product_id: 'chicken-fillet',
+      ...(saveConversion ? { package_conversion: { supplier, productId: 'chicken-fillet', sourceQty: 1,
+        sourceUnit: 'шт', unitsPerPackage: factor, targetUnit: 'кг' as const } } : {})
+    }] };
+    const { invoiceId } = repo.saveInvoice(data, { recognitionSource: { ...source, date } });
+    if (status === 'synced') repo.updateInvoiceStatus(invoiceId, 'synced', String(100 + invoiceId));
+  }
+
+  record('01.12.2026', 10);
+  record('01.12.2026', 10); // Repeated copy on the same date does not raise confidence.
+  record('02.12.2026', 20, 'pending');
+  record('02.12.2026', 10, 'synced', true); // A result the bot filled in is not new evidence.
+  const suggestion = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('one independent example') });
+  assert.equal(suggestion.data.items[0].iiko_product_id, 'chicken-fillet');
+  assert.equal(suggestion.data.items[0].qty, 1);
+  assert.equal(suggestion.data.items[0].package_suggestion?.unitsPerPackage, 10);
+  assert.match(workflow.getInvoiceCard(suggestion.invoiceId)?.cardText || '', /фасовка 1: 10 кг/);
+
+  record('03.12.2026', 10);
+  const filled = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('two independent dates') });
+  assert.deepEqual([filled.data.items[0].qty, filled.data.items[0].unit, filled.data.items[0].price], [10, 'кг', 520]);
+  const other = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer({ ...source, supplier: 'Другой поставщик' }), photosDir });
+  assert.equal((await other.processPhotoInvoice({ photoBuffer: Buffer.from('different supplier') })).data.items[0].qty, 1);
+
+  record('05.12.2026', 8);
+  const conflict = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('conflicting confirmed weight') });
+  assert.equal(conflict.data.items[0].qty, 1);
+  assert.equal(conflict.data.items[0].package_suggestion, undefined);
+  const reset = await workflow.editCatalogLine(filled.invoiceId, 0, filled.version!, { forget: true });
+  assert.equal(reset.success, true);
+  const after = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('after reset') });
+  assert.equal(after.data.items[0].qty, 1);
+  assert.equal(after.data.items[0].package_suggestion, undefined);
+});
+
 test('the legacy filename fallback cannot attach an archived photo to a voice invoice', t => {
   const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-archive-test-'));
   t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));

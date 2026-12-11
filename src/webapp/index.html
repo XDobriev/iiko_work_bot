@@ -1560,6 +1560,10 @@
         const pack = item.package_conversion;
         const packageNote = pack && pack.productId === item.iiko_product_id && pack.targetUnit === item.unit && pack.supplier === invoiceData.supplier
           ? `Фасовка поставщика · ${pack.sourceQty} ${pack.sourceUnit} × ${pack.unitsPerPackage} ${pack.targetUnit} за упаковку` : '';
+        const suggestedPack = item.package_suggestion;
+        const packageHint = suggestedPack && suggestedPack.productId === item.iiko_product_id && suggestedPack.supplier === invoiceData.supplier
+          && suggestedPack.sourceQty === qtyVal && suggestedPack.sourceUnit === item.unit
+          ? `По одной подтверждённой накладной · 1 ${suggestedPack.sourceUnit} = ${suggestedPack.unitsPerPackage} ${suggestedPack.targetUnit}. Проверьте вес упаковки.` : '';
 
       const units = ['кг', 'шт', 'л', 'мл', 'г', 'уп', 'бан', 'бут', 'порц'];
       const currentUnit = item.unit || 'шт';
@@ -1609,6 +1613,7 @@
           </div>
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
           ${packageNote ? `<p class="ocr-review-note">${escapeHtml(packageNote)}</p>` : ''}
+          ${packageHint ? `<p class="ocr-review-note">${escapeHtml(packageHint)}</p>` : ''}
           ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly ? 'hidden' : ''}>
             <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
           </label>` : ''}

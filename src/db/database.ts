@@ -157,6 +157,15 @@ export function getDatabase(customPath?: string): DatabaseSync {
       PRIMARY KEY (supplier, item, source_unit)
     );
 
+    CREATE TABLE IF NOT EXISTS supplier_learning_resets (
+      supplier TEXT NOT NULL,
+      item TEXT NOT NULL,
+      source_unit TEXT NOT NULL,
+      product_through INTEGER NOT NULL DEFAULT 0,
+      package_through INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (supplier, item, source_unit)
+    );
+
     -- Active editing sessions to survive server/process restarts
     CREATE TABLE IF NOT EXISTS bot_edit_sessions (
       user_id INTEGER PRIMARY KEY,

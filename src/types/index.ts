@@ -15,7 +15,8 @@ export const PackageConversionSchema = z.object({
   sourceQty: z.number().int().positive(),
   sourceUnit: z.string(),
   unitsPerPackage: z.number().finite().positive(),
-  targetUnit: z.enum(['кг', 'г', 'л', 'мл'])
+  targetUnit: z.enum(['кг', 'г', 'л', 'мл']),
+  manual: z.boolean().optional()
 }).optional().catch(undefined);
 
 export const InvoiceItemSchema = z.object({
@@ -45,6 +46,7 @@ export const InvoiceItemSchema = z.object({
   iiko_mapping_scope: z.enum(['invoice', 'supplier']).optional().catch(undefined),
   iikoMapping: z.string().optional(),
   package_conversion: PackageConversionSchema,
+  package_suggestion: PackageConversionSchema,
   ocr_uncertain_fields: OcrItemFields
 });
 

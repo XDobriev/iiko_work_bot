@@ -55,6 +55,7 @@ export interface SupplierItemRule extends SupplierItemKey {
 }
 
 export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean };
+export type ConfirmedSupplierPhoto = { id: number; date: string; source: string; approved: string };
 
 type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review' | 'partially_synced';
 
@@ -98,9 +99,9 @@ export interface SaveInvoiceMeta {
   recognitionSource?: RecognitionSource;
 }
 
-export interface RecognitionSource extends Partial<Pick<InvoiceData, 'date' | 'warehouse' | 'total_written'>> {
+export interface RecognitionSource extends Partial<Pick<InvoiceData, 'date' | 'warehouse' | 'total_written' | 'ocr_uncertain_fields'>> {
   supplier: InvoiceData['supplier'];
-  items: Array<Pick<InvoiceItem, 'name' | 'unit' | 'qty' | 'price'> & Partial<Pick<InvoiceItem, 'sum' | 'warehouse'>>>;
+  items: Array<Pick<InvoiceItem, 'name' | 'unit' | 'qty' | 'price'> & Partial<Pick<InvoiceItem, 'sum' | 'warehouse' | 'ocr_uncertain_fields'>>>;
 }
 
 export interface RecognitionCorrection {
@@ -232,6 +233,9 @@ export class InvoicesRepository {
         } : {}),
         ...(rawItems[index]?.package_conversion ? {
           package_conversion: PackageConversionSchema.parse(rawItems[index].package_conversion)
+        } : {}),
+        ...(rawItems[index]?.package_suggestion ? {
+          package_suggestion: PackageConversionSchema.parse(rawItems[index].package_suggestion)
         } : {}),
         ...(rawItems[index]?.ocr_uncertain_fields ? {
           ocr_uncertain_fields: OcrItemFields.parse(rawItems[index].ocr_uncertain_fields)
@@ -968,6 +972,14 @@ export class InvoicesRepository {
         ? 'UPDATE supplier_item_rules SET units_per_package = NULL, target_unit = NULL WHERE supplier = ? AND item = ? AND source_unit = ?'
         : 'DELETE FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?';
       this.db.prepare(statement).run(...params);
+      const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
+      this.db.prepare(`
+        INSERT INTO supplier_learning_resets (supplier, item, source_unit, product_through, package_through)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
+          product_through = MAX(product_through, excluded.product_through),
+          package_through = MAX(package_through, excluded.package_through)
+      `).run(...params, change.packageOnly ? 0 : id, id);
       return;
     }
     const { productId, unitsPerPackage, targetUnit } = change.save;
@@ -988,6 +1000,25 @@ export class InvoicesRepository {
       const source = JSON.parse(row.recognition_source) as RecognitionSource;
       return Array.isArray(source?.items) ? source : undefined;
     } catch { return undefined; }
+  }
+
+  getSupplierLearningReset(key: SupplierItemKey): { productThrough: number; packageThrough: number } | undefined {
+    return this.db.prepare(`
+      SELECT product_through AS productThrough, package_through AS packageThrough
+      FROM supplier_learning_resets WHERE supplier = ? AND item = ? AND source_unit = ?
+    `).get(normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)) as
+      { productThrough: number; packageThrough: number } | undefined;
+  }
+
+  getConfirmedSupplierPhotos(supplier: string, restaurantId = 'beyni') {
+    return this.db.prepare(`
+      SELECT id, date, recognition_source AS source, raw_json AS approved FROM invoices
+      WHERE supplier = ? AND restaurant_id = ? AND status = 'synced'
+        AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
+        AND trim(iiko_document_id) <> '' AND iiko_document_id NOT LIKE '%MOCK-%'
+        AND iiko_document_id NOT LIKE '% (Хоз склад:%'
+      ORDER BY id DESC
+    `).iterate(supplier, restaurantId) as IterableIterator<ConfirmedSupplierPhoto>;
   }
 
   // --- Memory Context & Analytics ---

@@ -2,7 +2,7 @@ import { InvoiceData, InvoiceItem, HistoricalComparison } from '../types/index.j
 import { DailyStats } from '../db/invoices.repo.js';
 import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
-import { currentPackageConversion, lineSum } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, currentPackageSuggestion, lineSum } from '../workflow/invoice-rules.js';
 
 const tableAmount = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 2 });
 const tableQuantity = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 6 });
@@ -142,6 +142,17 @@ export function formatInvoiceMessage(
     const shown = packageRows.slice(0, 5);
     if (packageRows.length > 5) shown.push(`Ещё пересчитано: ${packageRows.length - 5}`);
     lines.push(`<b>Фасовка поставщика</b>\n${shown.join('\n')}\n`);
+  }
+  const suggestedPacks = data.items.flatMap((item, index) => {
+    const pack = currentPackageSuggestion(item, data.supplier);
+    if (!pack) return [];
+    const amount = tableQuantity.format(pack.unitsPerPackage);
+    return [`№${index + 1} — 1 ${escapeHtml(pack.sourceUnit)} = ${amount} ${pack.targetUnit}. Применить в чате: <code>фасовка ${index + 1}: ${amount} ${pack.targetUnit}</code>`];
+  });
+  if (suggestedPacks.length) {
+    const shown = suggestedPacks.slice(0, 5);
+    if (suggestedPacks.length > 5) shown.push(`Ещё предложений: ${suggestedPacks.length - 5}`);
+    lines.push(`<b>Фасовка по одной подтверждённой накладной</b>\n${shown.join('\n')}\n`);
   }
 
   // Duplicate warning

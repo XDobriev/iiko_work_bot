@@ -20,6 +20,7 @@ import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from 
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
 import { HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
 import { currentPackageConversion, lineSum, roundMoney } from './invoice-rules.js';
+import { collectSupplierObservations, learnedSupplierRule } from './supplier-learning.js';
 import {
   InvoicePresentationAdapter,
   TelegramPresentationAdapter
@@ -174,7 +175,9 @@ export class InvoiceWorkflow {
       supplier: data.supplier,
       warehouse: data.warehouse,
       total_written: data.total_written,
-      items: data.items.map(({ name, qty, price, unit, sum, warehouse }) => ({ name, qty, price, unit, sum, warehouse }))
+      ocr_uncertain_fields: data.ocr_uncertain_fields,
+      items: data.items.map(({ name, qty, price, unit, sum, warehouse, ocr_uncertain_fields }) =>
+        ({ name, qty, price, unit, sum, warehouse, ocr_uncertain_fields }))
     };
     applyCaptionOverrides(data, parseCaptionOverrides(input.caption));
 
@@ -242,7 +245,10 @@ export class InvoiceWorkflow {
     data: InvoiceData,
     meta: SaveInvoiceMeta
   ): Promise<{ invoiceId: number; comparison: HistoricalComparison }> {
-    for (const item of data.items) delete item.package_conversion;
+    for (const item of data.items) {
+      delete item.package_conversion;
+      delete item.package_suggestion;
+    }
     await this.prefillCatalogMatches(data, Boolean(meta.recognitionSource));
     const comparison = this.repo.compareWithHistory(data);
     const { invoiceId } = this.repo.saveInvoice(data, { ...meta, modelUsed: data.model_used });
@@ -267,23 +273,37 @@ export class InvoiceWorkflow {
       const knowsSupplier = isPhoto && supplier && !data.ocr_uncertain_fields?.some(field => field === 'supplier' || field === 'items');
       const rules = knowsSupplier
         ? config.iiko.packageRules.filter(rule => normalizeIikoName(rule.supplier) === normalizeIikoName(supplier.name)) : [];
+      let history: ReturnType<typeof collectSupplierObservations> | undefined;
       for (const item of data.items) {
         const key = { supplier: data.supplier, item: item.name, sourceUnit: item.unit || '' };
-        const remembered = knowsSupplier && !item.ocr_uncertain_fields?.includes('name') && this.repo.findSupplierRule(key);
-        if (remembered) {
-          const product = products.find(entry => entry.id === remembered.productId && !entry.isDeleted);
+        const canLearn = knowsSupplier && !item.ocr_uncertain_fields?.includes('name');
+        const remembered = canLearn ? this.repo.findSupplierRule(key) : undefined;
+        if (!remembered && rules.length && this.applyPackageRule(data.supplier, item, products, rules)) continue;
+        const learned = canLearn && !remembered?.unitsPerPackage
+          ? learnedSupplierRule(key, history ??= collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(key.supplier)), this.repo.getSupplierLearningReset(key))
+          : undefined;
+        const selected = remembered ?? learned;
+        if (selected) {
+          const product = products.find(entry => entry.id === selected.productId && !entry.isDeleted);
           if (product) {
             item.iiko_product_name = product.name;
             item.iiko_product_id = product.id;
             item.iiko_mapping_scope = 'supplier';
-            if (item.unit && remembered.unitsPerPackage && remembered.targetUnit && !item.ocr_uncertain_fields?.length
+            const packing = remembered?.unitsPerPackage ? remembered : learned?.productId === product.id ? learned : undefined;
+            if (item.unit && packing?.unitsPerPackage && packing.targetUnit && !item.ocr_uncertain_fields?.length
               && getUnitCategory(item.unit) === 'piece' && roundMoney(item.qty * item.price) === lineSum(item)) {
-              this.convertPackageLine(data.supplier, item, product, item.qty, item.unit, remembered.unitsPerPackage, remembered.targetUnit);
+              if (!remembered?.unitsPerPackage && learned?.confirmationDates === 1) {
+                const preview = { ...item };
+                if (this.convertPackageLine(data.supplier, preview, product, item.qty, item.unit, packing.unitsPerPackage, packing.targetUnit)) {
+                  item.package_suggestion = preview.package_conversion;
+                }
+              } else {
+                this.convertPackageLine(data.supplier, item, product, item.qty, item.unit, packing.unitsPerPackage, packing.targetUnit);
+              }
             }
           }
           continue;
         }
-        if (rules.length && this.applyPackageRule(data.supplier, item, products, rules)) continue;
         if (item.iiko_product_name && !isLocalStandInId(item.iiko_product_id)) continue;
         const analysis = matcher.analyzeItem(item.name, item.unit, undefined, false);
         if (analysis.status === 'matched' && analysis.match) {
@@ -364,11 +384,16 @@ export class InvoiceWorkflow {
     const item = domain?.data.items[index];
     if (!domain || !item || invoiceVersion(domain.invoice.raw_json) !== version) return 'Откройте свежую карточку и выберите строку заново.';
     const { key } = this.supplierLine(invoiceId, domain.data, item);
-    const rule = this.repo.findSupplierRule(key);
-    if (!rule) return `Для строки №${index + 1} нет правила, запомненного в чате.`;
+    const stored = this.repo.findSupplierRule(key);
+    const learned = learnedSupplierRule(key, collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(key.supplier)), this.repo.getSupplierLearningReset(key));
+    const rule = stored ?? learned;
+    if (!rule) return `Для строки №${index + 1} пока нет правила.`;
     const product = (await this.iikoSync.getProducts()).find(entry => entry.id === rule.productId && !entry.isDeleted);
     const name = product?.name || 'Товар сейчас не найден в каталоге iiko';
-    const packing = rule.unitsPerPackage && rule.targetUnit ? `\nФасовка: 1 ${key.sourceUnit} = ${rule.unitsPerPackage} ${rule.targetUnit}.` : '';
+    const pack = stored?.unitsPerPackage ? stored : learned?.productId === rule.productId ? learned : undefined;
+    const evidence = !stored?.unitsPerPackage && learned?.confirmationDates
+      ? ` Проверено дат: ${learned.confirmationDates}.` : '';
+    const packing = pack?.unitsPerPackage && pack.targetUnit ? `\nФасовка: 1 ${key.sourceUnit} = ${pack.unitsPerPackage} ${pack.targetUnit}.${evidence}` : '';
     return `Поставщик: ${key.supplier}\nСтрока: ${key.item}\nТовар: ${name}${packing}`;
   }
 
@@ -384,7 +409,10 @@ export class InvoiceWorkflow {
     const { key, sourceQty } = this.supplierLine(invoiceId, domain.data, current);
     if ('forget' in edit) {
       const rule = this.repo.findSupplierRule(key);
-      if (!rule || (edit.packageOnly && !rule.unitsPerPackage)) return { success: false, message: 'Для этой строки и поставщика нет такого правила, запомненного в чате.' };
+      const learned = learnedSupplierRule(key, collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(key.supplier)), this.repo.getSupplierLearningReset(key));
+      if ((!rule && !learned) || (edit.packageOnly && !rule?.unitsPerPackage && !learned?.unitsPerPackage)) {
+        return { success: false, message: 'Для этой строки и поставщика нет такого правила.' };
+      }
       const message = edit.packageOnly ? 'Фасовка забыта. Связь с товаром iiko сохранена.' : 'Правило для следующих накладных удалено.';
       return this.mutationEngine.applyCatalogEdit(invoiceId, version, domain.data, message, { forget: key, packageOnly: edit.packageOnly });
     }
@@ -405,6 +433,7 @@ export class InvoiceWorkflow {
       if (!this.convertPackageLine(key.supplier, item, product, sourceQty, key.sourceUnit, edit.unitsPerPackage, edit.targetUnit)) {
         return { success: false, message: 'Пересчёт не выполнен. Проверьте число упаковок, сумму и единицу товара в iiko.' };
       }
+      if (item.package_conversion) item.package_conversion.manual = true;
       Object.assign(remembered, { unitsPerPackage: edit.unitsPerPackage, targetUnit: edit.targetUnit });
       message += ` ${sourceQty} ${key.sourceUnit} × ${edit.unitsPerPackage} ${edit.targetUnit} = ${item.qty} ${item.unit}. Сумма ${item.sum} ₽.`;
     }
