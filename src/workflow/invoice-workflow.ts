@@ -5,7 +5,7 @@ import { InvoicesRepository, ProductMappingInput, SaveInvoiceMeta, invoiceVersio
 import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
 import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
-import { IikoInvoiceSync, isLocalStandInId, NomenclatureItemAnalysis, SyncInvoiceResult } from '../iiko/invoice-sync.js';
+import { formatSplitDocumentLabel, IikoInvoiceSync, isLocalStandInId, NomenclatureItemAnalysis, SyncInvoiceResult } from '../iiko/invoice-sync.js';
 import { CatalogProduct, findUniqueIikoName, ItemMatchAnalysis, ProductCatalogMatcher } from '../iiko/matcher.js';
 import {
   InvoiceData,
@@ -17,7 +17,7 @@ import {
 import { InvoiceMutationEngine } from './mutation-engine.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
-import { HOUSEHOLD_KEYWORD_ROOTS } from './warehouse-classifier.js';
+import { HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
 import {
   InvoicePresentationAdapter,
   TelegramPresentationAdapter
@@ -71,6 +71,8 @@ export interface EditorInvoice {
   invoiceId: number;
   status: InvoiceStatus;
   iikoDocument?: string;
+  iikoKitchenDocument?: string;
+  householdOnly?: boolean;
   data: InvoiceData;
   comparison: HistoricalComparison;
   recentInvoices: ReturnType<InvoicesRepository['getRecentInvoicesWithData']>;
@@ -161,16 +163,25 @@ export class InvoiceWorkflow {
     const data = await this.recognizer.recognize(input.photoBuffer, {
       knownItemsWithUnits: this.repo.getKnownItemsWithUnits(60),
       knownSuppliers: this.repo.getKnownSuppliers(30),
+      recognitionCorrections: this.repo.getRecognitionCorrections(),
       userHint: input.caption?.trim(),
       onProgress: input.onProgress
     });
+    const recognitionSource = {
+      date: data.date,
+      supplier: data.supplier,
+      warehouse: data.warehouse,
+      total_written: data.total_written,
+      items: data.items.map(({ name, qty, price, unit, sum, warehouse }) => ({ name, qty, price, unit, sum, warehouse }))
+    };
     applyCaptionOverrides(data, parseCaptionOverrides(input.caption));
 
     const { invoiceId, comparison } = await this.ingest(data, {
       userId: input.userId,
       chatId: input.chatId,
       messageId: input.messageId,
-      photoFileId: input.photoFileId
+      photoFileId: input.photoFileId,
+      recognitionSource
     });
 
     let localPhotoPath: string | undefined;
@@ -322,8 +333,9 @@ export class InvoiceWorkflow {
           .map(it => ({ rawName: it.name, iikoProductName: it.iiko_product_name!, iikoProductId: it.iiko_product_id }));
 
     // Version check and write run synchronously (no await in between), so nothing can slip in.
-    const currentVersion = this.repo.getInvoiceVersion(invoiceId);
-    if (currentVersion === null) return { success: false, notFound: true, message: 'Накладная не найдена в базе' };
+    const current = this.repo.getInvoice(invoiceId);
+    if (!current) return { success: false, notFound: true, message: 'Накладная не найдена в базе' };
+    const currentVersion = invoiceVersion(current.invoice.raw_json);
     if (typeof body.version === 'string' && body.version !== currentVersion) {
       return {
         success: false,
@@ -332,10 +344,20 @@ export class InvoiceWorkflow {
       };
     }
 
-    const res = this.mutationEngine.applyData(invoiceId, parsed.data, mappings);
-    return res.success
-      ? { ...(res as EditInvoiceResult & { success: true }), version: this.repo.getInvoiceVersion(invoiceId) || '' }
-      : { success: false, message: res.message };
+    const householdOnly = current.invoice.status === 'confirmed' && Boolean(current.invoice.iiko_kitchen_document);
+    if (householdOnly && typeof body.version !== 'string') {
+      return { success: false, stale: true, message: 'Откройте актуальную версию редактора хозсклада.' };
+    }
+    const res = householdOnly
+      ? this.mutationEngine.applyHouseholdData(invoiceId, currentVersion, parsed.data.items, mappings)
+      : this.mutationEngine.applyData(invoiceId, parsed.data, mappings);
+    if (!res.success) return { success: false, message: res.message, ...('stale' in res && res.stale ? { stale: true } : {}) };
+    return {
+      ...res,
+      success: true,
+      data: householdOnly && res.data ? this.householdEditorData(res.data) : res.data,
+      version: 'version' in res && typeof res.version === 'string' ? res.version : this.repo.getInvoiceVersion(invoiceId) || ''
+    };
   }
 
   async editorReferences(
@@ -362,18 +384,28 @@ export class InvoiceWorkflow {
     if (!id) return null;
     const domain = this.repo.getInvoice(id);
     if (!domain) return null;
+    const { invoice, data } = domain;
+    const householdOnly = invoice.status === 'confirmed' && Boolean(invoice.iiko_kitchen_document)
+      && partitionItemsByWarehouse(data.items, data.warehouse).isMixed;
 
     return {
       invoiceId: id,
-      status: domain.invoice.status,
-      iikoDocument: domain.invoice.iiko_document_id || undefined,
-      data: domain.data,
-      comparison: this.repo.compareWithHistory(domain.data, 'beyni', id),
+      status: invoice.status,
+      iikoDocument: invoice.iiko_document_id || undefined,
+      iikoKitchenDocument: invoice.status !== 'synced' ? invoice.iiko_kitchen_document || undefined : undefined,
+      ...(householdOnly ? { householdOnly: true } : {}),
+      data: householdOnly ? this.householdEditorData(data) : data,
+      comparison: this.repo.compareWithHistory(data, 'beyni', id),
       recentInvoices: this.repo.getRecentInvoicesWithData(15),
       householdRoots: HOUSEHOLD_KEYWORD_ROOTS,
       hasPhoto: this.hasPhoto(domain),
       version: invoiceVersion(domain.invoice.raw_json)
     };
+  }
+
+  private householdEditorData(data: InvoiceData): InvoiceData {
+    const { household } = partitionItemsByWarehouse(data.items, data.warehouse);
+    return { ...data, warehouse: 'household', total_written: null, items: household };
   }
 
   async editorView(invoiceId: number | 'latest'): Promise<EditorView | null> {
@@ -399,8 +431,8 @@ export class InvoiceWorkflow {
 
   // --- iiko ------------------------------------------------------------------
 
-  confirmAndSync(invoiceId: number): Promise<SyncInvoiceResult> {
-    return this.iikoSync.sync(invoiceId);
+  confirmAndSync(invoiceId: number, version?: string): Promise<SyncInvoiceResult> {
+    return this.iikoSync.sync(invoiceId, version);
   }
 
   allowIikoRetry(invoiceId: number, token: string): boolean {
@@ -408,7 +440,15 @@ export class InvoiceWorkflow {
   }
 
   confirmIikoDraftFound(invoiceId: number, token: string, documentNumber: string): boolean {
-    return !this.isSyncInProgress(invoiceId) && this.repo.confirmIikoDraftFound(invoiceId, token, documentNumber);
+    if (this.isSyncInProgress(invoiceId)) return false;
+    const domain = this.repo.getInvoice(invoiceId);
+    if (!domain) return false;
+    const kitchen = domain.invoice.iiko_kitchen_document;
+    const isMixed = partitionItemsByWarehouse(domain.data.items, domain.data.warehouse).isMixed;
+    return this.repo.confirmIikoDraftFound(invoiceId, token, documentNumber, {
+      kitchenOnly: isMixed && !kitchen,
+      documentLabel: kitchen ? formatSplitDocumentLabel(kitchen, documentNumber) : undefined
+    });
   }
 
   rejectInvoice(invoiceId: number): { success: boolean; error?: string } {
@@ -422,6 +462,9 @@ export class InvoiceWorkflow {
     }
     if (domain.invoice.status === 'needs_review') {
       return { success: false, error: 'Накладная ждёт проверки в iikoWeb. Отклонение пока недоступно.' };
+    }
+    if (domain.invoice.iiko_kitchen_document) {
+      return { success: false, error: 'Черновик кухни уже создан в iiko. Продолжите отправку хозсклада из карточки.' };
     }
     return { success: this.repo.updateInvoiceStatus(invoiceId, 'rejected') };
   }

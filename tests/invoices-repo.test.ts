@@ -28,13 +28,24 @@ test('upgrading an existing SQLite file keeps invoices and persists review token
     items: [{ name: 'Лук', qty: 1, price: 99, sum: 99 }]
   };
   const { invoiceId } = new InvoicesRepository(oldDb).saveInvoice(invoice);
-  oldDb.exec('UPDATE invoices SET raw_json = NULL');
-  oldDb.exec('DROP INDEX idx_invoices_telegram_input; ALTER TABLE invoices DROP COLUMN iiko_attempt_token');
+  const { invoiceId: partial } = new InvoicesRepository(oldDb).saveInvoice(invoice);
+  oldDb.prepare('UPDATE invoices SET raw_json = NULL WHERE id = ?').run(invoiceId);
+  oldDb.prepare("UPDATE invoices SET status = 'synced', iiko_document_id = ? WHERE id = ?")
+    .run('🍽 Кухня: 0011 (Хоз склад: результат не подтверждён), проверьте №0022', partial);
+  oldDb.exec(`DROP INDEX idx_invoices_telegram_input;
+    ALTER TABLE invoices DROP COLUMN iiko_attempt_token;
+    ALTER TABLE invoices DROP COLUMN iiko_kitchen_document;
+    ALTER TABLE invoices DROP COLUMN recognition_source;`);
   oldDb.close();
 
   const upgraded = getDatabase(dbPath);
   const repo = new InvoicesRepository(upgraded);
   assert.equal(repo.getInvoiceData(invoiceId)?.supplier, 'Ферма');
+  const restoredPartial = repo.getInvoice(partial)?.invoice;
+  assert.equal(restoredPartial?.status, 'needs_review');
+  assert.equal(restoredPartial?.iiko_kitchen_document, '0011');
+  assert.equal(restoredPartial?.iiko_document_id, '0022');
+  assert.ok(restoredPartial?.iiko_attempt_token);
   const token = repo.reserveForIiko(invoiceId, null);
   assert.ok(token);
   upgraded.close();
@@ -43,6 +54,7 @@ test('upgrading an existing SQLite file keeps invoices and persists review token
   try {
     const restored = new InvoicesRepository(reopened);
     assert.equal(restored.getInvoice(invoiceId)?.invoice.iiko_attempt_token, token);
+    assert.equal(restored.getInvoice(partial)?.invoice.iiko_attempt_token, restoredPartial.iiko_attempt_token);
     assert.equal(restored.allowIikoRetry(invoiceId, token), true);
     assert.equal(restored.getInvoice(invoiceId)?.invoice.status, 'pending');
     assert.equal(restored.getInvoiceData(invoiceId)?.items[0].sum, 99);

@@ -7,7 +7,7 @@ import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { InvoiceData } from '../src/types/index.js';
-import type { InvoiceRecognizer } from '../src/gemini/recognizer.js';
+import type { InvoiceRecognizer, RecognizerOptions } from '../src/gemini/recognizer.js';
 import { IikoClient } from '../src/iiko/client.js';
 import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
@@ -15,6 +15,8 @@ const TEST_DB_PATH = './data/test_workflow.db';
 const TEST_PHOTOS_DIR = './data/test_workflow_photos';
 
 class MockRecognizer implements InvoiceRecognizer {
+  readonly photoOptions: RecognizerOptions[] = [];
+
   constructor(private mockData: InvoiceData) {}
 
   async recognizeEdit(): Promise<{ data: InvoiceData; summary: string }> {
@@ -25,7 +27,8 @@ class MockRecognizer implements InvoiceRecognizer {
     throw new Error('not used');
   }
 
-  async recognize(): Promise<InvoiceData> {
+  async recognize(_photo: Buffer, options?: RecognizerOptions): Promise<InvoiceData> {
+    if (options) this.photoOptions.push(options);
     return JSON.parse(JSON.stringify(this.mockData));
   }
 
@@ -33,6 +36,39 @@ class MockRecognizer implements InvoiceRecognizer {
     return JSON.parse(JSON.stringify(this.mockData));
   }
 }
+
+test('only approved photo corrections are offered to Gemini for the next invoice', async t => {
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-recognition-test-'));
+  t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));
+  const data: InvoiceData = {
+    date: '08.12.2026', supplier: 'Зелённая ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Луд репч', unit: 'кг', qty: 2, price: 90, sum: 180 }]
+  };
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук репчатый', unit: 'кг' }] });
+  const first = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer(data), photosDir });
+  const photo = await first.processPhotoInvoice({ photoBuffer: Buffer.from('original') });
+  const edited = first.saveFromEditor(photo.invoiceId, {
+    version: photo.version,
+    data: { ...photo.data, supplier: 'Зелёная ферма', items: [{ ...photo.data.items[0], name: 'Лук репчатый' }] }
+  });
+  assert.equal(edited.success, true);
+  assert.deepEqual(repo.getRecognitionCorrections(), []);
+  assert.deepEqual(repo.getKnownItemsWithUnits(), []);
+  assert.equal((await first.confirmAndSync(photo.invoiceId, edited.version)).success, true);
+
+  const nextRecognizer = new MockRecognizer(data);
+  const next = new InvoiceWorkflow({ repo: new InvoicesRepository(db), iiko, recognizer: nextRecognizer, photosDir });
+  await next.processPhotoInvoice({ photoBuffer: Buffer.from('next invoice') });
+  assert.deepEqual(nextRecognizer.photoOptions[0].knownSuppliers, ['Зелёная ферма']);
+  assert.deepEqual(nextRecognizer.photoOptions[0].knownItemsWithUnits, [{ name: 'Лук репчатый', unit: 'кг' }]);
+  assert.deepEqual(nextRecognizer.photoOptions[0].recognitionCorrections, [
+    { field: 'supplier', recognized: 'Зелённая ферма', approved: 'Зелёная ферма' },
+    { field: 'item', recognized: 'Луд репч · кг', approved: 'Лук репчатый · кг', supplier: 'Зелёная ферма' }
+  ]);
+});
 
 test('photo intake uses canonical iiko suppliers and leaves unverified product names as recognized', async () => {
   const data: InvoiceData = {

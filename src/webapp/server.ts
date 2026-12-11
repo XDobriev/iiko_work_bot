@@ -6,7 +6,9 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
+import { invoiceVersion } from '../db/invoices.repo.js';
 import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
+import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 
 export interface TelegramAuthValidationResult {
   isValid: boolean;
@@ -150,6 +152,7 @@ function resolveHtmlPath(): string | null {
 
 export interface WebAppServerOptions {
   onInvoiceUpdated?: (invoiceId: number, cardText: string, hasPhoto: boolean) => Promise<void> | void;
+  onIikoResult?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['confirmAndSync']>>) => Promise<void> | void;
   downloadInvoicePhoto?: (fileId: string) => Promise<Buffer>;
   botToken?: string;
   requireAuth?: boolean;
@@ -176,6 +179,9 @@ export function createWebAppRequestHandler(
 
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
+    const invoiceConfirmation = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/confirm$/);
+    const allowedIds = options?.allowedUserIds ?? config.telegram.allowedUserIds;
+    let operatorId: number | undefined;
 
     // 1. Health check
     if (pathname === '/health') {
@@ -203,7 +209,7 @@ export function createWebAppRequestHandler(
       const requireAuth = options?.requireAuth ?? false;
       const initData = extractTelegramInitData(req, parsedUrl);
 
-      if (requireAuth || initData) {
+      if (requireAuth || initData || invoiceConfirmation) {
         if (!initData) {
           res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ success: false, message: 'Необходима авторизация Telegram WebApp (отсутствует initData)' }));
@@ -217,16 +223,79 @@ export function createWebAppRequestHandler(
           return;
         }
 
-        const allowedIds = options?.allowedUserIds !== undefined ? options.allowedUserIds : config.telegram.allowedUserIds;
+        operatorId = authResult.user?.id;
         if (allowedIds.length > 0) {
-          const userId = authResult.user?.id;
-          if (!userId || !allowedIds.includes(userId)) {
+          if (!operatorId || !allowedIds.includes(operatorId)) {
             res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ success: false, message: 'Доступ ограничен: пользователь не входит в список разрешенных' }));
             return;
           }
         }
       }
+    }
+
+    if (invoiceConfirmation) {
+      const invoiceId = Number(invoiceConfirmation[1]);
+      const domain = workflow.getInvoiceCard(invoiceId)?.domain;
+      if (!domain) {
+        sendJson(res, 404, { success: false, message: 'Накладная не найдена' });
+        return;
+      }
+      if (!operatorId || (!allowedIds.length && operatorId !== domain.invoice.telegram_user_id
+        && operatorId !== domain.invoice.telegram_chat_id)) {
+        sendJson(res, 403, { success: false, message: 'Подтвердите накладную из своего Telegram-чата с ботом' });
+        return;
+      }
+
+      let payload: { version?: unknown; reviewedItems?: unknown } | null;
+      try {
+        payload = JSON.parse(await readRequestBody(req));
+      } catch (err) {
+        if (!(err instanceof RequestBodyTooLarge) && !(err instanceof SyntaxError)) throw err;
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400,
+          { success: false, message: 'Не удалось прочитать подтверждение накладной' });
+        return;
+      }
+      if (typeof payload?.version !== 'string' || !/^[a-f0-9]{16}$/.test(payload.version)) {
+        sendJson(res, 400, { success: false, message: 'Откройте актуальную версию накладной' });
+        return;
+      }
+      if (payload.version !== invoiceVersion(domain.invoice.raw_json)) {
+        sendJson(res, 409, { success: false, stale: true, message: 'Накладная изменилась. Сверьте её заново.' });
+        return;
+      }
+      const reviewed = payload.reviewedItems;
+      if (!Array.isArray(reviewed) || !reviewed.length || !reviewed.every((item, index) => item === index)) {
+        sendJson(res, 400, { success: false, message: 'Сверьте все позиции накладной перед отправкой' });
+        return;
+      }
+      const kitchenSent = Boolean(domain.invoice.iiko_kitchen_document);
+      // Replays can carry the original full review after the first draft was written.
+      if (kitchenSent && reviewed.length === domain.data.items.length) {
+        if (domain.invoice.status === 'synced') {
+          sendJson(res, 200, { success: false, alreadySynced: true, documentNumber: domain.invoice.iiko_document_id });
+          return;
+        }
+        if (domain.invoice.status === 'needs_review') {
+          sendJson(res, 409, { success: false, requiresReview: true, message: 'Проверьте черновик хозсклада в iikoWeb.' });
+          return;
+        }
+      }
+      const expectedCount = kitchenSent
+        ? partitionItemsByWarehouse(domain.data.items, domain.data.warehouse).household.length
+        : domain.data.items.length;
+      if (reviewed.length !== expectedCount) {
+        sendJson(res, 400, { success: false, message: 'Сверьте все позиции накладной перед отправкой' });
+        return;
+      }
+      const result = await workflow.confirmAndSync(invoiceId, payload.version);
+      try {
+        await options?.onIikoResult?.(invoiceId, result);
+      } catch (err) {
+        console.warn('[WebApp] Не удалось показать результат отправки в Telegram:', err);
+      }
+      sendJson(res, result.success || result.alreadySynced ? 200 : 409, result);
+      return;
     }
 
     // 3. GET /api/invoice/latest and GET /api/invoice/:id — editor view

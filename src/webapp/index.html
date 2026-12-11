@@ -118,6 +118,7 @@
     #photo-status { padding: 2px 14px; }
 
     #supplier-status { margin-bottom: 0; }
+    .ocr-review-note { margin: 8px 0; color: var(--accent-house); font-size: 13px; }
 
     .input-row .form-group { min-width: 0; }
 
@@ -727,7 +728,7 @@
       border-top: 1px solid var(--border-color);
     }
 
-    .btn-save-main {
+    .btn-save-main, .btn-submit-iiko {
       flex: 1;
       background: linear-gradient(135deg, #d4a373 0%, #b88656 100%);
       color: #101012;
@@ -745,11 +746,24 @@
       transition: opacity 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
     }
 
-    .btn-save-main:active {
+    .btn-save-main:active, .btn-submit-iiko:active {
       transform: scale(0.98);
       opacity: 0.92;
       box-shadow: 0 2px 8px rgba(212, 163, 115, 0.15);
     }
+
+    .btn-submit-iiko { width: 100%; }
+    .btn-submit-iiko:disabled { opacity: 0.55; cursor: default; }
+    .item-reviewed:not([hidden]) {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+      min-height: 32px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .item-reviewed input { width: 18px; height: 18px; accent-color: #d4a373; }
 
     /* Toast Notification */
     .toast {
@@ -815,6 +829,7 @@
         <div id="status-badge" class="badge-status">Загрузка…</div>
       </div>
       <p id="iiko-document-status" class="form-label" style="text-transform: none; letter-spacing: normal;" hidden></p>
+      <p class="ocr-review-note" id="ocr-invoice-note" role="status" hidden></p>
 
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
@@ -873,6 +888,10 @@
         <input type="number" id="written-total-input" inputmode="decimal" step="any" oninput="updateWrittenTotal(this.valueAsNumber)" disabled>
       </div>
       <div id="written-check-container"></div>
+      <div id="invoice-review" class="photo-total" hidden>
+        <p id="review-status" class="form-label" role="status"></p>
+        <button type="button" class="btn-submit-iiko" id="send-iiko" onclick="sendReviewedInvoice()" disabled>Создать черновик в iiko</button>
+      </div>
     </div>
     </main>
 
@@ -953,6 +972,9 @@
     let isLoading = false;
     let isReadOnly = true;
     let isDirty = false;
+    let isSending = false;
+    let householdOnly = false;
+    const reviewedItems = new Set();
     let invoiceVersion = null; // sent back on save: the server refuses a save over newer changes
 
     let invoiceData = {
@@ -1371,6 +1393,7 @@
     }
 
     function markDirty() {
+      reviewedItems.clear();
       if (!isDirty) {
         isDirty = true;
         try {
@@ -1379,10 +1402,12 @@
           }
         } catch (e) {}
       }
+      renderReview();
     }
 
     function clearDirty() {
       isDirty = false;
+      reviewedItems.clear();
       try { tg?.disableClosingConfirmation?.(); } catch {}
     }
 
@@ -1464,6 +1489,7 @@
     }
 
     function toggleItemWarehouse(index) {
+      if (householdOnly) return;
       haptic('selection');
       syncItemsFromDom();
       if (!invoiceData.items[index]) return;
@@ -1474,6 +1500,7 @@
     }
 
     function setWarehouse(wh) {
+      if (householdOnly) return;
       haptic('selection');
       markDirty();
       syncItemsFromDom();
@@ -1509,10 +1536,17 @@
     }
 
     // Render items list
-    function renderItems(status, iikoDocument) {
+    const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', total_written: 'итог на фото', items: 'полнота списка позиций' };
+    const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
+
+    function renderItems(status, iikoDocument, iikoKitchenDocument) {
       const container = document.getElementById('items-list');
       container.innerHTML = '';
       document.getElementById('items-count').innerText = invoiceData.items.length;
+      const headerNote = document.getElementById('ocr-invoice-note');
+      const headerFields = status === 'synced' ? [] : (invoiceData.ocr_uncertain_fields || []).map(field => ocrInvoiceLabels[field]).filter(Boolean);
+      headerNote.hidden = !headerFields.length;
+      headerNote.textContent = headerFields.length ? `Сверка с фото · ${headerFields.join(', ')}` : '';
 
       invoiceData.items.forEach((item, index) => {
         const card = document.createElement('div');
@@ -1522,8 +1556,9 @@
         const qtyVal = Number(item.qty) || 0;
         const priceVal = Number(item.price) || 0;
         const sumVal = roundMoney(item.sum || qtyVal * priceVal);
+        const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
 
-      const units = ['кг', 'шт', 'л', 'г', 'уп', 'бан', 'бут', 'порц'];
+      const units = ['кг', 'шт', 'л', 'мл', 'г', 'уп', 'бан', 'бут', 'порц'];
       const currentUnit = item.unit || 'шт';
       if (!units.includes(currentUnit)) units.push(currentUnit);
       const unitOptions = units.map(u =>
@@ -1539,7 +1574,7 @@
             <input type="text" class="item-name-input" list="recognized-products-list" value="${escapeHtml(item.name || '')}"
               placeholder="Наименование товара" oninput="onItemNameInput(${index}, this.value)">
             <button type="button" class="item-wh-badge ${itemWh === 'household' ? 'household' : 'kitchen'}"
-              id="item-wh-btn-${index}" onclick="toggleItemWarehouse(${index})" title="Склад позиции">
+              id="item-wh-btn-${index}" onclick="toggleItemWarehouse(${index})" title="Склад позиции" ${householdOnly ? 'disabled' : ''}>
               ${itemWh === 'household' ? '🏠 Хоз' : '🍽 Кухня'}
             </button>
             <button type="button" class="btn-del" onclick="deleteItem(${index})" title="Удалить">🗑</button>
@@ -1569,13 +1604,18 @@
               = ${sumVal.toLocaleString('ru-RU')} ₽
             </div>
           </div>
+          ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
+          ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly ? 'hidden' : ''}>
+            <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
+          </label>` : ''}
         `;
 
         container.appendChild(card);
       });
 
-      if (status) renderInvoiceStatus(status, iikoDocument);
+      if (status) renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument);
       calculateTotals();
+      renderReview();
     }
 
     function onItemNameInput(index, val) {
@@ -1747,23 +1787,73 @@
     // Save Action
     let isSaving = false;
 
+    function renderReview() {
+      const panel = document.getElementById('invoice-review');
+      panel.hidden = !tg?.initData || isReadOnly || !invoiceData.items.length;
+      if (panel.hidden) return;
+      const ready = Boolean(invoiceVersion) && !isDirty && !referencesLoading && !isLoading && !isSaving && !isSending;
+      document.querySelectorAll('.item-reviewed input').forEach((input, index) => {
+        input.checked = reviewedItems.has(index);
+        input.disabled = !ready;
+      });
+      document.getElementById('review-status').textContent = isSending ? 'Отправляем в iiko…'
+        : isDirty ? 'Сохраните правки и отметьте сверенные позиции.'
+        : `Сверено ${reviewedItems.size} из ${invoiceData.items.length}`;
+      document.getElementById('send-iiko').disabled = !ready || reviewedItems.size !== invoiceData.items.length;
+    }
+
+    function setItemReviewed(index, checked) {
+      if (checked) reviewedItems.add(index);
+      else reviewedItems.delete(index);
+      renderReview();
+    }
+
+    async function sendReviewedInvoice() {
+      if (document.getElementById('send-iiko').disabled || !invoiceId) return;
+      const id = invoiceId;
+      let reload = false;
+      isSending = true;
+      const container = document.querySelector('.container');
+      container.inert = true;
+      renderReview();
+      try {
+        const response = await apiFetch(`/api/invoice/${id}/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version: invoiceVersion, reviewedItems: [...reviewedItems].sort((a, b) => a - b) })
+        });
+        const result = await response.json();
+        reload = Boolean(result.success || result.alreadySynced || result.requiresReview || result.partial || result.stale);
+        if (result.success || result.alreadySynced) {
+          showToast(result.isMock ? 'Черновик создан в демо-режиме' : `Черновик в iiko ${result.documentNumber || 'создан'}`, '✅');
+        } else {
+          showToast(result.message || 'Не удалось создать черновик', '⚠️');
+        }
+      } catch {
+        showToast('Не удалось получить ответ. Проверьте статус накладной.', '⚠️');
+        reload = true;
+      } finally {
+        isSending = false;
+        container.inert = false;
+      }
+      if (reload) await loadInvoiceData(id);
+      else renderReview();
+    }
+
     async function saveInvoice() {
-      if (isLoading || isSaving || isReadOnly) return;
+      if (isLoading || isSaving || isSending || isReadOnly) return;
       if (!invoiceId) {
         showToast('Накладная не выбрана', '⚠️');
         return;
       }
       isSaving = true;
       document.querySelector('.container').inert = true;
-      const closesOnSave = !!tg?.initData && typeof tg.close === 'function';
-      let saved = false;
       try {
-        saved = await saveInvoiceNow();
+        await saveInvoiceNow();
       } finally {
-        if (!saved || !closesOnSave) {
-          isSaving = false;
-          document.querySelector('.container').inert = false;
-        }
+        isSaving = false;
+        document.querySelector('.container').inert = false;
+        renderReview();
       }
     }
 
@@ -1820,11 +1910,19 @@
           const saved = await res.json().catch(() => ({}));
           if (saved.version) invoiceVersion = saved.version;
           clearDirty();
+          if (tg?.initData && saved.data) {
+            invoiceData = saved.data;
+            document.getElementById('supplier-input').value = invoiceData.supplier || '';
+            document.getElementById('date-input').value = invoiceData.date || '';
+            document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+            renderSupplierStatus();
+            renderWarehouse();
+            renderItems();
+          }
           haptic('success');
           showToast('Сохранено в базу!', '✅');
           ok = true;
 
-          if (tg?.initData && typeof tg.close === 'function') setTimeout(() => tg.close(), 800);
         } else {
           const err = await res.json().catch(() => ({}));
           showToast(err.message || 'Ошибка сохранения', '⚠️');
@@ -1862,7 +1960,7 @@
     function switchInvoice(newId) {
       const picker = document.getElementById('invoice-picker');
       picker.value = String(invoiceId);
-      if (!newId || Number(newId) === invoiceId || isLoading || isSaving) return;
+      if (!newId || Number(newId) === invoiceId || isLoading || isSaving || isSending) return;
       const load = () => loadInvoiceData(Number(newId));
       if (!isDirty) return load();
 
@@ -1876,19 +1974,25 @@
       if (window.confirm(question)) load();
     }
 
-    function renderInvoiceStatus(status, iikoDocument) {
+    function renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument) {
       const labels = {
         synced: 'Создана в iiko', rejected: 'Отклонена',
         needs_review: 'Проверьте в iikoWeb', unavailable: 'Недоступна'
       };
-      isReadOnly = Object.hasOwn(labels, status);
-      const partial = status === 'synced' && iikoDocument?.includes('(Хоз склад:');
-      document.getElementById('status-badge').innerText = partial ? 'Частично отправлена' : labels[status] || 'Черновик';
+      isReadOnly = Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly);
+      document.getElementById('status-badge').innerText = labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
       const documentStatus = document.getElementById('iiko-document-status');
-      documentStatus.textContent = iikoDocument ? `iiko: ${iikoDocument}` : '';
-      documentStatus.hidden = !iikoDocument;
+      documentStatus.textContent = householdOnly ? `Кухня: ${iikoKitchenDocument}. Здесь показаны только неотправленные позиции хозсклада.`
+        : iikoKitchenDocument ? `Кухня: ${iikoKitchenDocument}. Продолжите работу с хозскладом в карточке Telegram.`
+          : iikoDocument ? `iiko: ${iikoDocument}` : '';
+      documentStatus.hidden = !iikoDocument && !iikoKitchenDocument;
+      document.querySelectorAll('.item-reviewed').forEach(label => { label.hidden = isReadOnly; });
       document.querySelectorAll('.input-row input, #written-total-input, .warehouse-toggle button, #items-list :is(button,input,select), .btn-add-item, .btn-save-main')
         .forEach(control => { control.disabled = isReadOnly; });
+      document.querySelectorAll('.input-row input, #written-total-input, .warehouse-toggle button, .item-wh-badge')
+        .forEach(control => { control.disabled = isReadOnly || householdOnly; });
+      document.getElementById('written-total-input').closest('.photo-total').hidden = householdOnly;
+      document.getElementById('send-iiko').textContent = householdOnly ? 'Создать черновик хозсклада' : 'Создать черновик в iiko';
       if (!catalogProducts.length) {
         document.querySelectorAll('#items-list .btn-toggle-mapping').forEach(button => { button.disabled = true; });
       }
@@ -1913,6 +2017,7 @@
     async function loadEditorReferences(forceRefresh = false) {
       if (referencesLoading) return;
       referencesLoading = true;
+      renderReview();
       const catalogStatus = document.getElementById('catalog-status');
       const retry = document.getElementById('retry-references');
       catalogStatus.textContent = 'Загружаем каталог товаров iiko…';
@@ -1964,6 +2069,8 @@
         console.warn('Ошибка загрузки справочников iiko:', err);
       } finally {
         referencesLoading = false;
+        reviewedItems.clear();
+        renderReview();
         renderSupplierStatus();
         catalogStatus.hidden = catalogProducts.length > 0;
         catalogStatus.textContent = 'Каталог товаров iiko недоступен. Названия в накладной можно исправить вручную.';
@@ -2051,7 +2158,7 @@
 
     // Load invoice data
     async function loadInvoiceData(id) {
-      if (isLoading || isSaving) return;
+      if (isLoading || isSaving || isSending) return;
       isLoading = true;
       const container = document.querySelector('.container');
       container.inert = true;
@@ -2062,6 +2169,7 @@
           const json = await res.json();
           invoiceId = json.invoiceId;
           invoiceData = json.data;
+          householdOnly = json.householdOnly === true;
           document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
           if (id) {
             const pageUrl = new URL(window.location.href);
@@ -2081,7 +2189,7 @@
           void loadInvoicePhoto(invoiceId, Boolean(json.hasPhoto));
           renderWarehouse();
           clearDirty();
-          renderItems(json.status, json.iikoDocument);
+          renderItems(json.status, json.iikoDocument, json.iikoKitchenDocument);
         } else {
           const errJson = await res.json().catch(() => ({}));
           if (!invoiceId) renderInvoiceStatus('unavailable');
@@ -2094,6 +2202,7 @@
       } finally {
         isLoading = false;
         container.inert = false;
+        renderReview();
       }
     }
 

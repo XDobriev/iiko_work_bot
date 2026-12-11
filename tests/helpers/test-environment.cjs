@@ -5,6 +5,8 @@ Object.assign(process.env, {
   TELEGRAM_TOKEN: '123456:test-token',
   ALLOWED_USER_IDS: '123',
   GEMINI_API_KEY: '',
+  GEMINI_VERTEX_PHOTO_ENDPOINT: '',
+  GEMINI_VERTEX_SERVICE_ACCOUNT_JSON: '',
   IIKO_URL: 'http://127.0.0.1:1',
   IIKO_LOGIN: '',
   IIKO_PASSWORD: '',

@@ -8,6 +8,8 @@ export interface IikoDraftLine {
   qty: number;
   price: number;
   sum: number;
+  /** Original invoice values, which the HTTP adapter checks against the current iiko template. */
+  source?: { qty: number; price: number; unit?: string; catalogUnit?: string };
 }
 
 /**
@@ -25,6 +27,7 @@ export interface IikoDraftResult {
   documentNumber?: string;
   isMock?: boolean;
   requiresReview?: boolean;
+  unitWarnings?: string[];
   message?: string;
 }
 

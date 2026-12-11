@@ -90,17 +90,14 @@ test('confirmAndSync: executes sequentially and records partial sync if househol
   assert.match(syncResult.message || '', /DOC-0001/);
   assert.match(syncResult.message || '', /Хоз склад.*завершилась ошибкой/);
 
-  // Status in DB must be recorded as 'synced' to prevent duplicate kitchen creation on retry!
   const saved = repo.getInvoice(invoiceId);
-  assert.strictEqual(saved?.invoice.status, 'synced');
-  assert.match(saved?.invoice.iiko_document_id || '', /DOC-0001/);
+  assert.strictEqual(saved?.invoice.status, 'confirmed');
+  assert.strictEqual(saved?.invoice.iiko_kitchen_document, 'DOC-0001');
 
-  // Subsequent call must report already synced
   const retrySync = await workflow.confirmAndSync(invoiceId);
   assert.strictEqual(retrySync.success, false);
-  assert.strictEqual(retrySync.alreadySynced, true);
-  // No additional calls to iiko
-  assert.strictEqual(callOrder.length, 2);
+  assert.strictEqual(retrySync.partial, true);
+  assert.deepEqual(callOrder, ['kitchen', 'household', 'household']);
 });
 
 // 3. [IMPORTANT] False split due to partitionItemsByWarehouse ignoring invoice warehouse

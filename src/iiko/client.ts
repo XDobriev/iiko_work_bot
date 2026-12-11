@@ -1,5 +1,8 @@
 import { config } from '../config.js';
-import { CatalogProduct, findUniqueIikoName, normalizeIikoName, tokenizeName } from './matcher.js';
+import {
+  CatalogProduct, checkUnitMismatch, convertMetricAmount, findUniqueIikoName,
+  getUnitCategory, metricUnitFactor, normalizeIikoName, tokenizeName
+} from './matcher.js';
 import { IikoDraft, IikoDraftResult, IikoGetProductsOptions, IikoTransport } from './transport.js';
 import { invoiceDateInMoscow, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 
@@ -573,7 +576,7 @@ export class IikoClient implements IikoTransport {
       const conceptionId = await this.getDefaultConceptionId(false);
       const storeId = await this.getDefaultStoreId(false);
 
-      const templates = await this.request<any[]>('/api/documents/product/ids', {
+      const templates = await this.request<Array<{ id: string; unitName?: string }>>('/api/documents/product/ids', {
         method: 'POST',
         body: lines.map(l => l.productId)
       });
@@ -584,6 +587,48 @@ export class IikoClient implements IikoTransport {
           success: false,
           message: `В iiko нет данных для позиций: ${withoutTemplate.map(line => line.name).join(', ')}. Проверьте номенклатуру.`
         };
+      }
+
+      const unitWarnings: string[] = [];
+      const items = [];
+      for (const line of lines) {
+        const template = templateById.get(line.productId);
+        let { qty, price } = line;
+        if (line.source) {
+          const unit = template?.unitName?.trim() || line.source.catalogUnit;
+          const category = getUnitCategory(line.source.unit);
+          if (!unit && (category === 'weight' || category === 'volume')) {
+            return { success: false, message: `В iiko отсутствует единица измерения позиции «${line.name}». Проверьте номенклатуру.` };
+          }
+          const mismatch = checkUnitMismatch(line.source.unit, unit);
+          if (mismatch.mismatch) {
+            return {
+              success: false,
+              message: `Проверьте единицу измерения позиции «${line.name}». ${mismatch.warning}`
+            };
+          }
+          const factor = metricUnitFactor(line.source.unit, unit);
+          ({ qty, price } = convertMetricAmount(line.source.qty, line.source.price, factor));
+          if (factor !== 1) {
+            unitWarnings.push(`«${line.name}» для iiko: ${line.source.qty} ${line.source.unit} → ${qty} ${unit}, сумма сохранена.`);
+          }
+        }
+        if (![qty, price, line.sum].every(Number.isFinite)) {
+          return { success: false, message: `Проверьте количество и цену позиции «${line.name}». Значения слишком велики для iiko.` };
+        }
+        items.push({
+          ...template,
+          actualAmount: qty,
+          amount: qty,
+          count: qty,
+          price,
+          priceWithoutNds: price,
+          sum: line.sum,
+          sumWithoutNds: line.sum,
+          ndsPercent: 0,
+          id: null,
+          storage: storage.id
+        });
       }
 
       const header = {
@@ -623,26 +668,12 @@ export class IikoClient implements IikoTransport {
       createdId = documentId;
       createdNumber = documentNumber;
 
-      const items = lines.map(l => ({
-        ...templateById.get(l.productId),
-        actualAmount: l.qty,
-        amount: l.qty,
-        count: l.qty,
-        price: l.price,
-        priceWithoutNds: l.price,
-        sum: l.sum,
-        sumWithoutNds: l.sum,
-        ndsPercent: 0,
-        id: null,
-        storage: storage.id
-      }));
-
       await this.request(`/api/documents/save/${documentId}`, {
         method: 'POST',
         body: { ...header, documentNumber, items, invoice: null, fromExternalService: false }
       });
 
-      return { success: true, documentId, documentNumber };
+      return { success: true, documentId, documentNumber, unitWarnings };
     } catch (err: unknown) {
       const message = IikoClient.userMessage(err);
       const draft = createdNumber ? `черновик №${createdNumber}` : 'черновик';

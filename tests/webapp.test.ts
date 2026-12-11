@@ -7,6 +7,61 @@ import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { createWebAppRequestHandler } from '../src/webapp/server.js';
 import { webAppFetch } from './helpers/webapp-request.js';
 import { InvoiceData } from '../src/types/index.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
+
+test('only an authorized complete review of the current invoice version can create an iiko draft', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'onion', name: 'Лук', unit: 'кг' }, { id: 'glove', name: 'Перчатки', unit: 'уп' }]
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const data: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 2, price: 90, sum: 180, unit: 'кг' }]
+  };
+  const { invoiceId } = repo.saveInvoice(data, { userId: 123, chatId: 123 });
+  const botToken = 'test-confirm-token';
+  const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const auth = (id: number) => {
+    const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id }) });
+    params.set('hash', createHmac('sha256', secret).update(`auth_date=${params.get('auth_date')}\nuser=${params.get('user')}`).digest('hex'));
+    return `tma ${params}`;
+  };
+  const request = webAppFetch(createWebAppRequestHandler(workflow, { botToken, allowedUserIds: [] }));
+  const endpoint = `/api/invoice/${invoiceId}/confirm`;
+  const version = workflow.editorInvoice(invoiceId)!.version;
+  const send = (authorization: string | null, reviewedItems: number[], reviewedVersion = version) => request(endpoint, {
+    method: 'POST', headers: authorization ? { Authorization: authorization } : {},
+    body: JSON.stringify({ version: reviewedVersion, reviewedItems })
+  });
+  assert.equal((await send(null, [0])).status, 401);
+  assert.equal((await send(auth(456), [0])).status, 403);
+  assert.equal((await send(auth(123), [])).status, 400);
+  const stale = await send(auth(123), [0], '0123456789abcdef');
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json() as { stale?: boolean }).stale, true);
+  assert.equal(iiko.drafts.length, 0);
+
+  const confirmed = await send(auth(123), [0]);
+  assert.equal(confirmed.status, 200);
+  assert.equal((await confirmed.json() as { documentNumber: string }).documentNumber, 'DOC-0001');
+  const repeated = await send(auth(123), [0]);
+  assert.equal((await repeated.json() as { alreadySynced?: boolean }).alreadySynced, true);
+  assert.equal(iiko.drafts.length, 1);
+
+  const { invoiceId: mixed } = repo.saveInvoice({
+    ...data, items: [data.items[0], { name: 'Перчатки', qty: 1, price: 99, sum: 99, unit: 'уп', warehouse: 'household' }]
+  }, { userId: 123, chatId: 123 });
+  const mixedVersion = workflow.editorInvoice(mixed)!.version;
+  const confirmMixed = () => request(`/api/invoice/${mixed}/confirm`, {
+    method: 'POST', headers: { Authorization: auth(123) }, body: JSON.stringify({ version: mixedVersion, reviewedItems: [0, 1] })
+  });
+  assert.equal((await confirmMixed()).status, 200);
+  const repeatedMixed = await confirmMixed();
+  assert.equal(repeatedMixed.status, 200);
+  assert.equal((await repeatedMixed.json() as { alreadySynced?: boolean }).alreadySynced, true);
+  assert.equal(iiko.drafts.length, 3);
+});
 
 test('Mini App loads the invoice without waiting for iiko and authenticates access to its Telegram photo', async t => {
   const repo = new InvoicesRepository(getDatabase(':memory:'));

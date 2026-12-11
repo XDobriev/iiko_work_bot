@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import path from 'node:path';
-import { chromium, Browser } from 'playwright';
+import { chromium, Browser, type Page } from 'playwright';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
-import { createWebAppRequestHandler } from '../src/webapp/server.js';
+import { createWebAppRequestHandler, type WebAppServerOptions } from '../src/webapp/server.js';
 import { InvoiceData } from '../src/types/index.js';
 import { webAppFetch } from './helpers/webapp-request.js';
 import { InMemoryIikoTransport } from '../src/iiko/transport.js';
@@ -91,8 +92,8 @@ async function launchBrowser(): Promise<Browser> {
   }
 }
 
-async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow) {
-  const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow));
+async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow, options?: WebAppServerOptions) {
+  const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow, options));
   const page = await browser.newPage();
   await page.route('**/*', async route => {
     const request = route.request();
@@ -110,6 +111,114 @@ async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow) {
   });
   return page;
 }
+
+async function signInAsTelegramUser(page: Page, botToken: string) {
+  const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 123 }) });
+  const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const hash = createHmac('sha256', secret).update(`auth_date=${params.get('auth_date')}\nuser=${params.get('user')}`).digest('hex');
+  params.set('hash', hash);
+  await page.addInitScript(initData => {
+    Object.assign(window, { Telegram: { WebApp: { initData, ready() {}, expand() {} } } });
+  }, params.toString());
+}
+
+test('Playwright: all visible lines must be reviewed again after an edit before creating a draft', async () => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }, { id: 'salt', name: 'Соль', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const source: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    ocr_uncertain_fields: ['supplier'],
+    items: [
+      { name: 'Лук', qty: 2, price: 90, sum: 180, unit: 'кг', ocr_uncertain_fields: ['qty', 'price'] },
+      { name: 'Соль', qty: 1, price: 50, sum: 50, unit: 'кг' }
+    ]
+  };
+  const { invoiceId } = repo.saveInvoice(source, { userId: 123, chatId: 123 });
+  assert.match(workflow.getInvoiceCard(invoiceId)?.cardText || '', /Сверка с фото.*поставщик.*№1 — количество, цена/s);
+  const botToken = 'playwright-confirm-token';
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+    await signInAsTelegramUser(page, botToken);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    const send = page.locator('#send-iiko');
+    const first = page.getByRole('checkbox', { name: 'Позиция 1 сверена' });
+    const second = page.getByRole('checkbox', { name: 'Позиция 2 сверена' });
+    await first.check();
+    assert.equal(await page.locator('#ocr-invoice-note').innerText(), 'Сверка с фото · поставщик');
+    assert.equal(await page.locator('#item-card-0 .ocr-review-note').innerText(), 'Сверка с фото · количество, цена');
+    assert.equal(await page.locator('#item-card-1 .ocr-review-note').count(), 0);
+    assert.equal(await send.isDisabled(), true);
+    await second.check();
+    assert.equal(await send.isEnabled(), true);
+
+    await page.locator('.price-input').first().fill('95');
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await first.isChecked(), false);
+    await page.evaluate(() => (window as unknown as { saveInvoice: () => Promise<void> }).saveInvoice());
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(iiko.drafts.length, 0);
+    assert.match(await page.locator('#item-card-0 .ocr-review-note').innerText(), /с фото/);
+    await first.check();
+    await second.check();
+    await send.click();
+    await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Создана в iiko');
+    assert.equal(iiko.drafts.length, 1);
+    assert.equal(iiko.drafts[0].lines[0].sum, 190);
+  } finally {
+    await browser.close();
+    db.close();
+  }
+});
+
+test('Playwright: corrects and sends only the unsent household part from a partially sent invoice', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'salt', name: 'Соль', unit: 'кг' }, { id: 'glove', name: 'Перчатки', unit: 'уп' }],
+    failDraft: draft => draft.data.warehouse === 'household' && draft.lines[0].qty === 4 ? 'Сверьте количество перчаток' : undefined
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const data: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 290,
+    items: [
+      { name: 'Соль', qty: 1, price: 90, sum: 90, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'Перчатки', qty: 4, price: 50, sum: 200, unit: 'уп', warehouse: 'household' }
+    ]
+  };
+  const { invoiceId } = repo.saveInvoice(data, { userId: 123, chatId: 123 });
+  assert.equal((await workflow.confirmAndSync(invoiceId)).partial, true);
+  assert.equal(iiko.drafts.length, 1);
+
+  const botToken = 'playwright-household-token';
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+    await signInAsTelegramUser(page, botToken);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    const quantity = page.locator('.stepper-input');
+    await quantity.waitFor();
+    assert.equal(await page.locator('.item-name-input').inputValue(), 'Перчатки');
+    assert.equal(await page.locator('#supplier-input').isDisabled(), true);
+    assert.equal(await page.locator('#wh-kitchen').isDisabled(), true);
+    assert.equal(await page.locator('.item-wh-badge').isDisabled(), true);
+    assert.equal(await page.locator('#written-total-input').isHidden(), true);
+    await quantity.fill('3');
+    await page.evaluate(() => (window as unknown as { saveInvoice: () => Promise<void> }).saveInvoice());
+    assert.equal(iiko.drafts.length, 1);
+    assert.deepEqual(repo.getInvoiceData(invoiceId)?.items.map(item => item.qty), [1, 3]);
+    await page.getByRole('checkbox', { name: 'Позиция 1 сверена' }).check();
+    await page.getByRole('button', { name: 'Создать черновик хозсклада' }).click();
+    await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Создана в iiko');
+    assert.deepEqual(iiko.drafts.map(draft => [draft.data.warehouse, draft.lines[0].qty]), [['kitchen', 1], ['household', 3]]);
+  } finally {
+    await browser.close();
+  }
+});
 
 test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, and saves changes', async () => {
   // 1. Setup isolated database and workflow
@@ -517,7 +626,10 @@ test('Playwright: switching invoices protects unsaved edits and cannot save duri
   const first = repo.saveInvoice(invoice).invoiceId;
   const second = repo.saveInvoice({ ...invoice, supplier: 'Вторая ферма' }).invoiceId;
   const partial = repo.saveInvoice(invoice).invoiceId;
-  repo.updateInvoiceStatus(partial, 'synced', '🍽 Кухня: 0004 (Хоз склад: результат не подтверждён)');
+  const partialToken = repo.reserveForIiko(partial, repo.getInvoice(partial)?.invoice.raw_json);
+  assert.ok(partialToken);
+  assert.equal(repo.recordIikoKitchenDraft(partial, partialToken, '0004'), true);
+  assert.equal(repo.allowIikoRetry(partial, partialToken), true);
 
   const browser = await launchBrowser();
   try {
@@ -577,7 +689,7 @@ test('Playwright: switching invoices protects unsaved edits and cannot save duri
 
     await picker.selectOption(String(partial));
     await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Частично отправлена');
-    assert.match(await page.locator('#iiko-document-status').innerText(), /0004.*Хоз склад: результат не подтверждён/);
+    assert.match(await page.locator('#iiko-document-status').innerText(), /0004.*работу с хозскладом в карточке Telegram/i);
   } finally {
     await browser.close();
   }

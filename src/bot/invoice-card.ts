@@ -41,7 +41,7 @@ export function createInvoiceKeyboard(
 ): InlineKeyboard {
   const confirmData = version ? `confirm:${invoiceId}:${version}` : `confirm:${invoiceId}`;
   const kb = new InlineKeyboard()
-    .text('✅ Создать в iiko', confirmData)
+    .text('✅ Сверено · Создать в iiko', confirmData)
     .text('❌ Отклонить', `reject:${invoiceId}`)
     .row();
 
@@ -107,33 +107,67 @@ export function createIikoReviewKeyboard(invoiceId: number, token: string, hasPh
   return keyboard;
 }
 
+export function createIikoResumeKeyboard(invoiceId: number, version: string, hasPhoto = false, chatId?: number): InlineKeyboard {
+  const keyboard = new InlineKeyboard().text('Отправить хозсклад в iiko', `confirm:${invoiceId}:${version}`);
+  const actions = new InlineKeyboard();
+  addEditorButton(actions, invoiceId, 'Исправить хозсклад', webAppLink(invoiceId, privateWebAppUrl(chatId)), chatId);
+  if (hasPhoto) actions.text('🖼 Фото', `view_photo:${invoiceId}`);
+  if (actions.inline_keyboard[0].length) keyboard.row(...actions.inline_keyboard[0]);
+  return keyboard;
+}
+
+export function iikoResultKeyboard(
+  card: NonNullable<ReturnType<InvoiceWorkflow['getInvoiceCard']>>, result: SyncInvoiceResult, chatId?: number
+): InlineKeyboard | undefined {
+  const { id, raw_json } = card.domain.invoice;
+  if (result.requiresReview && result.reviewToken) return createIikoReviewKeyboard(id, result.reviewToken, card.hasPhoto);
+  if (result.partial && !result.requiresReview) return createIikoResumeKeyboard(id, invoiceVersion(raw_json), card.hasPhoto, chatId);
+  return createPhotoKeyboard(id, card.hasPhoto, chatId);
+}
+
+export async function showMiniAppIikoResult(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, invoiceId: number, result: SyncInvoiceResult
+): Promise<void> {
+  const card = workflow.getInvoiceCard(invoiceId);
+  if (!card) return;
+  const view = renderSyncOutcome(card.cardText, result);
+  const { telegram_chat_id: chatId, card_message_id: messageId } = card.domain.invoice;
+  if (!view.cardText || !chatId) return;
+  const options = { parse_mode: 'HTML' as const, reply_markup: iikoResultKeyboard(card, result, chatId) };
+  if (messageId) {
+    try {
+      await bot.api.editMessageText(chatId, messageId, view.cardText, options);
+      return;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('message is not modified')) return;
+    }
+  }
+  const message = await bot.api.sendMessage(chatId, view.cardText, options);
+  workflow.updateInvoiceTelegramMessage(invoiceId, chatId, message.message_id);
+}
+
 /** Re-renders the stored card message of an invoice (wherever it was sent). */
 export async function updateTelegramInvoiceCard(
   bot: Pick<Bot, 'api'>,
   workflow: InvoiceWorkflow,
-  invoiceId: number,
-  cardText?: string,
-  hasPhoto?: boolean
+  invoiceId: number
 ): Promise<boolean> {
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card) return false;
   if (['synced', 'rejected', 'needs_review'].includes(card.domain.invoice.status)) return false;
-
-  const chatId = card.domain.invoice.telegram_chat_id;
-  const messageId = card.domain.invoice.card_message_id;
+  const { telegram_chat_id: chatId, card_message_id: messageId, iiko_kitchen_document: kitchen, raw_json: raw } = card.domain.invoice;
   if (!chatId || !messageId) return false;
 
+  const version = invoiceVersion(raw);
+  const partial = kitchen ? renderSyncOutcome(card.cardText,
+    { success: false, partial: true, documentNumbers: { kitchen } }) : undefined;
+  const keyboard = kitchen
+    ? createIikoResumeKeyboard(invoiceId, version, card.hasPhoto, chatId)
+    : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId), version, chatId);
   try {
-    await bot.api.editMessageText(chatId, messageId, cardText || card.cardText, {
+    await bot.api.editMessageText(chatId, messageId, partial?.cardText || card.cardText, {
       parse_mode: 'HTML',
-      reply_markup: createInvoiceKeyboard(
-        invoiceId,
-        hasPhoto !== undefined ? hasPhoto : card.hasPhoto,
-        privateWebAppUrl(chatId),
-        workflow.canUndo(invoiceId),
-        invoiceVersion(card.domain.invoice.raw_json),
-        chatId
-      )
+      reply_markup: keyboard
     });
     return true;
   } catch (err) {
@@ -223,15 +257,19 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
 
   if (result.partial) {
     const kitchenDoc = escapeHtml(result.documentNumbers?.kitchen || result.documentNumber || '—');
-    const householdStatus = result.requiresReview ? 'Результат не подтверждён' : 'Ошибка отправки';
+    const householdDoc = result.documentNumbers?.household;
+    const householdStatus = result.requiresReview
+      ? `Результат не подтверждён${householdDoc ? ` · №${escapeHtml(householdDoc)}` : ''}`
+      : 'Ожидает отправки';
     const nextStep = result.requiresReview
-      ? 'Сначала проверьте документы хозсклада в iikoWeb. Если черновик есть, сверьте его позиции. Если черновика нет, отправьте хозтовары отдельной накладной.'
-      : 'Позиции хозсклада можно внести вручную в iikoWeb или прислать отдельным сообщением.';
+      ? 'Сначала проверьте документы хозсклада в iikoWeb. Затем выберите результат проверки ниже.'
+      : 'Кнопка ниже отправляет только позиции хозсклада.';
     return {
       react: '⚠️',
       keepButtons: false,
+      reviewButton: result.requiresReview,
       cardText: withStatus(fullCardText, `\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>${householdStatus}</i>\n\n<i>${nextStep}</i>`),
-      reply: `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message || '')}\n\n<i>${nextStep}</i>`
+      reply: result.message ? `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message)}` : undefined
     };
   }
 

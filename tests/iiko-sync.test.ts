@@ -19,8 +19,8 @@ const mixed: InvoiceData = {
   supplier: 'Смешанный',
   warehouse: 'kitchen',
   items: [
-    { name: 'Сыр', qty: 1, price: 300, sum: 300, warehouse: 'kitchen' },
-    { name: 'Перчатки латексные', qty: 1, price: 200, sum: 200, warehouse: 'household' }
+    { name: 'Сыр', qty: 1, price: 300, sum: 300, unit: 'кг', warehouse: 'kitchen' },
+    { name: 'Перчатки латексные', qty: 1, price: 200, sum: 200, unit: 'уп', warehouse: 'household' }
   ],
   total_written: 500,
   notes: 'утро'
@@ -69,7 +69,10 @@ test('single-warehouse invoice: one draft, invoice marked synced, retry is idemp
   assert.equal(res.success, true, res.message);
   assert.equal(res.isSplit, false);
   assert.equal(transport.drafts.length, 1);
-  assert.deepEqual(transport.drafts[0].lines, [{ productId: 'p1', name: 'Томаты', qty: 1, price: 100, sum: 100 }]);
+  assert.deepEqual(transport.drafts[0].lines, [{
+    productId: 'p1', name: 'Томаты', qty: 1, price: 100, sum: 100,
+    source: { qty: 1, price: 100, unit: 'кг', catalogUnit: 'кг' }
+  }]);
   assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
   assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, res.documentNumber);
 
@@ -168,10 +171,11 @@ test('iiko draft converts known metric units without changing line amounts', asy
   assert.equal(repo.getInvoiceData(invoiceId)?.items[0].qty, 375);
 });
 
-test('household failure after kitchen success is recorded as partial and not retried', async () => {
+test('a known household failure can be retried without another kitchen draft', async () => {
+  let householdAvailable = false;
   const { repo, transport, sync } = setup(catalog, {
     failDraft: (draft: IikoDraft) =>
-      draft.data.warehouse === 'household' ? 'Хоз склад закрыт на инвентаризацию' : undefined
+      draft.data.warehouse === 'household' && !householdAvailable ? 'Хоз склад закрыт на инвентаризацию' : undefined
   });
   const { invoiceId } = repo.saveInvoice(mixed);
 
@@ -181,12 +185,44 @@ test('household failure after kitchen success is recorded as partial and not ret
   assert.equal(res.isSplit, true);
   assert.equal(res.documentNumbers?.kitchen, 'DOC-0001');
   assert.match(res.message || '', /Накладная «Кухня» успешно создана в iiko/);
-  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
-  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '🍽 Кухня: DOC-0001 (Хоз склад: ошибка)');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'confirmed');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_kitchen_document, 'DOC-0001');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, null);
 
-  const retry = await sync.sync(invoiceId);
-  assert.equal(retry.alreadySynced, true);
-  assert.equal(transport.drafts.length, 1, 'kitchen draft must not be duplicated');
+  const workflow = new InvoiceWorkflow({ repo, iiko: transport });
+  const editor = workflow.editorInvoice(invoiceId);
+  assert.ok(editor?.householdOnly);
+  assert.deepEqual(editor.data.items.map(item => item.name), ['Перчатки латексные']);
+  const edited = { ...editor.data, items: [{ ...editor.data.items[0], qty: 2 }] };
+  const missingVersion = workflow.saveFromEditor(invoiceId, { data: edited });
+  assert.ok(!missingVersion.success);
+  assert.equal(missingVersion.stale, true);
+  const kitchen = repo.getInvoiceData(invoiceId)!.items[0];
+  const invalid = workflow.saveFromEditor(invoiceId, {
+    version: editor.version, data: { ...edited, items: [kitchen, ...edited.items] }
+  });
+  assert.equal(invalid.success, false);
+  const changed = workflow.saveFromEditor(invoiceId, {
+    version: editor.version, data: { ...edited, supplier: 'Не должен измениться', date: '01.01.2000' }
+  });
+  assert.ok(changed.success);
+  assert.notEqual(changed.version, editor.version);
+  assert.equal(changed.data?.items.length, 1);
+  assert.deepEqual(repo.getInvoiceData(invoiceId)?.items[0], kitchen);
+  assert.equal(repo.getInvoiceData(invoiceId)?.supplier, mixed.supplier);
+  assert.equal(repo.getInvoiceData(invoiceId)?.date, mixed.date);
+  assert.equal(workflow.saveFromEditor(invoiceId, { version: editor.version, data: edited }).success, false);
+
+  householdAvailable = true;
+  transport.setProducts(catalog.filter(product => product.id === 'p2'));
+  const resumed = new IikoInvoiceSync(transport, repo);
+  assert.equal((await resumed.sync(invoiceId, editor.version)).stale, true);
+  const retry = await resumed.sync(invoiceId, changed.version);
+  assert.equal(retry.success, true);
+  assert.deepEqual(retry.documentNumbers, { kitchen: 'DOC-0001', household: 'DOC-0002' });
+  assert.deepEqual(transport.drafts.map(draft => draft.data.warehouse), ['kitchen', 'household']);
+  assert.equal(transport.drafts[1].lines[0].qty, 2);
+  assert.equal(transport.drafts[1].lines[0].sum, 400);
 });
 
 test('split sync records the kitchen draft before the household request and keeps it after a thrown error', async () => {
@@ -197,19 +233,36 @@ test('split sync records the kitchen draft before the household request and keep
     products: catalog,
     beforeDraft: draft => {
       if (draft.data.warehouse !== 'household') return;
-      recordedBeforeHousehold = repo.getInvoice(invoiceId)?.invoice.iiko_document_id;
+      recordedBeforeHousehold = repo.getInvoice(invoiceId)?.invoice.iiko_kitchen_document;
       throw new Error('Connection interrupted');
     }
   });
   const first = await new IikoInvoiceSync(transport, repo).sync(invoiceId).catch(() => undefined);
-  assert.match(recordedBeforeHousehold || '', /Кухня: DOC-0001/);
+  assert.equal(recordedBeforeHousehold, 'DOC-0001');
   assert.equal(first?.partial, true);
   assert.match(first?.message || '', /проверьте документы/i);
 
   const afterRestart = await new IikoInvoiceSync(transport, repo).sync(invoiceId);
-  assert.equal(afterRestart.alreadySynced, true);
-  assert.match(afterRestart.documentNumber || '', /DOC-0001/);
+  assert.equal(afterRestart.requiresReview, true);
+  assert.equal(afterRestart.documentNumbers?.kitchen, 'DOC-0001');
+  assert.ok(afterRestart.reviewToken);
   assert.equal(transport.drafts.length, 1);
+  const workflow = new InvoiceWorkflow({ repo, iiko: transport });
+  assert.equal(workflow.confirmIikoDraftFound(invoiceId, afterRestart.reviewToken, '0012'), true);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '🍽 Кухня: DOC-0001, 🏠 Хоз: 0012');
+});
+
+test('finding the kitchen draft after a lost response leaves only household to send', async () => {
+  const { repo, transport } = setup(catalog);
+  const { invoiceId } = repo.saveInvoice(mixed);
+  const token = repo.reserveForIiko(invoiceId, repo.getInvoice(invoiceId)?.invoice.raw_json);
+  assert.ok(token);
+  const workflow = new InvoiceWorkflow({ repo, iiko: transport });
+  assert.equal(workflow.confirmIikoDraftFound(invoiceId, token, '0007'), true);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'confirmed');
+  assert.equal(await workflow.confirmAndSync(invoiceId).then(result => result.success), true);
+  assert.deepEqual(transport.drafts.map(draft => draft.data.warehouse), ['household']);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '🍽 Кухня: 0007, 🏠 Хоз: DOC-0001');
 });
 
 test('kitchen failure leaves the invoice pending for a retry', async () => {
@@ -725,7 +778,7 @@ test('IikoInvoiceSync hides raw fetch failed in catalog-unavailable error messag
   assert.doesNotMatch(res.message || '', /fetch failed/i);
 });
 
-test('IikoInvoiceSync warns on unit mismatch after product/ids enriches unitName', async t => {
+test('IikoInvoiceSync stops on a non-convertible unit mismatch before creating a draft', async t => {
   const { IikoClient } = await import('../src/iiko/client.js');
   t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
     const key = `${init?.method ?? 'GET'} ${new URL(input).pathname}`;
@@ -741,8 +794,6 @@ test('IikoInvoiceSync warns on unit mismatch after product/ids enriches unitName
         { id: 'oil-1', product: 'oil-1', unitName: 'л' }
       ]);
       case 'GET /api/stores/list': return Response.json({ stores: [{ id: 'store' }] });
-      case 'POST /api/documents/create': return Response.json({ data: { id: 'd1', documentNumber: '0011' } });
-      case 'POST /api/documents/save/d1': return Response.json({ error: false });
     }
     throw new Error(`unexpected ${key}`);
   });
@@ -766,8 +817,31 @@ test('IikoInvoiceSync warns on unit mismatch after product/ids enriches unitName
   });
 
   const res = await sync.sync(invoiceId);
+  assert.equal(res.success, false);
+  assert.match(res.message || '', /расхождение единиц.*уп.*л/i);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'pending');
+});
+
+test('an incomplete catalog cannot send gram quantities as kilograms', async t => {
+  const { IikoClient } = await import('../src/iiko/client.js');
+  let unitRequests = 0;
+  const writes = mockIiko(t, {
+    'GET /api/documents/product/short_list': () => Response.json([{ id: 'p1', name: 'Томаты', type: 'GOODS' }]),
+    'POST /api/documents/product/ids': () => ++unitRequests === 1
+      ? invalidLines()
+      : Response.json([{ id: 'p1', unitName: 'кг' }])
+  });
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const sync = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
+  const { invoiceId } = repo.saveInvoice({
+    ...tomatoes(), items: [{ ...tomatoes().items[0], qty: 375, unit: 'г', price: 0.5, sum: 187.5 }]
+  });
+  const res = await sync.sync(invoiceId);
   assert.equal(res.success, true);
-  assert.ok(res.unitWarnings?.some(w => /расхождение единиц/i.test(w) && /уп/.test(w) && /л/.test(w)));
+  assert.equal(unitRequests, 2);
+  const [line] = writes.find(write => write.path === '/api/documents/save/draft-9')?.body.items || [];
+  assert.deepEqual([line.amount, line.price, line.sum], [0.375, 500, 187.5]);
+  assert.match(res.unitWarnings?.[0] || '', /375 г → 0\.375 кг/);
 });
 
 test('IikoClient deduplicates concurrent getProducts calls, respects clearProductsCache, and survives product/ids failure', async t => {

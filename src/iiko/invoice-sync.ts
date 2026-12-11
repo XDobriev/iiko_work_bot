@@ -1,4 +1,4 @@
-import { InvoicesRepository } from '../db/invoices.repo.js';
+import { InvoicesRepository, invoiceVersion } from '../db/invoices.repo.js';
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 import { lineSum } from '../workflow/invoice-rules.js';
@@ -7,6 +7,7 @@ import {
   MatchStatus,
   ProductCatalogMatcher,
   ProductSuggestion,
+  convertMetricAmount,
   metricUnitFactor
 } from './matcher.js';
 import { IikoClient, IikoStaticMeta, IikoSupplier } from './client.js';
@@ -32,6 +33,7 @@ export interface SyncInvoiceResult {
   success: boolean;
   alreadySynced?: boolean;
   rejected?: boolean;
+  stale?: boolean;
   requiresReview?: boolean;
   reviewToken?: string;
   inProgress?: boolean;
@@ -40,7 +42,7 @@ export interface SyncInvoiceResult {
   documentNumbers?: { kitchen?: string; household?: string };
   isMock?: boolean;
   isSplit?: boolean;
-  /** Kitchen draft was created but household failed; invoice is marked synced to avoid a duplicate kitchen draft. */
+  /** Kitchen succeeded and the household draft still needs to finish. */
   partial?: boolean;
   unmatched?: string[];
   unitWarnings?: string[];
@@ -48,10 +50,8 @@ export interface SyncInvoiceResult {
 }
 
 /** The stored label for a split sync; kept in one place so display and storage agree. */
-export function formatSplitDocumentLabel(kitchen?: string, household?: string | null): string {
-  return household === null
-    ? `🍽 Кухня: ${kitchen || '—'} (Хоз склад: ошибка)`
-    : `🍽 Кухня: ${kitchen || '—'}, 🏠 Хоз: ${household || '—'}`;
+export function formatSplitDocumentLabel(kitchen: string, household?: string): string {
+  return `🍽 Кухня: ${kitchen}, 🏠 Хоз: ${household || '—'}`;
 }
 
 interface SyncPlan {
@@ -390,7 +390,7 @@ export class IikoInvoiceSync {
     return { items: analyzed, hasUnmatched: unmatchedNames.length > 0, unmatchedNames };
   }
 
-  async sync(invoiceId: number): Promise<SyncInvoiceResult> {
+  async sync(invoiceId: number, expectedVersion?: string): Promise<SyncInvoiceResult> {
     if (this.inFlight.has(invoiceId)) {
       return {
         success: false,
@@ -403,7 +403,7 @@ export class IikoInvoiceSync {
     this.inFlight.add(invoiceId);
     try {
       // iikoWeb cookie sessions do not tolerate parallel document creation: serialize all syncs.
-      return await this.serialized(() => this.syncNow(invoiceId));
+      return await this.serialized(() => this.syncNow(invoiceId, expectedVersion));
     } finally {
       this.inFlight.delete(invoiceId);
     }
@@ -411,7 +411,7 @@ export class IikoInvoiceSync {
 
   // ---------------------------------------------------------------------------
 
-  private async syncNow(invoiceId: number): Promise<SyncInvoiceResult> {
+  private async syncNow(invoiceId: number, expectedVersion?: string): Promise<SyncInvoiceResult> {
     const domain = this.repo.getInvoice(invoiceId);
     if (!domain) return { success: false, message: 'Накладная не найдена в базе' };
     if (domain.invoice.status === 'synced') {
@@ -424,15 +424,25 @@ export class IikoInvoiceSync {
     if (domain.invoice.status === 'rejected') {
       return { success: false, rejected: true, message: 'Накладная отклонена. Отправка в iiko недоступна.' };
     }
+    const savedKitchen = domain.invoice.iiko_kitchen_document || undefined;
     if (domain.invoice.status === 'needs_review') {
       return {
         success: false, requiresReview: true, documentNumber: domain.invoice.iiko_document_id || undefined,
         reviewToken: domain.invoice.iiko_attempt_token || undefined,
+        partial: Boolean(savedKitchen),
+        documentNumbers: savedKitchen ? { kitchen: savedKitchen, household: domain.invoice.iiko_document_id || undefined } : undefined,
         message: 'Предыдущая отправка требует проверки в iikoWeb.'
       };
     }
+    if (expectedVersion !== undefined && expectedVersion !== invoiceVersion(domain.invoice.raw_json)) {
+      return { success: false, stale: true, message: 'Накладная изменилась. Сверьте актуальную карточку и подтвердите ещё раз.' };
+    }
     if (domain.data.items.length === 0) {
       return { success: false, message: 'В накладной нет позиций. Добавьте хотя бы одну строку перед отправкой в iiko.' };
+    }
+    const invalidQuantity = domain.data.items.find(item => !Number.isFinite(item.qty) || item.qty <= 0);
+    if (invalidQuantity) {
+      return { success: false, message: `Укажите количество больше нуля для позиции «${invalidQuantity.name}».` };
     }
 
     // Only the real iiko catalog: the local stand-in has fake ids and would poison product_mappings.
@@ -465,7 +475,7 @@ export class IikoInvoiceSync {
         };
       }
     }
-    let planned = this.plan(domain.data, products);
+    let planned = this.plan(domain.data, products, Boolean(savedKitchen));
     // If an item didn't match against an older SQLite snapshot, refresh products differentially (already inside serialized()).
     if ('blocked' in planned && planned.blocked.unmatched?.length && productsFromPersistentCache && cachedProductsAgeMs >= SYNC_STALE_RETRY_MS) {
       const refreshed = await this.refreshReferencesLocked({
@@ -475,7 +485,7 @@ export class IikoInvoiceSync {
         allowDifferentialUnits: true
       });
       if (refreshed.products.length > 0) {
-        planned = this.plan(domain.data, refreshed.products);
+        planned = this.plan(domain.data, refreshed.products, Boolean(savedKitchen));
       }
     }
     if ('blocked' in planned) return planned.blocked;
@@ -487,7 +497,7 @@ export class IikoInvoiceSync {
     const warnings = unitWarnings.length ? unitWarnings : undefined;
     const attemptToken = this.repo.reserveForIiko(invoiceId, domain.invoice.raw_json);
     if (!attemptToken) {
-      return { success: false, message: 'Статус накладной изменился. Откройте актуальную карточку.' };
+      return { success: false, stale: true, message: 'Статус накладной изменился. Откройте актуальную карточку.' };
     }
 
     if (!isSplit) {
@@ -501,28 +511,35 @@ export class IikoInvoiceSync {
         documentNumber: res.documentNumber,
         isMock: res.isMock,
         isSplit: false,
-        unitWarnings: warnings,
-        message: joinMessages(res.message, unitWarnings)
+        unitWarnings: res.unitWarnings ?? warnings,
+        message: joinMessages(res.message, res.unitWarnings ?? unitWarnings)
       };
     }
 
-    const [kitchenDraft, householdDraft] = drafts.map(d => d.draft);
-    const kitchen = await this.createDraft(kitchenDraft);
-    if (!kitchen.success) {
-      return this.firstDraftFailed(invoiceId, attemptToken, {
-        ...kitchen, message: `Ошибка отправки накладной «Кухня» в iiko: ${kitchen.message || 'Неизвестная ошибка'}`
-      }, warnings);
+    let kitchenNumber = savedKitchen;
+    let kitchen: IikoDraftResult | undefined;
+    if (!kitchenNumber) {
+      kitchen = await this.createDraft(drafts[0].draft);
+      if (!kitchen.success) {
+        return this.firstDraftFailed(invoiceId, attemptToken, {
+          ...kitchen, message: `Ошибка отправки накладной «Кухня» в iiko: ${kitchen.message || 'Неизвестная ошибка'}`
+        }, warnings);
+      }
+      kitchenNumber = kitchen.documentNumber || kitchen.documentId || '—';
+      if (!this.repo.recordIikoKitchenDraft(invoiceId, attemptToken, kitchenNumber)) {
+        return { success: false, message: 'Статус отправки изменился. Откройте актуальную карточку и проверьте черновик кухни.' };
+      }
     }
 
-    // Keep the kitchen reference even if the process stops during the household request.
-    const unconfirmed = `🍽 Кухня: ${kitchen.documentNumber || '—'} (Хоз склад: результат не подтверждён)`;
-    this.repo.updateInvoiceStatus(invoiceId, 'synced', unconfirmed);
-    const household = await this.createDraft(householdDraft);
+    const household = await this.createDraft(drafts[drafts.length - 1].draft);
+    const sentWarnings = kitchen?.unitWarnings || household.unitWarnings
+      ? [...(kitchen?.unitWarnings ?? []), ...(household.unitWarnings ?? [])]
+      : warnings;
     if (!household.success) {
-      if (!household.requiresReview) {
-        this.repo.updateInvoiceStatus(invoiceId, 'synced', formatSplitDocumentLabel(kitchen.documentNumber, null));
-      } else if (household.documentNumber) {
-        this.repo.updateInvoiceStatus(invoiceId, 'synced', `${unconfirmed}, проверьте №${household.documentNumber}`);
+      if (household.requiresReview) {
+        this.repo.updateInvoiceStatus(invoiceId, 'needs_review', household.documentNumber);
+      } else {
+        this.repo.allowIikoRetry(invoiceId, attemptToken);
       }
       const summary = household.requiresReview
         ? 'результат отправки «Хоз склад» требует проверки'
@@ -531,36 +548,45 @@ export class IikoInvoiceSync {
         success: false,
         partial: true,
         requiresReview: household.requiresReview,
-        documentNumber: kitchen.documentNumber,
-        documentNumbers: { kitchen: kitchen.documentNumber, household: household.documentNumber },
+        reviewToken: household.requiresReview ? attemptToken : undefined,
+        documentNumber: kitchenNumber,
+        documentNumbers: { kitchen: kitchenNumber, household: household.documentNumber },
         isSplit: true,
-        unitWarnings: warnings,
-        message: `Накладная «Кухня» успешно создана в iiko (#${kitchen.documentNumber || '—'}), ${summary}: ${household.message || 'Ошибка отправки'}`
+        unitWarnings: sentWarnings,
+        message: `Накладная «Кухня» успешно создана в iiko (#${kitchenNumber}), ${summary}: ${household.message || 'Ошибка отправки'}`
       };
     }
 
-    const label = formatSplitDocumentLabel(kitchen.documentNumber, household.documentNumber);
+    const householdNumber = household.documentNumber || household.documentId;
+    const label = formatSplitDocumentLabel(kitchenNumber, householdNumber);
     this.repo.updateInvoiceStatus(invoiceId, 'synced', label);
     return {
       success: true,
       documentNumber: label,
-      documentNumbers: { kitchen: kitchen.documentNumber, household: household.documentNumber },
-      isMock: Boolean(kitchen.isMock || household.isMock),
+      documentNumbers: { kitchen: kitchenNumber, household: householdNumber },
+      isMock: Boolean(kitchen?.isMock || household.isMock),
       isSplit: true,
-      unitWarnings: warnings,
-      message: `Создано 2 накладных: Склад Кухня (${kitchen.documentNumber}) и Хоз склад (${household.documentNumber})`
+      unitWarnings: sentWarnings,
+      message: `Создано 2 накладных: Склад Кухня (${kitchenNumber}) и Хоз склад (${householdNumber || '—'})`
     };
   }
 
   private async createDraft(draft: IikoDraft): Promise<IikoDraftResult> {
+    let result: IikoDraftResult;
     try {
-      const result = await this.transport.createDraft(draft);
-      if (result.success) this.persistClientStaticMeta();
-      return result;
+      result = await this.transport.createDraft(draft);
     } catch (err) {
       console.warn('[iiko] Не удалось получить результат отправки:', err);
       return { success: false, requiresReview: true, message: 'Нет подтверждения от iiko. Проверьте документы в iikoWeb.' };
     }
+    if (result.success) {
+      try {
+        this.persistClientStaticMeta();
+      } catch (err) {
+        console.warn('[iiko] Не удалось сохранить справочники после отправки:', err);
+      }
+    }
+    return result;
   }
 
   private firstDraftFailed(invoiceId: number, attemptToken: string, draft: IikoDraftResult, unitWarnings?: string[]): SyncInvoiceResult {
@@ -579,14 +605,21 @@ export class IikoInvoiceSync {
    * Matches every line once and splits by warehouse. Blocks when any line is unmatched
    * (only when a catalog is available at all — without one, the transport decides).
    */
-  private plan(data: InvoiceData, products: CatalogProduct[]): SyncPlan | { blocked: SyncInvoiceResult } {
+  private plan(data: InvoiceData, products: CatalogProduct[], householdOnly: boolean): SyncPlan | { blocked: SyncInvoiceResult } {
     const matcher = products.length > 0 ? new ProductCatalogMatcher(products, this.repo) : null;
     const unmatched: string[] = [];
     const unitWarnings: string[] = [];
     const lines: IikoDraftLine[] = [];
+    const { kitchen, household, indices, isMixed } = partitionItemsByWarehouse(data.items, data.warehouse);
+    if (householdOnly && !isMixed) {
+      return { blocked: { success: false, message: 'Не удалось определить позиции хозсклада. Проверьте накладную перед отправкой.' } };
+    }
+    const lineIndices = householdOnly ? indices.household : data.items.map((_, index) => index);
 
-    for (const item of data.items) {
-      const line: IikoDraftLine = { name: item.name, qty: item.qty, price: item.price, sum: lineSum(item) };
+    for (const index of lineIndices) {
+      const item = data.items[index];
+      const source: NonNullable<IikoDraftLine['source']> = { qty: item.qty, price: item.price, unit: item.unit };
+      const line: IikoDraftLine = { name: item.name, qty: item.qty, price: item.price, sum: lineSum(item), source };
       if (matcher) {
         const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name, false, item.iiko_product_id);
         const match = analysis.match;
@@ -595,10 +628,10 @@ export class IikoInvoiceSync {
           continue;
         }
         if (match.unitMismatch && match.unitWarning) unitWarnings.push(match.unitWarning);
+        source.catalogUnit = match.product.unit;
         const factor = metricUnitFactor(item.unit, match.product.unit);
         if (factor !== 1) {
-          line.qty = Number((item.qty * factor).toPrecision(15));
-          line.price = Number((item.price / factor).toPrecision(15));
+          Object.assign(line, convertMetricAmount(item.qty, item.price, factor));
           unitWarnings.push(`«${item.name}» для iiko: ${item.qty} ${item.unit} → ${line.qty} ${match.product.unit}, сумма сохранена.`);
         }
         if (![line.qty, line.price, line.sum].every(Number.isFinite)) {
@@ -613,7 +646,7 @@ export class IikoInvoiceSync {
       } else if (item.iiko_product_id && !isLocalStandInId(item.iiko_product_id)) {
         line.productId = item.iiko_product_id;
       }
-      lines.push(line);
+      lines[index] = line;
     }
 
     if (unmatched.length > 0) {
@@ -626,7 +659,6 @@ export class IikoInvoiceSync {
       };
     }
 
-    const { kitchen, household, indices, isMixed } = partitionItemsByWarehouse(data.items, data.warehouse);
     const toDraft = (warehouse: WarehouseType, items: InvoiceItem[], at: number[], tag?: string): IikoDraft => ({
       data: {
         ...data,
@@ -642,18 +674,17 @@ export class IikoInvoiceSync {
         isSplit: true,
         unitWarnings,
         drafts: [
-          { warehouse: 'kitchen', draft: toDraft('kitchen', kitchen, indices.kitchen, '[Склад Кухня]') },
+          ...(!householdOnly ? [{ warehouse: 'kitchen' as const, draft: toDraft('kitchen', kitchen, indices.kitchen, '[Склад Кухня]') }] : []),
           { warehouse: 'household', draft: toDraft('household', household, indices.household, '[Хоз склад]') }
         ]
       };
     }
 
     const target: WarehouseType = household.length > 0 ? 'household' : kitchen.length > 0 ? 'kitchen' : (data.warehouse || 'kitchen');
-    const all = data.items.map((_, i) => i);
     return {
       isSplit: false,
       unitWarnings,
-      drafts: [{ warehouse: target, draft: toDraft(target, data.items.map(it => ({ ...it, warehouse: target })), all) }]
+      drafts: [{ warehouse: target, draft: toDraft(target, data.items.map(it => ({ ...it, warehouse: target })), lineIndices) }]
     };
   }
 

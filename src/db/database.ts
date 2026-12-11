@@ -39,6 +39,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
       total_written REAL,
       status TEXT NOT NULL DEFAULT 'pending', -- pending, confirmed, rejected, synced, needs_review
       iiko_attempt_token TEXT,
+      iiko_kitchen_document TEXT,
       iiko_document_id TEXT,
       telegram_user_id INTEGER,
       telegram_chat_id INTEGER,
@@ -47,6 +48,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
       photo_file_id TEXT,
       local_photo_path TEXT,
       raw_json TEXT,
+      recognition_source TEXT,
       model_used TEXT,
       created_at TEXT DEFAULT (datetime('now', 'localtime'))
     );
@@ -56,6 +58,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
   const invoiceColumns = (db.prepare(`PRAGMA table_info(invoices)`).all() as Array<{ name: string }>).map(c => c.name);
   const requiredColumns: Record<string, string> = {
     iiko_attempt_token: 'TEXT',
+    iiko_kitchen_document: 'TEXT',
     restaurant_id: "TEXT DEFAULT 'beyni'",
     warehouse: "TEXT DEFAULT 'kitchen'",
     total_calculated: "REAL NOT NULL DEFAULT 0",
@@ -69,6 +72,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
     photo_file_id: "TEXT",
     local_photo_path: "TEXT",
     raw_json: "TEXT",
+    recognition_source: 'TEXT',
     model_used: "TEXT"
   };
 
@@ -77,6 +81,22 @@ export function getDatabase(customPath?: string): DatabaseSync {
       db.exec(`ALTER TABLE invoices ADD COLUMN ${col} ${colDef};`);
     }
   }
+
+  // Earlier versions stored interrupted split sends as completed documents with a text note.
+  // Recover the kitchen number but require a new household check before allowing a retry.
+  db.exec(`
+    UPDATE invoices SET
+      status = 'needs_review',
+      iiko_attempt_token = lower(hex(randomblob(8))),
+      iiko_kitchen_document = substr(iiko_document_id, length('🍽 Кухня: ') + 1,
+        instr(iiko_document_id, ' (Хоз склад:') - length('🍽 Кухня: ') - 1),
+      iiko_document_id = CASE WHEN instr(iiko_document_id, ', проверьте №') > 0
+        THEN substr(iiko_document_id, instr(iiko_document_id, ', проверьте №') + length(', проверьте №')) END
+    WHERE status = 'synced' AND iiko_kitchen_document IS NULL AND (
+      iiko_document_id LIKE '🍽 Кухня: % (Хоз склад: ошибка)' OR
+      iiko_document_id LIKE '🍽 Кухня: % (Хоз склад: результат не подтверждён)%'
+    );
+  `);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS invoice_items (

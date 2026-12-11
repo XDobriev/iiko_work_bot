@@ -108,6 +108,14 @@ export function metricUnitFactor(rawUnit?: string, catalogUnit?: string): number
   return usesSmallUnit(rawUnit) ? 0.001 : 1000;
 }
 
+export function convertMetricAmount(qty: number, price: number, factor: number): { qty: number; price: number } {
+  if (factor === 1) return { qty, price };
+  return {
+    qty: Number((qty * factor).toPrecision(15)),
+    price: Number((price / factor).toPrecision(15))
+  };
+}
+
 export function checkUnitMismatch(rawUnit?: string, catalogUnit?: string): { mismatch: boolean; warning?: string } {
   if (!rawUnit || !catalogUnit) {
     return { mismatch: false };

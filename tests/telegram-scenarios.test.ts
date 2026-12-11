@@ -194,7 +194,11 @@ test('Telegram onboarding, reports, model overview and access control work throu
   const previous = config.telegram.allowedUserIds;
   config.telegram.allowedUserIds = [user.id];
   t.after(() => { config.telegram.allowedUserIds = previous; });
-  const { bot } = setup();
+  const { bot, repo } = setup();
+  repo.saveInvoice({ ...intakeInvoice, supplier: 'Ферма этого чата' }, { chatId: user.id });
+  for (let i = 0; i < 10; i++) {
+    repo.saveInvoice({ ...intakeInvoice, supplier: 'Чужой чат' }, { chatId: groupChat.id });
+  }
   const calls: Array<{ method: string; payload: Record<string, any> }> = [];
   bot.api.config.use(async (_prev, method, payload) => {
     calls.push({ method, payload });
@@ -217,7 +221,9 @@ test('Telegram onboarding, reports, model overview and access control work throu
     ['new_invoice', 'work_open']);
   assert.match((await command('/help')).payload.text, /Голосовые сообщения/);
   assert.match((await command('/today')).payload.text, /Общая сумма закупок/);
-  assert.match((await command('/history')).payload.text, /Ферма/);
+  const history = await command('/history');
+  assert.match(history.payload.text, /Ферма этого чата/);
+  assert.doesNotMatch(history.payload.text, /Чужой чат/);
   assert.match((await command('/models')).payload.reply_markup.inline_keyboard[0][0].callback_data, /check_models/);
   assert.equal((await command('/export')).method, 'sendDocument');
   const guest = { ...user, id: 456 };

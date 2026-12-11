@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getDatabase } from './database.js';
 import {
   InvoiceData,
+  InvoiceDataSchema,
   InvoiceItem,
   InvoiceRecord,
   InvoiceItemRecord,
@@ -13,10 +14,12 @@ import {
   HistoricalComparison,
   PriceComparisonItem,
   WarehouseType,
-  ModelUsageStat
+  ModelUsageStat,
+  OcrInvoiceFields,
+  OcrItemFields
 } from '../types/index.js';
-import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
-import { invoiceTotal, lineSum, roundMoney } from '../workflow/invoice-rules.js';
+import { classifyItemWarehouse, partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
+import { haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
 import { invoiceDateInMoscow, invoiceDateVariants, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 
 export function normalizeName(name: string): string {
@@ -42,15 +45,18 @@ export interface ProductMappingInput {
   iikoProductId?: string;
 }
 
-type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review';
+type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review' | 'partially_synced';
 
 export type CommitEditOutcome =
   | { ok: true; data: InvoiceData }
-  | { ok: false; reason: EditBlockReason | 'no_snapshot' | 'write_failed' | 'stale' };
+  | { ok: false; reason: EditBlockReason | 'invalid_household' | 'no_snapshot' | 'write_failed' | 'stale' };
+
+type EditFailure = Extract<CommitEditOutcome, { ok: false }>;
+type HouseholdEditOutcome = { ok: true; data: InvoiceData; version: string } | EditFailure;
 
 class WriteFailed extends Error {}
 
-function recoverWriteFailed(err: unknown): CommitEditOutcome | undefined {
+function recoverWriteFailed(err: unknown): EditFailure | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
 }
 
@@ -59,11 +65,11 @@ export function invoiceVersion(rawJson?: string | null): string {
   return crypto.createHash('sha1').update(rawJson ?? '').digest('hex').slice(0, 16);
 }
 
-function readNotesFromRawJson(rawJson?: string | null): string | undefined {
+function readRawInvoice(rawJson?: string | null): { notes?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
   if (!rawJson) return undefined;
   try {
     const parsed = JSON.parse(rawJson);
-    return typeof parsed?.notes === 'string' && parsed.notes ? parsed.notes : undefined;
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
   } catch {
     return undefined;
   }
@@ -78,6 +84,19 @@ export interface SaveInvoiceMeta {
   localPhotoPath?: string;
   restaurantId?: string;
   modelUsed?: string;
+  recognitionSource?: RecognitionSource;
+}
+
+export interface RecognitionSource extends Partial<Pick<InvoiceData, 'date' | 'warehouse' | 'total_written'>> {
+  supplier: InvoiceData['supplier'];
+  items: Array<Pick<InvoiceItem, 'name' | 'unit' | 'qty' | 'price'> & Partial<Pick<InvoiceItem, 'sum' | 'warehouse'>>>;
+}
+
+export interface RecognitionCorrection {
+  field: 'supplier' | 'item';
+  recognized: string;
+  approved: string;
+  supplier?: string;
 }
 
 export interface TelegramInvoiceInput {
@@ -129,8 +148,9 @@ export class InvoicesRepository {
       const insertInvoice = this.db.prepare(`
         INSERT INTO invoices (
           restaurant_id, date, supplier, warehouse, total_calculated, total_written,
-          status, telegram_user_id, telegram_chat_id, telegram_message_id, card_message_id, photo_file_id, local_photo_path, raw_json, model_used
-        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+          status, telegram_user_id, telegram_chat_id, telegram_message_id, card_message_id, photo_file_id, local_photo_path,
+          raw_json, model_used, recognition_source
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       const modelUsed = meta?.modelUsed || data.model_used || null;
@@ -149,7 +169,8 @@ export class InvoicesRepository {
         meta?.photoFileId ?? null,
         meta?.localPhotoPath ?? null,
         JSON.stringify(data),
-        modelUsed
+        modelUsed,
+        meta?.recognitionSource ? JSON.stringify(meta.recognitionSource) : null
       );
 
       const invoiceId = Number(result.lastInsertRowid);
@@ -178,12 +199,15 @@ export class InvoicesRepository {
 
     const itemsStmt = this.db.prepare('SELECT * FROM invoice_items WHERE invoice_id = ? ORDER BY id ASC');
     const items = itemsStmt.all(id) as unknown as InvoiceItemRecord[];
+    const raw = readRawInvoice(invoice.raw_json);
+    const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+    const headerFields = OcrInvoiceFields.parse(raw?.ocr_uncertain_fields);
 
     const data: InvoiceData = {
       date: invoice.date || '',
       supplier: invoice.supplier || 'Не указан',
       warehouse: invoice.warehouse || 'kitchen',
-      items: items.map(it => ({
+      items: items.map((it, index) => ({
         name: it.name,
         qty: it.qty,
         price: it.price,
@@ -191,13 +215,16 @@ export class InvoicesRepository {
         unit: it.unit || undefined,
         warehouse: (it.warehouse as WarehouseType) || classifyItemWarehouse(it.name, undefined, invoice.warehouse || 'kitchen'),
         iiko_product_name: it.iiko_product_name || undefined,
-        iiko_product_id: it.iiko_product_id || undefined
+        iiko_product_id: it.iiko_product_id || undefined,
+        ...(rawItems[index]?.ocr_uncertain_fields ? {
+          ocr_uncertain_fields: OcrItemFields.parse(rawItems[index].ocr_uncertain_fields)
+        } : {})
       })),
       total_written: invoice.total_written ?? null,
-      model_used: invoice.model_used || undefined
+      model_used: invoice.model_used || undefined,
+      ...(headerFields ? { ocr_uncertain_fields: headerFields } : {})
     };
-    const notes = readNotesFromRawJson(invoice.raw_json);
-    if (notes) data.notes = notes;
+    if (typeof raw?.notes === 'string' && raw.notes) data.notes = raw.notes;
 
     return {
       invoice,
@@ -224,7 +251,56 @@ export class InvoicesRepository {
   }
 
   updateInvoiceData(id: number, data: InvoiceData): boolean {
-    return this.inTransaction(() => this.writeInvoiceData(id, data));
+    return this.inTransaction(() => {
+      const current = this.db.prepare('SELECT iiko_kitchen_document FROM invoices WHERE id = ?')
+        .get(id) as Pick<InvoiceRecord, 'iiko_kitchen_document'> | undefined;
+      return Boolean(current && !current.iiko_kitchen_document && this.writeInvoiceData(id, data));
+    });
+  }
+
+  /** Replaces only the unsent part after the kitchen draft has been recorded. */
+  replaceUnsentHousehold(id: number, version: string, items: InvoiceItem[], mappings: ProductMappingInput[]): HouseholdEditOutcome {
+    return this.inTransaction<HouseholdEditOutcome>(() => {
+      const current = this.getInvoice(id);
+      if (!current) return { ok: false, reason: 'not_found' };
+      if (current.invoice.status === 'needs_review') return { ok: false, reason: 'needs_review' };
+      if (current.invoice.status !== 'confirmed' || !current.invoice.iiko_kitchen_document) {
+        return { ok: false, reason: 'partially_synced' };
+      }
+      if (invoiceVersion(current.invoice.raw_json) !== version) return { ok: false, reason: 'stale' };
+
+      const { kitchen, household, indices } = partitionItemsByWarehouse(current.data.items, current.data.warehouse);
+      if (!kitchen.length || !household.length || !items.length || items.some(item => item.warehouse === 'kitchen')) {
+        return { ok: false, reason: 'invalid_household' };
+      }
+      const edited = normalizeInvoiceData({
+        ...current.data,
+        warehouse: 'household',
+        items: items.map(item => ({ ...item, warehouse: 'household' }))
+      }).items;
+      let data = current.data;
+      let updatedVersion = version;
+      if (haveItemsChanged(household, edited) || edited.some((item, index) => lineSum(item) !== lineSum(household[index]))) {
+        const kitchenIndices = new Set(indices.kitchen);
+        const remaining = edited.values();
+        const kept = current.data.items.flatMap((item, index) => {
+          if (kitchenIndices.has(index)) return [item];
+          const replacement = remaining.next();
+          return replacement.done ? [] : [replacement.value];
+        });
+        const next = { ...current.data, items: [...kept, ...remaining] };
+        if (!Number.isFinite(invoiceTotal(next))) return { ok: false, reason: 'invalid_household' };
+        if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+        data = next;
+        updatedVersion = invoiceVersion(JSON.stringify(next));
+      }
+      const unsentNames = new Set(edited.map(item => normalizeName(item.name)));
+      for (const mapping of mappings) {
+        if (!unsentNames.has(normalizeName(mapping.rawName))) continue;
+        this.saveProductMapping(mapping.rawName, mapping.iikoProductName, mapping.iikoProductId);
+      }
+      return { ok: true, data, version: updatedVersion };
+    }, recoverWriteFailed);
   }
 
   /**
@@ -282,9 +358,11 @@ export class InvoicesRepository {
   }
 
   private editBlockReason(id: number): EditBlockReason | null {
-    const row = this.db.prepare('SELECT status FROM invoices WHERE id = ?').get(id) as { status: InvoiceStatus } | undefined;
+    const row = this.db.prepare('SELECT status, iiko_kitchen_document FROM invoices WHERE id = ?')
+      .get(id) as Pick<InvoiceRecord, 'status' | 'iiko_kitchen_document'> | undefined;
     if (!row) return 'not_found';
     if (row.status === 'synced' || row.status === 'rejected' || row.status === 'needs_review') return row.status;
+    if (row.iiko_kitchen_document) return 'partially_synced';
     return null;
   }
 
@@ -416,20 +494,35 @@ export class InvoicesRepository {
     return result.changes > 0 ? token : null;
   }
 
+  recordIikoKitchenDraft(id: number, token: string, document: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE invoices SET iiko_kitchen_document = ?, iiko_document_id = NULL
+      WHERE id = ? AND status = 'needs_review' AND iiko_attempt_token = ? AND iiko_kitchen_document IS NULL
+    `).run(document, id, token);
+    return result.changes > 0;
+  }
+
   allowIikoRetry(id: number, token: string): boolean {
     const result = this.db.prepare(`
-      UPDATE invoices SET status = 'pending', iiko_document_id = NULL, iiko_attempt_token = NULL
+      UPDATE invoices SET status = CASE WHEN iiko_kitchen_document IS NULL THEN 'pending' ELSE 'confirmed' END,
+        iiko_document_id = NULL, iiko_attempt_token = NULL
       WHERE id = ? AND status = 'needs_review' AND iiko_attempt_token = ?
     `).run(id, token);
     return result.changes > 0;
   }
 
-  confirmIikoDraftFound(id: number, token: string, documentNumber: string): boolean {
+  confirmIikoDraftFound(id: number, token: string, documentNumber: string, completion?: {
+    kitchenOnly?: boolean;
+    documentLabel?: string;
+  }): boolean {
+    const kitchen = completion?.kitchenOnly ? documentNumber : null;
     const result = this.db.prepare(`
-      UPDATE invoices SET status = 'synced', iiko_document_id = ?, iiko_attempt_token = NULL
+      UPDATE invoices SET status = ?, iiko_document_id = ?, iiko_attempt_token = NULL,
+        iiko_kitchen_document = COALESCE(?, iiko_kitchen_document)
       WHERE id = ? AND status = 'needs_review' AND iiko_attempt_token = ?
         AND (iiko_document_id IS NULL OR iiko_document_id = ?)
-    `).run(documentNumber, id, token, documentNumber);
+    `).run(kitchen ? 'confirmed' : 'synced', kitchen ? null : completion?.documentLabel ?? documentNumber,
+      kitchen, id, token, documentNumber);
     return result.changes > 0;
   }
 
@@ -837,6 +930,63 @@ export class InvoicesRepository {
 
   // --- Memory Context & Analytics ---
 
+  getRecognitionCorrections(restaurantId = 'beyni'): RecognitionCorrection[] {
+    const rows = this.db.prepare(`
+      SELECT recognition_source, raw_json FROM invoices
+      WHERE restaurant_id = ? AND status = 'synced' AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
+      ORDER BY id DESC LIMIT 50
+    `).all(restaurantId) as Array<{ recognition_source: string; raw_json: string }>;
+    const corrections = new Map<string, RecognitionCorrection | null>();
+    const remember = (correction: RecognitionCorrection) => {
+      const { field, supplier, recognized, approved } = correction;
+      const before = normalizeName(recognized);
+      const after = normalizeName(approved);
+      if (!before || !after || before === 'не указан' || after === 'не указан' || before === after) return;
+      const key = JSON.stringify([field, normalizeName(supplier || ''), before]);
+      const previous = corrections.get(key);
+      if (previous === null || (previous && normalizeName(previous.approved) !== after)) {
+        corrections.set(key, null);
+      } else if (!previous) {
+        corrections.set(key, correction);
+      }
+    };
+
+    for (const row of rows) {
+      let source: RecognitionSource;
+      let verified: InvoiceData;
+      try {
+        source = JSON.parse(row.recognition_source) as RecognitionSource;
+        const parsed = InvoiceDataSchema.safeParse(JSON.parse(row.raw_json));
+        if (!Array.isArray(source?.items) || !parsed.success) continue;
+        verified = parsed.data;
+      } catch {
+        continue;
+      }
+      if (source.supplier && verified.supplier) {
+        remember({ field: 'supplier', recognized: source.supplier, approved: verified.supplier });
+      }
+
+      // Only pair lines that are unique in both versions, independently of their order.
+      const keyOf = (item: Pick<InvoiceItem, 'qty' | 'price'>) => `${item.qty}:${item.price}`;
+      const byAmount = (items: RecognitionSource['items']) => {
+        const result = new Map<string, RecognitionSource['items'][number] | null>();
+        for (const item of items) {
+          const key = keyOf(item);
+          result.set(key, result.has(key) ? null : item);
+        }
+        return result;
+      };
+      const originals = byAmount(source.items);
+      for (const [key, approved] of byAmount(verified.items)) {
+        const original = originals.get(key);
+        if (!original || !approved) continue;
+        const label = (item: Pick<InvoiceItem, 'name' | 'unit'>) => [item.name, item.unit].filter(Boolean).join(' · ');
+        remember({ field: 'item', recognized: label(original), approved: label(approved), supplier: verified.supplier });
+      }
+    }
+    return [...corrections.values()].filter((value): value is RecognitionCorrection => value !== null).slice(0, 20);
+  }
+
   getKnownItems(limit: number = 100, restaurantId = 'beyni'): string[] {
     const stmt = this.db.prepare(`
       SELECT DISTINCT ii.name
@@ -854,9 +1004,9 @@ export class InvoicesRepository {
       SELECT ii.name, ii.unit, COUNT(*) as cnt
       FROM invoice_items ii
       JOIN invoices i ON ii.invoice_id = i.id
-      WHERE i.restaurant_id = ? AND ii.name IS NOT NULL
+      WHERE i.restaurant_id = ? AND i.status = 'synced' AND ii.name IS NOT NULL
       GROUP BY ii.name, ii.unit
-      ORDER BY cnt DESC LIMIT ?
+      ORDER BY cnt DESC, MAX(ii.id) DESC LIMIT ?
     `);
     const rows = stmt.all(restaurantId, limit) as Array<{ name: string; unit?: string }>;
     return rows.map(r => ({ name: r.name, unit: r.unit || undefined }));
@@ -866,20 +1016,20 @@ export class InvoicesRepository {
     const stmt = this.db.prepare(`
       SELECT DISTINCT supplier
       FROM invoices
-      WHERE restaurant_id = ? AND supplier != 'Не указан'
+      WHERE restaurant_id = ? AND status = 'synced' AND supplier != 'Не указан'
       ORDER BY id DESC LIMIT ?
     `);
     const rows = stmt.all(restaurantId, limit) as { supplier: string }[];
     return rows.map(r => r.supplier);
   }
 
-  getRecentInvoices(limit: number = 10, restaurantId = 'beyni'): InvoiceRecord[] {
+  getRecentInvoices(limit: number = 10, restaurantId = 'beyni', chatId?: number): InvoiceRecord[] {
     const stmt = this.db.prepare(`
       SELECT * FROM invoices
-      WHERE restaurant_id = ?
+      WHERE restaurant_id = ? AND (? IS NULL OR telegram_chat_id = ?)
       ORDER BY id DESC LIMIT ?
     `);
-    return stmt.all(restaurantId, limit) as unknown as InvoiceRecord[];
+    return stmt.all(restaurantId, chatId ?? null, chatId ?? null, limit) as unknown as InvoiceRecord[];
   }
 
   getInvoiceWorkList(chatId: number, limit: number, offset: number) {

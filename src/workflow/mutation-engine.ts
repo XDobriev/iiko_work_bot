@@ -84,6 +84,8 @@ const BLOCK_MESSAGES: Record<Exclude<CommitEditOutcome, { ok: true }>['reason'],
   synced: 'Накладная уже была создана в iiko и не может быть изменена.',
   rejected: 'Накладная отклонена. Редактирование недоступно.',
   needs_review: 'Накладная ждёт проверки в iikoWeb. Редактирование пока недоступно.',
+  partially_synced: 'Черновик кухни уже создан в iiko. Откройте редактор хозсклада из карточки.',
+  invalid_household: 'Оставьте хотя бы одну позицию хозсклада с корректной суммой. Строки кухни уже отправлены.',
   no_snapshot: 'Нет предыдущих сохраненных правок для отмены.',
   write_failed: 'Не удалось сохранить изменения в базе',
   stale: 'Накладная изменилась, пока обрабатывалась правка. Посмотрите актуальную карточку и повторите правку.'
@@ -106,6 +108,15 @@ export class InvoiceMutationEngine {
    */
   public applyData(invoiceId: number, data: InvoiceData, mappings: ProductMappingInput[] = []): EditInvoiceResult {
     return this.commitSync(invoiceId, () => ({ ok: true, next: data, mappings, message: 'Накладная успешно обновлена' }));
+  }
+
+  public applyHouseholdData(
+    invoiceId: number, version: string, items: InvoiceItem[], mappings: ProductMappingInput[]
+  ): Committed<{ version: string }> | (Failed & { stale?: boolean }) {
+    if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
+    const outcome = this.deps.repo.replaceUnsentHousehold(invoiceId, version, items, mappings);
+    if (!outcome.ok) return { success: false, message: BLOCK_MESSAGES[outcome.reason], stale: outcome.reason === 'stale' };
+    return this.finish(invoiceId, outcome, 'Позиции хозсклада сохранены', { version: outcome.version });
   }
 
   /** Deterministic regex/text command edit. */
@@ -214,6 +225,7 @@ export class InvoiceMutationEngine {
     if (domain.invoice.status === 'synced' || domain.invoice.status === 'rejected' || domain.invoice.status === 'needs_review') {
       return { success: false, message: BLOCK_MESSAGES[domain.invoice.status] };
     }
+    if (domain.invoice.iiko_kitchen_document) return { success: false, message: BLOCK_MESSAGES.partially_synced };
     return domain;
   }
 

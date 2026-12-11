@@ -5,6 +5,8 @@ import { lineSum } from '../workflow/invoice-rules.js';
 
 const tableAmount = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 2 });
 const tableQuantity = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 6 });
+const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', total_written: 'итог на фото', items: 'полнота списка позиций' };
+const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
 
 export function escapeHtml(str: any): string {
   return String(str ?? '')
@@ -109,6 +111,13 @@ export function formatInvoiceMessage(
     `🏭 <b>Склад:</b> ${whName}`,
     ''
   ];
+
+  const ocrHeader = (data.ocr_uncertain_fields ?? []).map(field => ocrInvoiceLabels[field]);
+  const ocrRows = data.items.flatMap((item, index) => item.ocr_uncertain_fields?.length
+    ? [`№${index + 1} — ${item.ocr_uncertain_fields.map(field => ocrItemLabels[field]).join(', ')}`] : []);
+  const review = [...ocrHeader, ...ocrRows.slice(0, 6)];
+  if (ocrRows.length > 6) review.push(`ещё позиций: ${ocrRows.length - 6}`);
+  if (review.length) lines.push(`⚠️ <b>Сверка с фото</b>\n${escapeHtml(review.join(' · '))}\n`);
 
   // Duplicate warning
   if (comparison.isDuplicate) {

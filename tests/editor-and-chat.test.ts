@@ -157,7 +157,7 @@ test('renderSyncOutcome asks staff to verify an uncertain draft before any retry
   const partial = renderSyncOutcome('CARD', {
     success: false, partial: true, requiresReview: true, documentNumbers: { kitchen: 'K-1' }
   });
-  assert.equal(partial.reviewButton, undefined);
+  assert.equal(partial.reviewButton, true);
   assert.match(partial.cardText || '', /Результат не подтверждён.*Сначала проверьте/s);
 });
 

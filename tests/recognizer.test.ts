@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   detectImageMimeType,
   GEMINI_INVOICE_RESPONSE_SCHEMA,
+  GEMINI_PHOTO_RESPONSE_SCHEMA,
   GeminiInvoiceRecognizer
 } from '../src/gemini/recognizer.js';
 import { InvoiceDataSchema } from '../src/types/index.js';
@@ -32,6 +33,52 @@ test('GEMINI_INVOICE_RESPONSE_SCHEMA defines required schema fields', () => {
   assert.ok(GEMINI_INVOICE_RESPONSE_SCHEMA.properties.warehouse);
   assert.ok(GEMINI_INVOICE_RESPONSE_SCHEMA.properties.items);
   assert.deepStrictEqual(GEMINI_INVOICE_RESPONSE_SCHEMA.required, ['date', 'supplier', 'warehouse', 'items']);
+});
+
+test('a disputed quantity triggers another photo reading even when both readings have the same total', async t => {
+  const recognizer = new GeminiInvoiceRecognizer('fake-key', {
+    photoModels: ['fast-lite'], complexModels: ['deep-pro']
+  });
+  const source = { date: '15.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 240 };
+  const prompts: string[] = [];
+  const models: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    prompts.push(body.contents[0].parts[0].text);
+    assert.deepEqual(body.generationConfig.responseSchema, GEMINI_PHOTO_RESPONSE_SCHEMA);
+    models.push(new URL(input).pathname.split('/').pop()?.split(':')[0] || '');
+    const item = models.length === 1
+      ? { name: 'Лук', unit: 'кг', qty: 20, price: 12, sum: 240, ocr_uncertain_fields: ['qty'] }
+      : { name: 'Лук', unit: 'кг', qty: 2, price: 120, sum: 240, ocr_uncertain_fields: [] };
+    const text = JSON.stringify({ ...source, ocr_uncertain_fields: [], items: [item] });
+    return Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+  });
+
+  const result = await recognizer.recognize(Buffer.from([0xff, 0xd8, 0xff]));
+  assert.deepEqual(models, ['fast-lite', 'deep-pro']);
+  assert.match(prompts[1], /Прочитай накладную заново с изображения/);
+  assert.equal(result.items[0].qty, 20);
+  assert.equal(result.items[0].sum, 240);
+  assert.deepEqual(result.items[0].ocr_uncertain_fields, ['qty', 'price']);
+});
+
+test('a repeat reading cannot pick its own disputed grand total to win a comparison', async t => {
+  const recognizer = new GeminiInvoiceRecognizer('fake-key', ['mock-reader']);
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    const text = JSON.stringify({
+      date: '15.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: calls === 1 ? 200 : 300,
+      items: [{ name: 'Лук', unit: 'кг', qty: calls === 1 ? 2 : 6, price: 50, sum: calls === 1 ? 100 : 300 }]
+    });
+    return Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+  });
+  const result = await recognizer.recognize(Buffer.from([0xff, 0xd8, 0xff]));
+  assert.equal(calls, 2);
+  assert.equal(result.total_written, 200);
+  assert.equal(result.items[0].qty, 2);
+  assert.deepEqual(result.ocr_uncertain_fields, ['total_written']);
+  assert.deepEqual(result.items[0].ocr_uncertain_fields, ['qty', 'sum']);
 });
 
 test('InvoiceDataSchema validates compliant JSON and gracefully sanitizes fields', () => {
@@ -265,7 +312,7 @@ test('Cascade escalation falls back to initialResult if escalation does not impr
   assert.strictEqual(result.items.length, 1);
 });
 
-test('Voice edit uses voice candidate models', async () => {
+test('voice edits use voice models and keep photo review notes', async () => {
   const recognizer = new GeminiInvoiceRecognizer('fake-key', {
     models: ['gen-model'],
     voiceModels: ['voice-whisper', 'voice-transcribe']
@@ -281,15 +328,20 @@ test('Voice edit uses voice candidate models', async () => {
         warehouse: 'kitchen',
         items: [{ name: 'Мясо', qty: 2, price: 500, sum: 1000 }]
       },
-      summary: 'Добавлено мясо'
+      summary: 'Уточнено количество'
     };
   };
 
   const audioBuf = Buffer.from([0x01, 0x02, 0x03]);
-  await recognizer.recognizeVoiceEdit(
-    { date: '15.11.2026', supplier: 'Бойня', warehouse: 'kitchen', items: [] },
+  const result = await recognizer.recognizeVoiceEdit(
+    {
+      date: '15.11.2026', supplier: 'Бойня', warehouse: 'kitchen', total_written: null, ocr_uncertain_fields: ['supplier'],
+      items: [{ name: 'Мясо', qty: 1, price: 500, sum: 500, ocr_uncertain_fields: ['price'] }]
+    },
     audioBuf
   );
 
   assert.strictEqual(taskUsed, 'voice');
+  assert.deepEqual(result.data.ocr_uncertain_fields, ['supplier']);
+  assert.deepEqual(result.data.items[0].ocr_uncertain_fields, ['price']);
 });

@@ -14,6 +14,7 @@ export interface Config {
     timeoutMs: number;
     stalledTimeoutMs: number;
     pingTimeoutMs: number;
+    vertexOcr?: { endpoint: string; serviceAccountJson: string };
   };
   telegram: {
     token: string;
@@ -100,7 +101,11 @@ export const config: Config = {
     complexModels: parseModelList(process.env.GEMINI_MODELS_COMPLEX, undefined, ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.5-flash-lite']),
     timeoutMs: parseInt(process.env.GEMINI_TIMEOUT_MS || '120000', 10) || 120000,
     stalledTimeoutMs: parseInt(process.env.GEMINI_STALLED_TIMEOUT_MS || '25000', 10) || 25000,
-    pingTimeoutMs: parseInt(process.env.GEMINI_PING_TIMEOUT_MS || '35000', 10) || 35000
+    pingTimeoutMs: parseInt(process.env.GEMINI_PING_TIMEOUT_MS || '35000', 10) || 35000,
+    vertexOcr: process.env.GEMINI_VERTEX_PHOTO_ENDPOINT?.trim() ? {
+      endpoint: process.env.GEMINI_VERTEX_PHOTO_ENDPOINT.trim(),
+      serviceAccountJson: process.env.GEMINI_VERTEX_SERVICE_ACCOUNT_JSON || ''
+    } : undefined
   },
   telegram: {
     token: process.env.TELEGRAM_TOKEN || '',
