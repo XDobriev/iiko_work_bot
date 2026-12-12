@@ -676,7 +676,7 @@ export class IikoClient implements IikoTransport {
         isAutomatic: false,
         invoice: '',
         invoiceDate: '',
-        incomingDocumentNumber: null,
+        incomingDocumentNumber: invoice.supplier_invoice_number?.trim() || null,
         transportInvoiceNumber: null,
         externalOrderNumber: null,
         mapping_value: '',

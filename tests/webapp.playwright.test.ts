@@ -135,6 +135,7 @@ test('Playwright: displays the photo and edits while iiko loads, then lists new 
     assert.ok(photoPanel && mobileForm && photoPanel.y < mobileForm.y, 'phone layout keeps the photo above the fields');
 
     await page.fill('#supplier-input', 'ООО Ферма');
+    await page.fill('#supplier-number-input', '00Б-7/1');
     await page.fill('.price-input', '123');
     await page.fill('#written-total-input', '123');
     assert.match(await page.locator('#iiko-badge-0').innerText(), /Не сверено/);
@@ -152,10 +153,12 @@ test('Playwright: displays the photo and edits while iiko loads, then lists new 
     assert.equal(await page.locator('.price-input').inputValue(), '123');
     await page.evaluate(() => (window as any).saveInvoice());
     assert.equal(repo.getInvoiceData(first)?.supplier, 'ООО Ферма');
+    assert.equal(repo.getInvoiceData(first)?.supplier_invoice_number, '00Б-7/1');
     assert.equal(repo.getInvoiceData(first)?.total_written, 123);
     assert.equal(repo.getInvoiceData(first)?.items[0].iiko_product_name, '|Т| Лук репчатый');
     await page.locator('#invoice-picker').selectOption(String(next));
     await page.waitForFunction(() => (document.getElementById('photo-review') as HTMLElement).hidden);
+    assert.equal(await page.inputValue('#supplier-number-input'), '');
   } finally {
     releaseCatalog();
     await browser.close();
@@ -286,6 +289,7 @@ test('Playwright: corrects and sends only the unsent household part from a parti
     await quantity.waitFor();
     assert.equal(await page.locator('.item-name-input').inputValue(), 'Перчатки');
     assert.equal(await page.locator('#supplier-input').isDisabled(), true);
+    assert.equal(await page.locator('#supplier-number-input').isDisabled(), true);
     assert.equal(await page.locator('#wh-kitchen').isDisabled(), true);
     assert.equal(await page.locator('.item-wh-badge').isDisabled(), true);
     assert.equal(await page.locator('#written-total-input').isHidden(), true);

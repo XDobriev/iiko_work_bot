@@ -30,6 +30,7 @@ test('GEMINI_INVOICE_RESPONSE_SCHEMA defines required schema fields', () => {
   assert.strictEqual(GEMINI_INVOICE_RESPONSE_SCHEMA.type, 'OBJECT');
   assert.ok(GEMINI_INVOICE_RESPONSE_SCHEMA.properties.date);
   assert.ok(GEMINI_INVOICE_RESPONSE_SCHEMA.properties.supplier);
+  assert.equal(GEMINI_PHOTO_RESPONSE_SCHEMA.properties.supplier_invoice_number.type, 'STRING');
   assert.ok(GEMINI_INVOICE_RESPONSE_SCHEMA.properties.warehouse);
   assert.ok(GEMINI_INVOICE_RESPONSE_SCHEMA.properties.items);
   assert.deepStrictEqual(GEMINI_INVOICE_RESPONSE_SCHEMA.required, ['date', 'supplier', 'warehouse', 'items']);
@@ -39,7 +40,7 @@ test('a disputed quantity triggers another photo reading even when both readings
   const recognizer = new GeminiInvoiceRecognizer('fake-key', {
     photoModels: ['fast-lite'], complexModels: ['deep-pro']
   });
-  const source = { date: '15.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 240 };
+  const source = { date: '15.11.2026', supplier: 'Ферма', supplier_invoice_number: ' 00А-27/3 ', warehouse: 'kitchen', total_written: 240 };
   const prompts: string[] = [];
   const models: string[] = [];
   t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
@@ -56,6 +57,7 @@ test('a disputed quantity triggers another photo reading even when both readings
 
   const result = await recognizer.recognize(Buffer.from([0xff, 0xd8, 0xff]));
   assert.deepEqual(models, ['fast-lite', 'deep-pro']);
+  assert.equal(result.supplier_invoice_number, '00А-27/3');
   assert.match(prompts[1], /Прочитай накладную заново с изображения/);
   assert.equal(result.items[0].qty, 20);
   assert.equal(result.items[0].sum, 240);

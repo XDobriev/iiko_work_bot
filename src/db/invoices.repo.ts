@@ -78,7 +78,7 @@ export function invoiceVersion(rawJson?: string | null): string {
   return crypto.createHash('sha1').update(rawJson ?? '').digest('hex').slice(0, 16);
 }
 
-function readRawInvoice(rawJson?: string | null): { notes?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
+function readRawInvoice(rawJson?: string | null): { notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
   if (!rawJson) return undefined;
   try {
     const parsed = JSON.parse(rawJson);
@@ -100,7 +100,7 @@ export interface SaveInvoiceMeta {
   recognitionSource?: RecognitionSource;
 }
 
-export interface RecognitionSource extends Partial<Pick<InvoiceData, 'date' | 'warehouse' | 'total_written' | 'ocr_uncertain_fields'>> {
+export interface RecognitionSource extends Partial<Pick<InvoiceData, 'date' | 'supplier_invoice_number' | 'warehouse' | 'total_written' | 'ocr_uncertain_fields'>> {
   supplier: InvoiceData['supplier'];
   items: Array<Pick<InvoiceItem, 'name' | 'unit' | 'qty' | 'price'> & Partial<Pick<InvoiceItem, 'sum' | 'warehouse' | 'ocr_uncertain_fields'>>>;
 }
@@ -251,6 +251,9 @@ export class InvoicesRepository {
       ...(headerFields ? { ocr_uncertain_fields: headerFields } : {})
     };
     if (typeof raw?.notes === 'string' && raw.notes) data.notes = raw.notes;
+    if (typeof raw?.supplier_invoice_number === 'string' && raw.supplier_invoice_number.trim()) {
+      data.supplier_invoice_number = raw.supplier_invoice_number.trim();
+    }
 
     return {
       invoice,

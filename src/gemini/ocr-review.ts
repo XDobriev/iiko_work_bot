@@ -5,6 +5,7 @@ import { roundMoney } from '../workflow/invoice-rules.js';
 
 function normalizedField(field: string, value: string | number | null | undefined) {
   if (typeof value === 'string') {
+    if (field === 'supplier_invoice_number') return value.trim();
     return field === 'date' ? normalizeInvoiceDate(value) ?? value.trim() : normalizeName(value);
   }
   return typeof value === 'number' && field !== 'qty' ? roundMoney(value) : value;

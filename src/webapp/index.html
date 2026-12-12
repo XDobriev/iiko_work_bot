@@ -862,8 +862,14 @@
           <datalist id="suppliers-list"></datalist>
           <p class="reference-status" id="supplier-status" aria-live="polite"></p>
         </div>
+      </div>
+      <div class="input-row">
+        <div class="form-group" style="flex: 1.4;">
+          <label class="form-label" for="supplier-number-input">№ накладной поставщика</label>
+          <input type="text" id="supplier-number-input" placeholder="Без номера" autocomplete="off" oninput="markDirty()">
+        </div>
         <div class="form-group" style="flex: 1;">
-          <label class="form-label">Дата</label>
+          <label class="form-label" for="date-input">Дата</label>
           <input type="text" id="date-input" placeholder="ДД.ММ.ГГГГ" oninput="markDirty()">
         </div>
       </div>
@@ -1700,7 +1706,7 @@
     }
 
     // Render items list
-    const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', total_written: 'итог на фото', items: 'полнота списка позиций' };
+    const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', supplier_invoice_number: 'номер накладной поставщика', total_written: 'итог на фото', items: 'полнота списка позиций' };
     const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
 
     function renderItems(status, iikoDocument, iikoKitchenDocument) {
@@ -2031,7 +2037,8 @@
         const result = await response.json();
         reload = Boolean(result.success || result.alreadySynced || result.requiresReview || result.partial || result.stale);
         if (result.success || result.alreadySynced) {
-          showToast(result.isMock ? 'Черновик создан в демо-режиме' : `Черновик в iiko ${result.documentNumber || 'создан'}`, '✅');
+          const duration = result.durationMs == null ? '' : ` · ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
+          showToast(result.isMock ? 'Черновик создан в демо-режиме' : `${result.isSplit ? 'Черновики' : 'Черновик'} в iiko ${result.documentNumber || 'создан'}${duration}`, '✅');
         } else {
           showToast(result.message || 'Не удалось создать черновик', '⚠️');
         }
@@ -2069,6 +2076,7 @@
       syncItemsFromDom();
 
       invoiceData.supplier = document.getElementById('supplier-input').value.trim() || 'Не указан';
+      invoiceData.supplier_invoice_number = document.getElementById('supplier-number-input').value.trim() || null;
       invoiceData.date = document.getElementById('date-input').value.trim() || invoiceData.date;
 
       // Extract confirmed mappings to persist in SQLite
@@ -2119,6 +2127,7 @@
           if (tg?.initData && saved.data) {
             invoiceData = saved.data;
             document.getElementById('supplier-input').value = invoiceData.supplier || '';
+            document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
             document.getElementById('date-input').value = invoiceData.date || '';
             document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
             renderSupplierStatus();
@@ -2397,6 +2406,7 @@
           }
 
           document.getElementById('supplier-input').value = invoiceData.supplier || '';
+          document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
           document.getElementById('date-input').value = invoiceData.date || '';
           document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
           renderSupplierStatus();

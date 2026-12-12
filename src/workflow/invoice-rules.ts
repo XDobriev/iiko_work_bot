@@ -107,6 +107,7 @@ export function hasInvoiceChanged(prev: InvoiceData, next: InvoiceData): boolean
   return (
     haveItemsChanged(next.items, prev.items) ||
     next.supplier !== prev.supplier ||
+    next.supplier_invoice_number !== prev.supplier_invoice_number ||
     next.date !== prev.date ||
     next.warehouse !== prev.warehouse ||
     (next.total_written ?? null) !== (prev.total_written ?? null) ||

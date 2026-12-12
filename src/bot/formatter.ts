@@ -6,7 +6,7 @@ import { currentPackageConversion, currentPackageSuggestion, lineSum } from '../
 
 const tableAmount = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 2 });
 const tableQuantity = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 6 });
-const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', total_written: 'итог на фото', items: 'полнота списка позиций' };
+const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', supplier_invoice_number: 'номер накладной поставщика', total_written: 'итог на фото', items: 'полнота списка позиций' };
 const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
 
 export function escapeHtml(str: any): string {
@@ -108,6 +108,7 @@ export function formatInvoiceMessage(
 
   const lines: string[] = [
     `📋 <b>Накладная #${invoiceId}</b>`,
+    ...(data.supplier_invoice_number ? [`<b>Номер поставщика:</b> <code>${escapeHtml(data.supplier_invoice_number)}</code>`] : []),
     `📅 <b>Дата:</b> <code>${escapeHtml(data.date || 'Не указана')}</code>  |  🚛 <b>Поставщик:</b> <code>${escapeHtml(data.supplier || 'Не указан')}</code>`,
     `🏭 <b>Склад:</b> ${whName}`,
     ''

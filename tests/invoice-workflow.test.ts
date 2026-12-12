@@ -227,6 +227,47 @@ test('a configured supplier package converts the matched photo line without chan
   assert.equal(unclearInvoice.data.items[0].package_conversion, undefined);
 });
 
+test('six checked lines split into two drafts, keeping the supplier reference separate from both iiko numbers', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const supplier = 'ИП Оздоев (Пчелка)';
+  const iiko = new InMemoryIikoTransport({ products: [
+    { id: 'cream', name: 'Сметана', unit: 'кг', containers: [{ id: 'bucket', name: 'Ведро', count: 2.5 }] },
+    { id: 'milk', name: 'Молоко', unit: 'л' },
+    { id: 'kefir', name: 'Кефир', unit: 'л' },
+    { id: 'foil', name: 'Фольга', unit: 'шт' },
+    { id: 'glove', name: 'Перчатки черные', unit: 'шт' }
+  ] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '01.12.2026', supplier, warehouse: 'kitchen', total_written: 5292,
+    items: [
+      { name: 'Фольга', qty: 2, price: 730, sum: 1460, unit: 'шт', warehouse: 'household' },
+      ...['M', 'L'].map(size => ({ name: 'Перчатки ' + size, iiko_product_id: 'glove', iiko_product_name: 'Перчатки черные',
+        qty: 2, price: 220, sum: 440, unit: 'шт', warehouse: 'household' as const })),
+      { name: 'Сметана', iiko_product_id: 'cream', qty: 5, price: 152, sum: 760, unit: 'кг', warehouse: 'kitchen',
+        package_conversion: { supplier, productId: 'cream', sourceQty: 2, sourceUnit: 'ведро',
+          unitsPerPackage: 2.5, targetUnit: 'кг', containerId: 'bucket' } },
+      { name: 'Молоко', qty: 16, price: 125, sum: 2000, unit: 'л', warehouse: 'kitchen' },
+      { name: 'Кефир', qty: 2, price: 96, sum: 192, unit: 'л', warehouse: 'kitchen' }
+    ]
+  });
+  assert.equal(repo.getInvoiceData(invoiceId)?.supplier_invoice_number, undefined);
+  const oldVersion = repo.getInvoiceVersion(invoiceId)!;
+  const edit = workflow.applyTextEdit(invoiceId, 'Номер накладной: № 00А-7/1');
+  assert.match(edit.cardText || '', /00А-7\/1/);
+  assert.equal((await workflow.confirmAndSync(invoiceId, oldVersion)).stale, true);
+  const result = await workflow.confirmAndSync(invoiceId, repo.getInvoiceVersion(invoiceId)!);
+  assert.equal(result.success, true, result.message);
+  assert.deepEqual(result.documentNumbers, { kitchen: 'DOC-0001', household: 'DOC-0002' });
+  assert.deepEqual(iiko.drafts.map(d => [d.data.warehouse, d.data.supplier_invoice_number,
+    d.lines.map(l => l.productId), d.lines.reduce((a, l) => a + l.sum, 0)]), [
+    ['kitchen', '00А-7/1', ['cream', 'milk', 'kefir'], 2952],
+    ['household', '00А-7/1', ['foil', 'glove', 'glove'], 2340]
+  ]);
+});
+
 test('approved photo corrections teach supplier packaging without a remember command', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
@@ -447,7 +488,7 @@ test('recognized and corrected invoice creates one iiko draft in the selected wa
   const workflow = new InvoiceWorkflow({
     repo, photosDir, iiko: iikoClient,
     recognizer: new MockRecognizer({
-      date: '20.11.2026', supplier: 'Ферма', warehouse: 'kitchen',
+      date: '20.11.2026', supplier: 'Ферма', supplier_invoice_number: '0029514', warehouse: 'kitchen',
       total_written: null,
       items: [{ name: 'Лук', qty: 2, price: 50, sum: 100, unit: 'кг' }]
     })
@@ -467,6 +508,7 @@ test('recognized and corrected invoice creates one iiko draft in the selected wa
   const synced = await workflow.confirmAndSync(invoiceId);
   assert.equal(synced.success, true, synced.message);
   assert.equal(synced.documentNumber, '0001');
+  assert.ok(typeof synced.durationMs === 'number' && synced.durationMs >= 0);
   assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');
   assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '0001');
 
@@ -481,7 +523,11 @@ test('recognized and corrected invoice creates one iiko draft in the selected wa
   assert.equal(header.type, 'INCOMING_INVOICE');
   assert.equal(header.supplier, 'farm');
   assert.equal(header.storage, 'household-storage');
-  const saved = writes[3].body as { status: string; items: Array<Record<string, unknown>> };
+  assert.equal(header.incomingDocumentNumber, '0029514');
+  assert.equal(header.documentNumber, '');
+  const saved = writes[3].body as { status: string; documentNumber: string; incomingDocumentNumber: string; items: Array<Record<string, unknown>> };
+  assert.equal(saved.incomingDocumentNumber, '0029514');
+  assert.equal(saved.documentNumber, '0001');
   assert.equal(saved.status, 'DRAFT');
   assert.equal(saved.items.length, 1);
   const { product, amount, price, sum, storage } = saved.items[0];

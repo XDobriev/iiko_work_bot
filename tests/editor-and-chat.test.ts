@@ -139,6 +139,12 @@ test('renderSyncOutcome: success replaces the card and drops buttons', () => {
   assert.equal(view.reply, undefined);
 });
 
+test('renderSyncOutcome displays elapsed time for both warehouses together', () => {
+  const view = renderSyncOutcome('CARD', { success: true, durationMs: 12560,
+    documentNumbers: { kitchen: '0001', household: '0002' } });
+  assert.match(view.cardText || '', /0001.*0002.*12,6 с/s);
+});
+
 test('renderSyncOutcome: partial split shows the kitchen document and does not offer a retry', () => {
   const view = renderSyncOutcome('CARD', {
     success: false, partial: true, isSplit: true, documentNumbers: { kitchen: 'K-1' }, message: 'хоз упал'

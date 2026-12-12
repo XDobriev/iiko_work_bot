@@ -31,6 +31,8 @@ export interface NomenclatureAnalysisResult {
 
 export interface SyncInvoiceResult {
   success: boolean;
+  /** Total time on the bot, including time queued behind other iiko operations. */
+  durationMs?: number;
   alreadySynced?: boolean;
   rejected?: boolean;
   stale?: boolean;
@@ -416,9 +418,11 @@ export class IikoInvoiceSync {
     }
 
     this.inFlight.add(invoiceId);
+    const started = performance.now();
     try {
       // iikoWeb cookie sessions do not tolerate parallel document creation: serialize all syncs.
-      return await this.serialized(() => this.syncNow(invoiceId, expectedVersion));
+      const result = await this.serialized(() => this.syncNow(invoiceId, expectedVersion));
+      return { ...result, durationMs: Math.round(performance.now() - started) };
     } finally {
       this.inFlight.delete(invoiceId);
     }

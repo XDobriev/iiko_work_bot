@@ -11,6 +11,7 @@ export interface ParseEditResult {
 }
 
 const dateCommand = /^дата\s*[:\-–]\s*(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})$/i;
+const numberCommand = /^номер(?: накладной| поставщика)?\s*:\s*№?\s*(.*)$/i;
 
 /**
  * Safely evaluates math expressions like "4*6.5", "1250/5", "10+2.5", "3*0.38"
@@ -204,6 +205,7 @@ export function extractNameAndWarehouse(
 export function formatEditableInvoice(data: InvoiceData): string {
   const lines: string[] = [];
   lines.push(`Поставщик: ${data.supplier || 'Не указан'}`);
+  if (data.supplier_invoice_number) lines.push(`Номер накладной: ${data.supplier_invoice_number}`);
   lines.push(`Дата: ${data.date || invoiceDateInMoscow()}`);
   lines.push(`Склад: ${data.warehouse === 'household' ? 'Хоз' : 'Кухня'}`);
 
@@ -313,6 +315,11 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     }
 
     // 1b. Metadata commands
+    const number = single.match(numberCommand);
+    if (number) {
+      updated.supplier_invoice_number = number[1].trim() || undefined;
+      return { success: true, data: updated, message: updated.supplier_invoice_number ? 'Номер накладной поставщика обновлён.' : 'Номер накладной поставщика очищен.' };
+    }
     const supMatch = single.match(/^поставщик\s*[:\-–]\s*(.+)$/i);
     if (supMatch) {
       updated.supplier = supMatch[1].trim();
@@ -572,6 +579,11 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
 
   for (const line of lines) {
     // Check metadata in multi-line paste
+    const number = line.match(numberCommand);
+    if (number) {
+      updated.supplier_invoice_number = number[1].trim() || undefined;
+      continue;
+    }
     const sMatch = line.match(/^поставщик\s*[:\-–]\s*(.+)$/i);
     if (sMatch) {
       updated.supplier = sMatch[1].trim();

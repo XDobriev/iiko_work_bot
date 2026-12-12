@@ -50,6 +50,11 @@ export const GEMINI_INVOICE_RESPONSE_SCHEMA = {
       type: 'STRING',
       description: 'Название поставщика'
     },
+    supplier_invoice_number: {
+      type: 'STRING',
+      nullable: true,
+      description: 'Номер накладной поставщика без знака №, с ведущими нулями, буквами и разделителями. Если нет номера, верни null.'
+    },
     warehouse: {
       type: 'STRING',
       enum: ['kitchen', 'household'],
@@ -467,6 +472,7 @@ ${userHintContext}
 Правила:
 1. "date": дата накладной в формате "ДД.ММ.ГГГГ" (если год не указан, поставь текущий год ${currentYear}).
 2. "supplier": перепиши название поставщика из документа или явно названное в аудио. Если оно отсутствует или неразборчиво, верни "Не указан". История поставщиков может помочь прочитать видимое название, но не заменяет его.
+   "supplier_invoice_number": только явно указанный номер самой накладной. Сохрани его как строку без знака №. Не подставляй номер заказа, ИНН, счёт-фактуру или номер из истории. Если номер отсутствует или неразборчив, верни null.
 3. "warehouse": "kitchen" (Склад Кухня — продукты питания, мясо, овощи, бакалея) или "household" (Хоз склад — моющие средства, перчатки, салфетки, уголь, тряпки, упаковка).
 4. "items": массив позиций.
    - "name": понятное наименование товара (на русском языке, без опечаток).
@@ -929,6 +935,7 @@ ${JSON.stringify(currentData, null, 2)}
     };
 
     const result = await this.executeEditGenerateContent(requestBody, 'general');
+    result.data.supplier_invoice_number ??= currentData.supplier_invoice_number;
     mergeOcrReview(result.data, currentData);
     return result;
   }
@@ -972,6 +979,7 @@ ${JSON.stringify(currentData, null, 2)}
     };
 
     const result = await this.executeEditGenerateContent(requestBody, 'voice');
+    result.data.supplier_invoice_number ??= currentData.supplier_invoice_number;
     mergeOcrReview(result.data, currentData);
     return result;
   }

@@ -175,6 +175,7 @@ export class InvoiceWorkflow {
     const recognitionSource = {
       date: data.date,
       supplier: data.supplier,
+      supplier_invoice_number: data.supplier_invoice_number,
       warehouse: data.warehouse,
       total_written: data.total_written,
       ocr_uncertain_fields: data.ocr_uncertain_fields,

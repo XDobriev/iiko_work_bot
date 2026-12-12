@@ -225,6 +225,8 @@ export interface SyncOutcomeView {
 export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResult): SyncOutcomeView {
   if (result.success) {
     const modeNotice = result.isMock ? ' <i>(демо-режим)</i>' : '';
+    const timing = result.durationMs == null || result.isMock ? ''
+      : `\nОтправка в iiko заняла ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
     const warnings = result.unitWarnings || [];
     const hidden = warnings.length - MAX_UNIT_WARNINGS_SHOWN;
     const unitNotice = warnings.length
@@ -237,7 +239,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     return {
       react: '✅',
       keepButtons: false,
-      cardText: withStatus(fullCardText, `\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`)
+      cardText: withStatus(fullCardText, `\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${timing}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`)
     };
   }
 

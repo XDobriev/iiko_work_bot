@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export type WarehouseType = 'kitchen' | 'household';
 
-export const OCR_INVOICE_FIELDS = ['date', 'supplier', 'total_written', 'items'] as const;
+export const OCR_INVOICE_FIELDS = ['date', 'supplier', 'supplier_invoice_number', 'total_written', 'items'] as const;
 export const OCR_ITEM_FIELDS = ['name', 'qty', 'unit', 'price', 'sum'] as const;
 export const OcrInvoiceFields = z.array(z.enum(OCR_INVOICE_FIELDS)).optional().catch(undefined)
   .transform(fields => fields?.length ? [...new Set(fields)] : undefined);
@@ -60,6 +60,7 @@ export const InvoiceItemSchema = z.object({
 export type InvoiceItem = z.infer<typeof InvoiceItemSchema>;
 
 export const InvoiceDataSchema = z.object({
+  supplier_invoice_number: z.string().trim().nullish().transform(value => value || undefined),
   date: z.preprocess((val) => (val == null ? '' : String(val).trim()), z.string().default('')),
   supplier: z.preprocess((val) => (val == null || !String(val).trim() ? 'Не указан' : String(val).trim()), z.string().default('Не указан')),
   warehouse: z.preprocess((val) => {
