@@ -1,4 +1,5 @@
 import { config } from '../config.js';
+import { iikoDispatcher } from './connection.js';
 import {
   CatalogContainer, CatalogProduct, checkUnitMismatch, convertMetricAmount, findUniqueIikoName,
   getUnitCategory, metricUnitFactor, normalizeIikoName, tokenizeName
@@ -100,6 +101,7 @@ export function draftComment(notes?: string | null): string {
 }
 
 export class IikoClient implements IikoTransport {
+  private readonly dispatcher = iikoDispatcher();
   private url: string;
   private login: string;
   private password?: string;
@@ -140,10 +142,13 @@ export class IikoClient implements IikoTransport {
     let lastErr: unknown;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
-        return await fetch(`${this.url}${path}`, {
+        const options = {
           ...init,
+          // @types/node and undici declare separate FormData types for this same dispatcher API.
+          dispatcher: this.dispatcher as unknown as RequestInit['dispatcher'],
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-        });
+        };
+        return await fetch(`${this.url}${path}`, options);
       } catch (err) {
         lastErr = err;
         if (attempt < attempts && isTransientNetworkError(err)) {
@@ -216,6 +221,7 @@ export class IikoClient implements IikoTransport {
     }, retryTransient);
 
     if ((res.status === 401 || res.status === 403) && !retried) {
+      await res.body?.cancel();
       this.cookie = null;
       return this.request<T>(path, init, true);
     }

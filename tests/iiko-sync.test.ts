@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { Socket } from 'node:net';
+import { iikoConnector } from '../src/iiko/connection.js';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { IikoInvoiceSync } from '../src/iiko/invoice-sync.js';
@@ -725,6 +727,45 @@ test('split sync: a failed household save reports partial success without promis
   assert.ok(writes.includes('/api/documents/update_status/d2'), 'unfinished household draft removed');
   assert.doesNotMatch(res.message || '', /можно повторить|\.\./);
   assert.match(res.message || '', /Незавершённый черновик №0002 в iiko удалён/);
+});
+
+test('iiko retries handshake timeouts before handing a single socket to HTTP', () => {
+  const options = { hostname: 'iiko.test', protocol: 'https:', port: '443' };
+  const socket = new Socket();
+  let attempts = 0;
+  let delivered = 0;
+  const connect = iikoConnector((target, callback) => {
+    assert.equal(target, options);
+    if (++attempts < 4) return callback(Object.assign(new Error(), { code: 'UND_ERR_CONNECT_TIMEOUT' }), null);
+    callback(null, socket);
+  });
+  connect(options, (err, result) => {
+    assert.equal(err, null);
+    assert.equal(result, socket);
+    delivered++;
+  });
+  socket.destroy();
+  assert.equal(attempts, 4);
+  assert.equal(delivered, 1);
+});
+
+test('iiko caps connection attempts and stops on certificate or DNS errors', () => {
+  for (const [code, expected] of [['ETIMEDOUT', 4], ['CERT_HAS_EXPIRED', 1], ['ENOTFOUND', 1]] as const) {
+    let attempts = 0;
+    let reported = 0;
+    const failure = Object.assign(new Error(), { code });
+    const connect = iikoConnector((_target, callback) => {
+      attempts++;
+      callback(failure, null);
+    });
+    connect({ hostname: 'iiko.test', protocol: 'https:', port: '443' }, (err, socket) => {
+      assert.equal(err, failure);
+      assert.equal(socket, null);
+      reported++;
+    });
+    assert.equal(reported, 1);
+    assert.equal(attempts, expected);
+  }
 });
 
 test('IikoClient retries safe GET/login requests on transient network timeout without retrying create', async t => {
