@@ -20,6 +20,7 @@ import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from 
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
 import { HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
 import { currentPackageConversion, lineSum, roundMoney } from './invoice-rules.js';
+import { normalizeInvoiceDate } from './invoice-date.js';
 import { applySupplierPrice, approvedGloves, collectSupplierObservations, isSizedGlove, learnedSupplierRule } from './supplier-learning.js';
 import {
   InvoicePresentationAdapter,
@@ -172,6 +173,12 @@ export class InvoiceWorkflow {
       userHint: input.caption?.trim(),
       onProgress: input.onProgress
     });
+    // The restaurant appears in the buyer field and on blank forms. It must
+    // never become a learned alias for whichever supplier the user enters.
+    if (normalizeIikoName(data.supplier) === 'бейни') {
+      data.supplier = 'Не указан';
+      data.ocr_uncertain_fields = [...new Set([...(data.ocr_uncertain_fields || []), 'supplier' as const])];
+    }
     const recognitionSource = {
       date: data.date,
       supplier: data.supplier,
@@ -182,6 +189,18 @@ export class InvoiceWorkflow {
       items: data.items.map(({ name, qty, price, unit, sum, warehouse, ocr_uncertain_fields }) =>
         ({ name, qty, price, unit, sum, warehouse, ocr_uncertain_fields }))
     };
+    // On blank forms the day can be written on the line printed after "№".
+    // Keep the original reading in recognitionSource and never filter manual edits.
+    const number = data.supplier_invoice_number;
+    const date = normalizeInvoiceDate(data.date);
+    if (number && date && (data.ocr_uncertain_fields?.includes('supplier_invoice_number')
+      || (data.supplier === 'Не указан' && data.ocr_uncertain_fields?.includes('items')))) {
+      const [year, month, day] = date.split('-');
+      if ([String(Number(day)), day, day + month + year.slice(-2), day + month + year].includes(number)) {
+        delete data.supplier_invoice_number;
+        data.ocr_uncertain_fields = [...new Set([...(data.ocr_uncertain_fields || []), 'supplier_invoice_number' as const])];
+      }
+    }
     applyCaptionOverrides(data, parseCaptionOverrides(input.caption));
 
     const { invoiceId, comparison } = await this.ingest(data, {
@@ -280,8 +299,9 @@ export class InvoiceWorkflow {
         ? config.iiko.packageRules.filter(rule => normalizeIikoName(rule.supplier) === normalizeIikoName(supplier.name)) : [];
       let history: ReturnType<typeof collectSupplierObservations> | undefined;
       for (const item of data.items) {
+        if (item.ocr_uncertain_fields?.includes('name')) continue;
         const key = { supplier: data.supplier, item: item.name, sourceUnit: item.unit || '' };
-        const canLearn = knowsSupplier && !item.ocr_uncertain_fields?.includes('name');
+        const canLearn = knowsSupplier;
         const remembered = canLearn ? this.repo.findSupplierRule(key) : undefined;
         if (!remembered && rules.length && this.applyPackageRule(data.supplier, item, products, rules)) continue;
         const reset = canLearn ? this.repo.getSupplierLearningReset(key) : undefined;

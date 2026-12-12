@@ -1,7 +1,7 @@
 import { InvoicesRepository, invoiceVersion } from '../db/invoices.repo.js';
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
-import { currentPackageConversion, lineSum } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, hasAmountConflict, lineSum, roundMoney } from '../workflow/invoice-rules.js';
 import {
   CatalogProduct,
   MatchStatus,
@@ -393,7 +393,7 @@ export class IikoInvoiceSync {
     const matcher = new ProductCatalogMatcher(products, this.repo);
     const unmatchedNames: string[] = [];
     const analyzed = items.map((it, index) => {
-      const a = matcher.analyzeItem(it.name, it.unit, it.iiko_product_name, false, it.iiko_product_id);
+      const a = matcher.analyzeItem(it.name, it.unit, it.iiko_product_name, false, it.iiko_product_id, it.ocr_uncertain_fields?.includes('name'));
       if (a.status !== 'matched' || !a.match) unmatchedNames.push(it.name);
       return {
         index,
@@ -464,6 +464,12 @@ export class IikoInvoiceSync {
       return { success: false, message: `Укажите количество больше нуля для позиции «${invalidQuantity.name}».` };
     }
 
+    const conflict = domain.data.items.findIndex(item => (!savedKitchen || item.warehouse === 'household') && hasAmountConflict(item));
+    if (conflict >= 0) {
+      const item = domain.data.items[conflict];
+      return { success: false, message: `Проверьте сумму строки №${conflict + 1}. Указано ${lineSum(item)} ₽, по количеству и цене выходит ${roundMoney(item.qty * item.price)} ₽. Исправьте количество или цену.` };
+    }
+
     // Only the real iiko catalog: the local stand-in has fake ids and would poison product_mappings.
     this.hydrateClientFromCache();
     let products: CatalogProduct[];
@@ -514,7 +520,10 @@ export class IikoInvoiceSync {
     }
     const { drafts, unitWarnings, isSplit } = planned;
     const warnings = unitWarnings.length ? unitWarnings : undefined;
-    const attemptToken = this.repo.reserveForIiko(invoiceId, domain.invoice.raw_json);
+    const { token: attemptToken, duplicateId } = this.repo.reserveUniqueInvoice(domain);
+    if (duplicateId) {
+      return { success: false, message: `Номер поставщика ${domain.data.supplier_invoice_number} за эту дату уже есть в карточке №${duplicateId}. Проверьте её и черновики в iiko перед отправкой.` };
+    }
     if (!attemptToken) {
       return { success: false, stale: true, message: 'Статус накладной изменился. Откройте актуальную карточку.' };
     }
@@ -637,12 +646,15 @@ export class IikoInvoiceSync {
 
     for (const index of lineIndices) {
       const item = data.items[index];
+      if (!item.price && !item.sum && item.ocr_uncertain_fields?.some(field => field === 'price' || field === 'sum')) {
+        return { blocked: { success: false, message: `Не удалось прочитать цену и сумму строки №${index + 1}. Укажите цену или уберите строку, если поставки не было.` } };
+      }
       const source: NonNullable<IikoDraftLine['source']> = { qty: item.qty, price: item.price, unit: item.unit };
       const pack = currentPackageConversion(item, data.supplier);
       if (pack?.containerId) source.container = { id: pack.containerId, count: pack.unitsPerPackage };
       const line: IikoDraftLine = { name: item.name, qty: item.qty, price: item.price, sum: lineSum(item), source };
       if (matcher) {
-        const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name, false, item.iiko_product_id);
+        const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name, false, item.iiko_product_id, item.ocr_uncertain_fields?.includes('name'));
         const match = analysis.match;
         if (analysis.status !== 'matched' || !match) {
           unmatched.push(item.name);
@@ -667,7 +679,7 @@ export class IikoInvoiceSync {
             blocked: { success: false, message: `Проверьте количество и цену позиции «${item.name}». Значения слишком велики для iiko.` }
           };
         }
-        if (!item.iiko_mapping_scope && (match.source === 'mapping' || match.source === 'exact' || match.score >= 0.88)) {
+        if (!item.iiko_mapping_scope && !item.ocr_uncertain_fields?.includes('name') && (match.source === 'mapping' || match.source === 'exact' || match.score >= 0.88)) {
           matcher.saveMapping(item.name, match.product);
         }
         line.productId = match.product.id;

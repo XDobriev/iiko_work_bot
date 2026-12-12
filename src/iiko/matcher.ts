@@ -434,7 +434,8 @@ export class ProductCatalogMatcher {
     rawUnit?: string,
     explicitName?: string,
     includeAlternatives = true,
-    explicitId?: string
+    explicitId?: string,
+    requireSelection = false
   ): ItemMatchAnalysis {
     if (!rawName || !rawName.trim()) {
       return { status: 'not_found', match: null, suggestions: [] };
@@ -466,6 +467,9 @@ export class ProductCatalogMatcher {
     }
 
     // 2. Check regular match
+    if (requireSelection) {
+      return { status: 'needs_selection', match: null, suggestions: this.findSuggestions(rawName, 3) };
+    }
     const match = this.match(rawName, rawUnit);
     if (match && !includeAlternatives && (match.source === 'mapping' || match.source === 'exact')) {
       return { status: 'matched', match, suggestions: [] };

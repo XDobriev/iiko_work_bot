@@ -199,7 +199,8 @@ export class InvoiceMutationEngine {
   /** Rolls back to the most recent snapshot (pop + write in one transaction). */
   public undo(invoiceId: number): EditInvoiceResult {
     if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
-    const outcome = this.deps.repo.undoLastEdit(invoiceId, normalizeInvoiceData);
+    const photo = this.deps.repo.getRecognitionSource(invoiceId);
+    const outcome = this.deps.repo.undoLastEdit(invoiceId, data => normalizeInvoiceData(data, photo ? data : undefined));
     if (!outcome.ok && outcome.reason === 'write_failed') {
       return { success: false, message: 'Не удалось восстановить накладную в базе.' };
     }
@@ -247,7 +248,8 @@ export class InvoiceMutationEngine {
     if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
 
     const { ok: _ok, next, message, mappings, supplierRule, ...extra } = decision;
-    const normalized = normalizeInvoiceData(removePreviousSupplierRules(next, current.data.supplier));
+    const photo = this.deps.repo.getRecognitionSource(invoiceId);
+    const normalized = normalizeInvoiceData(removePreviousSupplierRules(next, current.data.supplier), photo ? current.data : undefined);
     if (!Number.isFinite(invoiceTotal(normalized))) {
       return { success: false, message: 'Сумма позиций слишком велика. Проверьте количество и цены.' };
     }

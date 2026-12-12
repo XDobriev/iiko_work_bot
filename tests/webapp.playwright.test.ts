@@ -13,6 +13,29 @@ import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
 const webAppOrigin = 'http://webapp.test';
 
+test('Mini App flags a handwritten amount conflict and can calculate the price from it', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
+    total_written: 3200, items: [{ name: 'Мясо', qty: 5.3, unit: 'кг', price: 600, sum: 3200 }] },
+    { userId: 123, chatId: 123 });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-amount';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  assert.match(await page.locator('#item-card-0').innerText(), /3\s?180/);
+  await page.getByRole('button', { name: 'Цена по сумме' }).click();
+  await page.evaluate(() => (window as any).saveInvoice());
+  const item = repo.getInvoiceData(invoiceId)!.items[0];
+  assert.equal(item.sum, 3200);
+  assert.equal(Math.round(item.price * 100), 60377);
+});
+
 test('Mini App requests permission for a common glove product, keeps both sizes and previews the split', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

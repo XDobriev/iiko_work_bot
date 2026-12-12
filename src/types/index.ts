@@ -88,6 +88,7 @@ export type InvoiceStatus = 'pending' | 'confirmed' | 'rejected' | 'synced' | 'n
 
 export interface InvoiceRecord {
   id: number;
+  restaurant_id?: string;
   date: string;
   supplier: string;
   warehouse: WarehouseType;

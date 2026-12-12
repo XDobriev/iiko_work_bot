@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isLocalStandInId } from '../iiko/stand-in-ids.js';
+import { normalizeIikoName } from '../iiko/matcher.js';
 import { DatabaseSync } from 'node:sqlite';
 import { getDatabase } from './database.js';
 import {
@@ -34,6 +35,10 @@ export function normalizeName(name: string): string {
 }
 
 const SNAPSHOT_LIMIT = 10;
+
+// Use the same evidence for OCR hints, corrections and supplier packaging.
+const CONFIRMED_DELIVERY = `status = 'synced' AND trim(iiko_document_id) <> ''
+  AND iiko_document_id NOT LIKE '%MOCK-%' AND iiko_document_id NOT LIKE '% (Хоз склад:%'`;
 
 function csvText(value: string): string {
   const escaped = value.replace(/"/g, '""');
@@ -518,6 +523,30 @@ export class InvoicesRepository {
     return res.changes > 0;
   }
 
+  /** Check other cards and acquire the write reservation under the same SQLite lock. */
+  reserveUniqueInvoice({ invoice, data }: InvoiceDomainRecord): { token?: string | null; duplicateId?: number } {
+    const number = data.supplier_invoice_number?.trim();
+    const date = normalizeInvoiceDate(data.date);
+    const supplier = normalizeIikoName(data.supplier);
+    return this.inTransaction(() => {
+      if (number && date && supplier && supplier !== 'не указан') {
+        const dates = invoiceDateVariants(date);
+        const others = this.db.prepare(`
+          SELECT id, supplier, raw_json FROM invoices
+          WHERE restaurant_id = ? AND id <> ? AND date IN (${dates.map(() => '?').join(',')})
+            AND (status IN ('synced', 'needs_review') OR iiko_kitchen_document IS NOT NULL)
+            AND COALESCE(iiko_document_id, '') NOT LIKE '%MOCK-%'
+        `).all(invoice.restaurant_id ?? 'beyni', invoice.id, ...dates) as Pick<InvoiceRecord, 'id' | 'supplier' | 'raw_json'>[];
+        for (const other of others) {
+          if (normalizeIikoName(other.supplier || '') !== supplier) continue;
+          const previous = readRawInvoice(other.raw_json)?.supplier_invoice_number;
+          if (typeof previous === 'string' && previous.trim() === number) return { duplicateId: other.id };
+        }
+      }
+      return { token: this.reserveForIiko(invoice.id, invoice.raw_json) };
+    });
+  }
+
   /** Reserves the invoice before an external write, including across a process restart. */
   reserveForIiko(id: number, expectedRawJson?: string | null): string | null {
     const token = crypto.randomBytes(8).toString('hex');
@@ -898,7 +927,7 @@ export class InvoicesRepository {
     let discrepancyDiff = 0;
     if (data.total_written != null && data.total_written > 0) {
       discrepancyDiff = Math.round(Math.abs(data.total_written - totalCalculated) * 100) / 100;
-      if (discrepancyDiff > 2) {
+      if (discrepancyDiff > 0) {
         mathDiscrepancy = true;
       }
     }
@@ -1022,10 +1051,8 @@ export class InvoicesRepository {
   getConfirmedSupplierPhotos(supplier: string, restaurantId = 'beyni') {
     return this.db.prepare(`
       SELECT id, date, recognition_source AS source, raw_json AS approved FROM invoices
-      WHERE supplier = ? AND restaurant_id = ? AND status = 'synced'
+      WHERE supplier = ? AND restaurant_id = ? AND ${CONFIRMED_DELIVERY}
         AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
-        AND trim(iiko_document_id) <> '' AND iiko_document_id NOT LIKE '%MOCK-%'
-        AND iiko_document_id NOT LIKE '% (Хоз склад:%'
       ORDER BY id DESC
     `).iterate(supplier, restaurantId) as IterableIterator<ConfirmedSupplierPhoto>;
   }
@@ -1035,7 +1062,7 @@ export class InvoicesRepository {
   getRecognitionCorrections(restaurantId = 'beyni'): RecognitionCorrection[] {
     const rows = this.db.prepare(`
       SELECT recognition_source, raw_json FROM invoices
-      WHERE restaurant_id = ? AND status = 'synced' AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
+      WHERE restaurant_id = ? AND ${CONFIRMED_DELIVERY} AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
       ORDER BY id DESC LIMIT 50
     `).all(restaurantId) as Array<{ recognition_source: string; raw_json: string }>;
     const corrections = new Map<string, RecognitionCorrection | null>();
@@ -1064,7 +1091,7 @@ export class InvoicesRepository {
       } catch {
         continue;
       }
-      if (source.supplier && verified.supplier) {
+      if (source.supplier && normalizeName(source.supplier) !== 'бейни' && verified.supplier) {
         remember({ field: 'supplier', recognized: source.supplier, approved: verified.supplier });
       }
 
@@ -1106,7 +1133,7 @@ export class InvoicesRepository {
       SELECT ii.name, ii.unit, COUNT(*) as cnt
       FROM invoice_items ii
       JOIN invoices i ON ii.invoice_id = i.id
-      WHERE i.restaurant_id = ? AND i.status = 'synced' AND ii.name IS NOT NULL
+      WHERE i.restaurant_id = ? AND ${CONFIRMED_DELIVERY} AND ii.name IS NOT NULL
       GROUP BY ii.name, ii.unit
       ORDER BY cnt DESC, MAX(ii.id) DESC LIMIT ?
     `);
@@ -1118,7 +1145,7 @@ export class InvoicesRepository {
     const stmt = this.db.prepare(`
       SELECT DISTINCT supplier
       FROM invoices
-      WHERE restaurant_id = ? AND status = 'synced' AND supplier != 'Не указан'
+      WHERE restaurant_id = ? AND ${CONFIRMED_DELIVERY} AND supplier != 'Не указан'
       ORDER BY id DESC LIMIT ?
     `);
     const rows = stmt.all(restaurantId, limit) as { supplier: string }[];

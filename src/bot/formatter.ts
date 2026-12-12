@@ -2,7 +2,7 @@ import { InvoiceData, InvoiceItem, HistoricalComparison } from '../types/index.j
 import { DailyStats } from '../db/invoices.repo.js';
 import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
-import { currentPackageConversion, currentPackageSuggestion, lineSum } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, currentPackageSuggestion, hasAmountConflict, lineSum } from '../workflow/invoice-rules.js';
 
 const tableAmount = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 2 });
 const tableQuantity = new Intl.NumberFormat('ru-RU', { useGrouping: false, maximumFractionDigits: 6 });
@@ -115,6 +115,8 @@ export function formatInvoiceMessage(
   ];
 
   const ocrHeader = (data.ocr_uncertain_fields ?? []).map(field => ocrInvoiceLabels[field]);
+  const conflicts = data.items.flatMap((item, i) => hasAmountConflict(item) ? [i + 1] : []);
+  if (conflicts.length) lines.push(`⚠️ Сумма не совпадает с количеством × ценой в строках №${conflicts.join(', ')}. Исправьте количество или цену.\n`);
   const ocrRows = data.items.flatMap((item, index) => item.ocr_uncertain_fields?.length
     ? [`№${index + 1} — ${item.ocr_uncertain_fields.map(field => ocrItemLabels[field]).join(', ')}`] : []);
   const review = [...ocrHeader, ...ocrRows.slice(0, 6)];

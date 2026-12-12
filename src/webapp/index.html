@@ -118,7 +118,8 @@
     #photo-status { padding: 2px 14px; }
 
     #supplier-status { margin-bottom: 0; }
-    .ocr-review-note { margin: 8px 0; color: var(--accent-house); font-size: 13px; }
+    .ocr-review-note, .amount-conflict { margin: 8px 0; color: var(--accent-house); font-size: 13px; }
+    .amount-conflict button { padding: 8px 12px; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 8px; }
 
     .input-row .form-group { min-width: 0; }
 
@@ -1095,7 +1096,7 @@
     }
 
     // Auto-detect best iiko catalog match and suggestions for an item
-    function analyzeItemMatch(rawName, explicitVal, explicitId) {
+    function analyzeItemMatch(rawName, explicitVal, explicitId, uncertain = false) {
       if (!rawName || !rawName.trim()) {
         return { status: 'not_found', matchedName: '', matchedId: '', suggestions: [] };
       }
@@ -1108,7 +1109,7 @@
 
       // 1. Explicit user selection or pre-set mapping
       const found = ignoreLegacyExplicit ? undefined : findCatalogProduct(trimmedExplicit, explicitId);
-      const mustChooseAgain = !ignoreLegacyExplicit && (Boolean(trimmedExplicit) || (Boolean(explicitId) && !isStandInId(explicitId))) && !found;
+      const mustChooseAgain = uncertain || (!ignoreLegacyExplicit && (Boolean(trimmedExplicit) || (Boolean(explicitId) && !isStandInId(explicitId))) && !found);
       if (found) {
         return {
           status: 'matched',
@@ -1267,7 +1268,7 @@
 
     function renderItemMatcherBox(item, index) {
       const explicitVal = item.iikoMapping || item.iiko_product_name || '';
-      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id);
+      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id, item.ocr_uncertain_fields?.includes('name'));
 
       // Auto-assign if high-confidence match
       if (analysis.status === 'matched' && (!item.iikoMapping || isStandInId(item.iiko_product_id)) && analysis.matchedName) {
@@ -1314,7 +1315,7 @@
             value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}" 
             oninput="applyIikoMapping(${index}, this.value)">
           <label class="mapping-save-checkbox-label">
-            <input type="checkbox" class="mapping-checkbox" ${(item.saveMapping ?? (!item.iiko_mapping_scope && !sizedGlove(item.name))) ? 'checked' : ''} onchange="markDirty()">
+            <input type="checkbox" class="mapping-checkbox" ${(item.saveMapping ?? (!item.iiko_mapping_scope && !sizedGlove(item.name) && !item.ocr_uncertain_fields?.includes('name'))) ? 'checked' : ''} onchange="markDirty()">
             Запомнить сопоставление в справочнике ресторана
           </label>
         </div>
@@ -1357,7 +1358,7 @@
 
       const item = invoiceData.items[index];
       const explicitVal = item.iikoMapping || item.iiko_product_name || '';
-      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id);
+      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id, item.ocr_uncertain_fields?.includes('name'));
 
       // Auto-assign if high-confidence match
       if (analysis.status === 'matched' && (!item.iikoMapping || isStandInId(item.iiko_product_id)) && analysis.matchedName) {
@@ -1612,11 +1613,13 @@
         const mappingInput = card.querySelector('.mapping-input');
         const mappingCheckbox = card.querySelector('.mapping-checkbox');
 
+        const { qty, price } = invoiceData.items[index];
         if (nameInput) invoiceData.items[index].name = nameInput.value.trim();
         if (qtyInput) invoiceData.items[index].qty = parseFloat(qtyInput.value) || 0;
         if (unitSelect) invoiceData.items[index].unit = unitSelect.value;
         if (priceInput) invoiceData.items[index].price = parseFloat(priceInput.value) || 0;
-        invoiceData.items[index].sum = roundMoney((invoiceData.items[index].qty || 0) * (invoiceData.items[index].price || 0));
+        const row = invoiceData.items[index];
+        if (row.qty !== qty || row.price !== price) row.sum = roundMoney(row.qty * row.price);
 
         if (!invoiceData.items[index].warehouse) {
           invoiceData.items[index].warehouse = isHouseholdName(invoiceData.items[index].name) ? 'household' : (invoiceData.warehouse || 'kitchen');
@@ -1779,6 +1782,7 @@
               = ${sumVal.toLocaleString('ru-RU')} ₽
             </div>
           </div>
+          <div class="amount-conflict" hidden></div>
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
           ${packageHint ? `<p class="ocr-review-note package-hint">${escapeHtml(packageHint)}</p>` : ''}
           ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly ? 'hidden' : ''}>
@@ -1897,6 +1901,30 @@
       document.querySelector(`#item-card-${invoiceData.items.length - 1} .item-name-input`)?.focus();
     }
 
+    function showAmountConflict(item, index) {
+      const note = document.querySelector(`#item-card-${index} .amount-conflict`);
+      const calculated = roundMoney(item.qty * item.price);
+      const conflict = item.sum > 0 && calculated !== roundMoney(item.sum);
+      if (!note) return conflict;
+      note.hidden = !conflict;
+      note.replaceChildren();
+      if (!conflict) return false;
+      note.append(`Указано ${item.sum.toLocaleString('ru-RU')} ₽, по количеству и цене выходит ${calculated.toLocaleString('ru-RU')} ₽. `);
+      if (!isReadOnly && item.qty > 0) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = 'Цена по сумме';
+        button.onclick = () => {
+          if (updateAmounts(index, item.qty, item.unit || '', item.sum)) {
+            delete item.supplier_price;
+            renderItems();
+          }
+        };
+        note.append(button);
+      }
+      return true;
+    }
+
     function calculateTotals() {
       let total = 0;
       let kitchenTotal = 0;
@@ -1919,7 +1947,7 @@
       if (!isReadOnly) {
         invoiceData.items.forEach((item, index) => {
           const product = catalogById.get(item.iiko_product_id);
-          const reason = !product ? 'товар' : item.unit !== product.unit && product.unit ? 'единица'
+          const reason = showAmountConflict(item, index) ? 'сумма' : !product ? 'товар' : item.unit !== product.unit && product.unit ? 'единица'
             : item.supplier_price?.filled ? 'цена' : item.ocr_uncertain_fields?.length ? 'фото' : '';
           if (!reason) return;
           const link = document.createElement('button');
@@ -1954,7 +1982,7 @@
       let unmatchedCount = 0;
       invoiceData.items.forEach(it => {
         const explicit = it.iikoMapping || it.iiko_product_name || '';
-        const an = analyzeItemMatch(it.name, explicit, it.iiko_product_id);
+        const an = analyzeItemMatch(it.name, explicit, it.iiko_product_id, it.ocr_uncertain_fields?.includes('name'));
         if (an.status !== 'matched') {
           unmatchedCount++;
         }
@@ -1978,7 +2006,7 @@
       if (invoiceData.total_written != null && invoiceData.total_written > 0) {
         const written = roundMoney(invoiceData.total_written);
         const diff = roundMoney(Math.abs(totalVal - written));
-        if (diff > 5) {
+        if (diff > 0) {
           checkEl.innerHTML = `
             <div class="written-warning">
               ⚠️ На чеке от руки написано: <b>${written.toLocaleString('ru-RU')} ₽</b> (расхождение: ${diff.toLocaleString('ru-RU')} ₽)
