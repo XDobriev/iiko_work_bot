@@ -2,20 +2,39 @@ import { z } from 'zod';
 
 export type WarehouseType = 'kitchen' | 'household';
 
+export const OCR_INVOICE_FIELDS = ['date', 'supplier', 'total_written', 'items'] as const;
+export const OCR_ITEM_FIELDS = ['name', 'qty', 'unit', 'price', 'sum'] as const;
+export const OcrInvoiceFields = z.array(z.enum(OCR_INVOICE_FIELDS)).optional().catch(undefined)
+  .transform(fields => fields?.length ? [...new Set(fields)] : undefined);
+export const OcrItemFields = z.array(z.enum(OCR_ITEM_FIELDS)).optional().catch(undefined)
+  .transform(fields => fields?.length ? [...new Set(fields)] : undefined);
+
+export const PackageConversionSchema = z.object({
+  supplier: z.string(),
+  productId: z.string(),
+  sourceQty: z.number().int().positive(),
+  sourceUnit: z.string(),
+  unitsPerPackage: z.number().finite().positive(),
+  targetUnit: z.enum(['кг', 'г', 'л', 'мл', 'шт', 'порц']),
+  containerId: z.string().min(1).optional(),
+  containerName: z.string().optional(),
+  manual: z.boolean().optional()
+}).optional().catch(undefined);
+
 export const InvoiceItemSchema = z.object({
   name: z.preprocess((val) => String(val || 'Товар').trim(), z.string().min(1)),
   qty: z.preprocess((val) => {
     const n = Number(val);
     return isNaN(n) ? 1 : Math.max(0, n);
-  }, z.number().nonnegative().default(1)),
+  }, z.number().finite().nonnegative().default(1)),
   price: z.preprocess((val) => {
     const n = Number(val);
     return isNaN(n) ? 0 : Math.max(0, n);
-  }, z.number().nonnegative().default(0)),
+  }, z.number().finite().nonnegative().default(0)),
   sum: z.preprocess((val) => {
     const n = Number(val);
     return isNaN(n) ? 0 : Math.max(0, n);
-  }, z.number().nonnegative().default(0)),
+  }, z.number().finite().nonnegative().default(0)),
   unit: z.string().optional(),
   warehouse: z.preprocess((val) => {
     if (!val) return undefined;
@@ -26,7 +45,16 @@ export const InvoiceItemSchema = z.object({
   }, z.enum(['kitchen', 'household']).optional()),
   iiko_product_name: z.string().optional(),
   iiko_product_id: z.string().optional(),
-  iikoMapping: z.string().optional()
+  all_glove_sizes: z.boolean().optional(),
+  supplier_price: z.object({
+    supplier: z.string(), productId: z.string(), date: z.string(), unit: z.string(),
+    price: z.number().positive().finite(), filled: z.boolean(), calculatedQty: z.boolean().optional()
+  }).optional().catch(undefined),
+  iiko_mapping_scope: z.enum(['invoice', 'supplier']).optional().catch(undefined),
+  iikoMapping: z.string().optional(),
+  package_conversion: PackageConversionSchema,
+  package_suggestion: PackageConversionSchema,
+  ocr_uncertain_fields: OcrItemFields
 });
 
 export type InvoiceItem = z.infer<typeof InvoiceItemSchema>;
@@ -44,14 +72,18 @@ export const InvoiceDataSchema = z.object({
     if (val == null) return null;
     const n = Number(val);
     return isNaN(n) ? null : n;
-  }, z.number().nullable().default(null)),
+  }, z.number().finite().nullable().default(null)),
   notes: z.string().optional(),
-  model_used: z.string().optional()
+  model_used: z.string().optional(),
+  ocr_uncertain_fields: OcrInvoiceFields
+}).refine(data => Number.isFinite(data.items.reduce((total, item) => total + item.qty * item.price, 0) * 100), {
+  path: ['items'],
+  message: 'Сумма позиций слишком велика'
 });
 
 export type InvoiceData = z.infer<typeof InvoiceDataSchema>;
 
-export type InvoiceStatus = 'pending' | 'confirmed' | 'rejected' | 'synced';
+export type InvoiceStatus = 'pending' | 'confirmed' | 'rejected' | 'synced' | 'needs_review';
 
 export interface InvoiceRecord {
   id: number;
@@ -61,6 +93,8 @@ export interface InvoiceRecord {
   total_calculated: number;
   total_written: number | null;
   status: InvoiceStatus;
+  iiko_attempt_token?: string | null;
+  iiko_kitchen_document?: string | null;
   iiko_document_id?: string | null;
   telegram_user_id?: number | null;
   telegram_chat_id?: number | null;

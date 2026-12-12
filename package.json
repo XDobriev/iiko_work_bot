@@ -8,9 +8,12 @@
     "build": "tsc && node -e \"import('node:fs').then(fs => { fs.mkdirSync('dist/webapp', {recursive: true}); fs.copyFileSync('src/webapp/index.html', 'dist/webapp/index.html'); })\"",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
-    "test": "tsx --test --test-concurrency=1 tests/*.test.ts",
+    "test": "tsx --require ./tests/helpers/test-environment.cjs --test --test-concurrency=1 tests/*.test.ts",
     "test:pipeline": "tsx src/scripts/test-pipeline.ts",
-    "check:models": "tsx src/scripts/check-models.ts"
+    "check:models": "tsx src/scripts/check-models.ts",
+    "prepare:ocr": "tsx src/scripts/prepare-ocr-dataset.ts",
+    "evaluate:ocr": "tsx src/scripts/evaluate-ocr.ts",
+    "predict:ocr": "tsx src/scripts/predict-ocr.ts"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

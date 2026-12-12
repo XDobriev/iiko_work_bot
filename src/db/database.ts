@@ -37,7 +37,9 @@ export function getDatabase(customPath?: string): DatabaseSync {
       warehouse TEXT DEFAULT 'kitchen',
       total_calculated REAL NOT NULL DEFAULT 0,
       total_written REAL,
-      status TEXT NOT NULL DEFAULT 'pending', -- pending, confirmed, rejected, synced
+      status TEXT NOT NULL DEFAULT 'pending', -- pending, confirmed, rejected, synced, needs_review
+      iiko_attempt_token TEXT,
+      iiko_kitchen_document TEXT,
       iiko_document_id TEXT,
       telegram_user_id INTEGER,
       telegram_chat_id INTEGER,
@@ -46,6 +48,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
       photo_file_id TEXT,
       local_photo_path TEXT,
       raw_json TEXT,
+      recognition_source TEXT,
       model_used TEXT,
       created_at TEXT DEFAULT (datetime('now', 'localtime'))
     );
@@ -54,6 +57,8 @@ export function getDatabase(customPath?: string): DatabaseSync {
   // Ensure columns exist if table was created in older version
   const invoiceColumns = (db.prepare(`PRAGMA table_info(invoices)`).all() as Array<{ name: string }>).map(c => c.name);
   const requiredColumns: Record<string, string> = {
+    iiko_attempt_token: 'TEXT',
+    iiko_kitchen_document: 'TEXT',
     restaurant_id: "TEXT DEFAULT 'beyni'",
     warehouse: "TEXT DEFAULT 'kitchen'",
     total_calculated: "REAL NOT NULL DEFAULT 0",
@@ -67,6 +72,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
     photo_file_id: "TEXT",
     local_photo_path: "TEXT",
     raw_json: "TEXT",
+    recognition_source: 'TEXT',
     model_used: "TEXT"
   };
 
@@ -75,6 +81,22 @@ export function getDatabase(customPath?: string): DatabaseSync {
       db.exec(`ALTER TABLE invoices ADD COLUMN ${col} ${colDef};`);
     }
   }
+
+  // Earlier versions stored interrupted split sends as completed documents with a text note.
+  // Recover the kitchen number but require a new household check before allowing a retry.
+  db.exec(`
+    UPDATE invoices SET
+      status = 'needs_review',
+      iiko_attempt_token = lower(hex(randomblob(8))),
+      iiko_kitchen_document = substr(iiko_document_id, length('🍽 Кухня: ') + 1,
+        instr(iiko_document_id, ' (Хоз склад:') - length('🍽 Кухня: ') - 1),
+      iiko_document_id = CASE WHEN instr(iiko_document_id, ', проверьте №') > 0
+        THEN substr(iiko_document_id, instr(iiko_document_id, ', проверьте №') + length(', проверьте №')) END
+    WHERE status = 'synced' AND iiko_kitchen_document IS NULL AND (
+      iiko_document_id LIKE '🍽 Кухня: % (Хоз склад: ошибка)' OR
+      iiko_document_id LIKE '🍽 Кухня: % (Хоз склад: результат не подтверждён)%'
+    );
+  `);
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS invoice_items (
@@ -125,6 +147,25 @@ export function getDatabase(customPath?: string): DatabaseSync {
       updated_at TEXT DEFAULT (datetime('now', 'localtime'))
     );
 
+    CREATE TABLE IF NOT EXISTS supplier_item_rules (
+      supplier TEXT NOT NULL,
+      item TEXT NOT NULL,
+      source_unit TEXT NOT NULL,
+      product_id TEXT NOT NULL,
+      units_per_package REAL,
+      target_unit TEXT,
+      PRIMARY KEY (supplier, item, source_unit)
+    );
+
+    CREATE TABLE IF NOT EXISTS supplier_learning_resets (
+      supplier TEXT NOT NULL,
+      item TEXT NOT NULL,
+      source_unit TEXT NOT NULL,
+      product_through INTEGER NOT NULL DEFAULT 0,
+      package_through INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (supplier, item, source_unit)
+    );
+
     -- Active editing sessions to survive server/process restarts
     CREATE TABLE IF NOT EXISTS bot_edit_sessions (
       user_id INTEGER PRIMARY KEY,
@@ -141,6 +182,26 @@ export function getDatabase(customPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices(date);
     CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
     CREATE INDEX IF NOT EXISTS idx_invoices_restaurant ON invoices(restaurant_id);
+    CREATE INDEX IF NOT EXISTS idx_invoices_telegram_input ON invoices(telegram_chat_id, telegram_message_id);
+
+    CREATE TABLE IF NOT EXISTS telegram_invoice_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      chat_id INTEGER NOT NULL,
+      message_id INTEGER NOT NULL,
+      user_id INTEGER,
+      type TEXT NOT NULL CHECK (type IN ('photo', 'voice')),
+      file_id TEXT NOT NULL,
+      caption TEXT,
+      failed INTEGER NOT NULL DEFAULT 0 CHECK (failed IN (0, 1)),
+      UNIQUE (chat_id, message_id)
+    );
+
+    -- Persistent snapshot of official iiko reference lists (products, suppliers, storages/meta)
+    CREATE TABLE IF NOT EXISTS iiko_reference_cache (
+      kind TEXT PRIMARY KEY,
+      payload_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
   `);
 
   if (!customPath) {

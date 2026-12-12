@@ -1,4 +1,5 @@
 import { InvoiceData, InvoiceDataSchema, InvoiceItem, WarehouseType } from '../types/index.js';
+import { convertMetricAmount, normalizeIikoName } from '../iiko/matcher.js';
 import { classifyItemWarehouse } from './warehouse-classifier.js';
 
 /**
@@ -7,14 +8,50 @@ import { classifyItemWarehouse } from './warehouse-classifier.js';
  * No I/O here — persistence happens in InvoicesRepository.commitEdit.
  */
 
+const moneyFormatter = new Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 2 });
+
+export function roundMoney(amount: number): number {
+  return Number(moneyFormatter.format(amount));
+}
+
 /** Sum of a single line: the stored sum when present, otherwise qty × price. */
 export function lineSum(item: Pick<InvoiceItem, 'qty' | 'price' | 'sum'>): number {
-  return item.sum || (item.qty || 0) * (item.price || 0);
+  return roundMoney(item.sum || (item.qty || 0) * (item.price || 0));
 }
 
 /** Calculated total of all lines, rounded to kopecks. */
 export function invoiceTotal(data: Pick<InvoiceData, 'items'>): number {
-  return Math.round((data.items || []).reduce((acc, it) => acc + lineSum(it), 0) * 100) / 100;
+  return roundMoney((data.items || []).reduce((acc, it) => acc + lineSum(it), 0));
+}
+
+export function currentPackageConversion(item: InvoiceItem, supplier: string) {
+  const conversion = item.package_conversion;
+  if (!conversion || conversion.supplier !== supplier || conversion.productId !== item.iiko_product_id
+    || conversion.targetUnit !== item.unit) return undefined;
+  const { qty } = convertMetricAmount(conversion.sourceQty, 0, conversion.unitsPerPackage);
+  return qty === item.qty ? conversion : undefined;
+}
+
+export function currentPackageSuggestion(item: InvoiceItem, supplier: string) {
+  const suggestion = item.package_suggestion;
+  return suggestion && suggestion.supplier === supplier && suggestion.productId === item.iiko_product_id
+    && suggestion.sourceUnit === item.unit && suggestion.sourceQty === item.qty ? suggestion : undefined;
+}
+
+/** Restore document quantities when the draft is switched to a different supplier. */
+export function removePreviousSupplierRules(data: InvoiceData, previousSupplier: string): InvoiceData {
+  if (normalizeIikoName(data.supplier) === normalizeIikoName(previousSupplier)) return data;
+  return { ...data, items: data.items.map(item => {
+    const conversion = currentPackageConversion(item, previousSupplier);
+    const source = conversion ? { qty: conversion.sourceQty, unit: conversion.sourceUnit,
+      price: lineSum(item) / conversion.sourceQty, package_conversion: undefined } : {};
+    const product = item.iiko_mapping_scope === 'supplier'
+      ? { iiko_product_id: undefined, iiko_product_name: undefined, iikoMapping: undefined, iiko_mapping_scope: undefined }
+      : {};
+    const price = item.supplier_price?.filled ? { price: 0, sum: 0 } : {};
+    return { ...item, ...source, ...product, ...price, supplier_price: undefined,
+      all_glove_sizes: item.iiko_mapping_scope === 'invoice' ? item.all_glove_sizes : undefined };
+  }) };
 }
 
 /** Enforces schema invariants: non-negative qty/price, recomputed sums, warehouse and unit per line. */
@@ -27,9 +64,13 @@ export function normalizeInvoiceData(data: InvoiceData): InvoiceData {
       ...item,
       qty,
       price,
-      sum: Math.round(qty * price * 100) / 100,
+      sum: roundMoney(qty * price),
       warehouse: item.warehouse || classifyItemWarehouse(item.name, undefined, fallbackWh),
-      unit: item.unit || 'шт'
+      unit: item.unit || undefined,
+      supplier_price: item.supplier_price?.productId === item.iiko_product_id && item.supplier_price?.supplier === data.supplier
+        ? item.supplier_price : undefined,
+      package_conversion: currentPackageConversion(item, data.supplier),
+      package_suggestion: currentPackageSuggestion(item, data.supplier)
     };
   });
 
@@ -48,9 +89,12 @@ export function haveItemsChanged(a: InvoiceItem[], b: InvoiceItem[]): boolean {
       itemA.qty !== itemB.qty ||
       itemA.price !== itemB.price ||
       (itemA.warehouse || 'kitchen') !== (itemB.warehouse || 'kitchen') ||
-      (itemA.unit || 'шт') !== (itemB.unit || 'шт') ||
+      itemA.unit !== itemB.unit ||
       (itemA.iiko_product_name || '') !== (itemB.iiko_product_name || '') ||
-      (itemA.iiko_product_id || '') !== (itemB.iiko_product_id || '')
+      (itemA.iiko_product_id || '') !== (itemB.iiko_product_id || '') ||
+      itemA.iiko_mapping_scope !== itemB.iiko_mapping_scope ||
+      Boolean(itemA.all_glove_sizes) !== Boolean(itemB.all_glove_sizes) ||
+      JSON.stringify(itemA.package_conversion ?? null) !== JSON.stringify(itemB.package_conversion ?? null)
     ) {
       return true;
     }

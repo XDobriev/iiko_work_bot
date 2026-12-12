@@ -54,6 +54,88 @@
       margin: 0 auto;
     }
 
+    .photo-review {
+      position: sticky;
+      top: env(safe-area-inset-top, 0px);
+      z-index: 3;
+      min-width: 0;
+      margin-bottom: 12px;
+      background: var(--secondary-bg);
+      border: 1px solid var(--border-color);
+      border-radius: var(--card-radius);
+    }
+
+    .photo-review summary {
+      padding: 11px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .photo-viewport {
+      max-height: 34dvh;
+      overflow: auto;
+      overscroll-behavior: contain;
+      background: #0c0c0e;
+    }
+
+    .photo-viewport img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .photo-viewport img[hidden] { display: none; }
+
+    .photo-toolbar {
+      display: flex;
+      gap: 6px;
+      justify-content: flex-end;
+      padding: 6px 10px;
+    }
+
+    .photo-toolbar[hidden] { display: none; }
+
+    .photo-toolbar button, .reference-status button {
+      padding: 5px 10px;
+      border: 1px solid var(--border-color);
+      border-radius: 6px;
+      background: var(--elevated-bg);
+      color: var(--text-color);
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    .photo-toolbar button:disabled { opacity: 0.45; }
+
+    .reference-status, #photo-status {
+      color: var(--hint-color);
+      font-size: 12px;
+      margin: 4px 0 10px;
+    }
+
+    #photo-status { padding: 2px 14px; }
+
+    #supplier-status { margin-bottom: 0; }
+    .ocr-review-note { margin: 8px 0; color: var(--accent-house); font-size: 13px; }
+
+    .input-row .form-group { min-width: 0; }
+
+    @media (min-width: 850px) {
+      .container.with-photo {
+        max-width: 1200px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+        gap: 20px;
+        align-items: start;
+      }
+
+      .photo-review { top: calc(12px + env(safe-area-inset-top, 0px)); }
+      .photo-viewport { max-height: min(74dvh, calc(100dvh - 200px)); }
+      .editor-fields { min-width: 0; }
+    }
+
     /* Top Selector / Header */
     .header-card {
       background: var(--secondary-bg);
@@ -234,12 +316,6 @@
       margin-bottom: 8px;
       border: 1px solid var(--border-color);
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 2px 6px rgba(0, 0, 0, 0.2);
-      transition: transform 0.15s ease, opacity 0.15s ease;
-    }
-
-    .item-card.removing {
-      opacity: 0;
-      transform: scale(0.95);
     }
 
     .item-card-header {
@@ -513,6 +589,30 @@
       border-radius: 7px;
     }
 
+    .catalog-unit:not(:empty) {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin: 8px 0;
+      color: var(--text-color);
+      font-size: 12px;
+    }
+    .catalog-unit select, .catalog-unit input, .catalog-unit button {
+      min-width: 0;
+      max-width: 100%;
+      padding: 7px 9px;
+      background: #19191d;
+      border: 1px solid var(--border-color);
+      border-radius: 7px;
+      color: inherit;
+      font-size: 12px;
+    }
+    .catalog-unit select { flex: 1 1 175px; }
+    .catalog-unit input { width: 110px; }
+    .catalog-unit button { color: #e6bf87; cursor: pointer; }
+    .catalog-unit small { flex-basis: 100%; font-size: 12px; color: #e6bf87; }
+
     .price-input-wrapper {
       position: relative;
       display: flex;
@@ -586,6 +686,11 @@
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
     }
 
+    .photo-total {
+      max-width: 180px;
+      margin-top: 12px;
+    }
+
     .summary-row {
       display: flex;
       justify-content: space-between;
@@ -647,7 +752,7 @@
       border-top: 1px solid var(--border-color);
     }
 
-    .btn-save-main {
+    .btn-save-main, .btn-submit-iiko {
       flex: 1;
       background: linear-gradient(135deg, #d4a373 0%, #b88656 100%);
       color: #101012;
@@ -665,11 +770,24 @@
       transition: opacity 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
     }
 
-    .btn-save-main:active {
+    .btn-save-main:active, .btn-submit-iiko:active {
       transform: scale(0.98);
       opacity: 0.92;
       box-shadow: 0 2px 8px rgba(212, 163, 115, 0.15);
     }
+
+    .btn-submit-iiko { width: 100%; }
+    .btn-submit-iiko:disabled { opacity: 0.55; cursor: default; }
+    .item-reviewed:not([hidden]) {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+      min-height: 32px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .item-reviewed input { width: 18px; height: 18px; accent-color: #d4a373; }
 
     /* Toast Notification */
     .toast {
@@ -704,6 +822,19 @@
 </head>
 <body>
   <div class="container">
+    <details class="photo-review" id="photo-review" open hidden>
+      <summary>Фото накладной</summary>
+      <p id="photo-status" role="status"></p>
+      <div class="photo-viewport" id="photo-viewport" hidden tabindex="0" role="region" aria-label="Область просмотра фото">
+        <img id="invoice-photo" alt="Оригинал накладной" hidden>
+      </div>
+      <div class="photo-toolbar" id="photo-toolbar" hidden>
+        <button type="button" id="photo-zoom-out" aria-label="Уменьшить фото" onclick="zoomPhoto(photoZoom - 25)">−</button>
+        <button type="button" aria-label="Фото по ширине" onclick="zoomPhoto(100)">По ширине</button>
+        <button type="button" id="photo-zoom-in" aria-label="Увеличить фото" onclick="zoomPhoto(photoZoom + 25)">+</button>
+      </div>
+    </details>
+    <main class="editor-fields">
     <!-- Header Card -->
     <div class="header-card">
       <div class="brand-bar">
@@ -715,18 +846,21 @@
             <span>📋</span>
             <span id="invoice-id-display">#...</span>
           </div>
-          <select id="invoice-picker" class="invoice-picker-select" onchange="switchInvoice(this.value)" style="display: none;">
+          <select id="invoice-picker" class="invoice-picker-select" aria-label="Выбрать накладную" onchange="switchInvoice(this.value)" style="display: none;">
             <option value="">Другие накладные...</option>
           </select>
         </div>
-        <div id="status-badge" class="badge-status">Черновик</div>
+        <div id="status-badge" class="badge-status">Загрузка…</div>
       </div>
+      <p id="iiko-document-status" class="form-label" style="text-transform: none; letter-spacing: normal;" hidden></p>
+      <p class="ocr-review-note" id="ocr-invoice-note" role="status" hidden></p>
 
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
-          <label class="form-label">Поставщик</label>
-          <input type="text" id="supplier-input" list="suppliers-list" placeholder="Название поставщика" autocomplete="off" oninput="markDirty()">
+          <label class="form-label" for="supplier-input">Поставщик</label>
+          <input type="text" id="supplier-input" list="suppliers-list" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" oninput="markDirty(); renderSupplierStatus()" onchange="offerGloveRule()">
           <datalist id="suppliers-list"></datalist>
+          <p class="reference-status" id="supplier-status" aria-live="polite"></p>
         </div>
         <div class="form-group" style="flex: 1;">
           <label class="form-label">Дата</label>
@@ -749,10 +883,16 @@
 
     <!-- Items List -->
     <div class="section-title">
-      <span>Позиции (<span id="items-count">0</span>)</span>
+      <span>Распознанные позиции (<span id="items-count">0</span>)</span>
       <span style="font-size: 12px; font-weight: normal; color: var(--hint-color)">Кол-во | Ед | Цена | Сумма</span>
     </div>
+    <p class="reference-status" id="catalog-status" role="status" hidden></p>
+    <div class="reference-status" id="retry-references" hidden>
+      <button type="button" onclick="loadEditorReferences(true)">Обновить справочники iiko</button>
+    </div>
 
+    <div class="catalog-unit" id="size-offer"></div>
+    <div class="catalog-unit" id="review-links"></div>
     <div id="items-list">
       <!-- Item cards rendered dynamically -->
     </div>
@@ -769,8 +909,17 @@
       </div>
       <div id="warehouse-breakdown" class="summary-breakdown" style="font-size: 13px; color: var(--hint-color); margin-top: 6px; display: none;"></div>
       <div id="unmatched-warning-container"></div>
+      <div class="photo-total">
+        <label class="form-label" for="written-total-input">Итог на документе, ₽</label>
+        <input type="number" id="written-total-input" inputmode="decimal" step="any" oninput="updateWrittenTotal(this.valueAsNumber)" disabled>
+      </div>
       <div id="written-check-container"></div>
+      <div id="invoice-review" class="photo-total" hidden>
+        <p id="review-status" class="form-label" role="status"></p>
+        <button type="button" class="btn-submit-iiko" id="send-iiko" onclick="sendReviewedInvoice()" disabled>Создать черновик в iiko</button>
+      </div>
     </div>
+    </main>
 
     <!-- Toast Notification -->
     <div id="toast" class="toast">
@@ -787,6 +936,7 @@
   </div>
 
   <datalist id="products-list"></datalist>
+  <datalist id="recognized-products-list"></datalist>
 
   <script>
     const tg = window.Telegram?.WebApp;
@@ -844,8 +994,13 @@
 
     // State
     const urlParams = new URLSearchParams(window.location.search);
-    let invoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
+    let invoiceId = null;
+    let isLoading = false;
+    let isReadOnly = true;
     let isDirty = false;
+    let isSending = false;
+    let householdOnly = false;
+    const reviewedItems = new Set();
     let invoiceVersion = null; // sent back on save: the server refuses a save over newer changes
 
     let invoiceData = {
@@ -856,17 +1011,25 @@
       total_written: null
     };
 
-    let knownSuppliers = [];
-    let knownProducts = [];
     let catalogProducts = [];
+    const catalogById = new Map();
+    const catalogByExactName = new Map();
+    const catalogByName = new Map();
     let existingMappings = [];
-    let recentInvoices = [];
-    let serverMatcherAnalysis = null;
+    let supplierNames = [];
+    let gloveRules = [];
+    const sizedGlove = name => /^перчатки (?:размер )?(?:xxs|xs|s|m|м|l|xl|xxl|xxxl)$/i.test(normalizeName(name));
+    let referencesLoading = false;
+    let photoRequest;
+    let photoUrl;
+    let photoZoom = 100;
+    let recentSignature;
 
     function normalizeName(str) {
       return String(str || '')
         .toLowerCase()
         .replace(/ё/g, 'е')
+        .replace(/\|[^|]*\|/g, ' ')
         .replace(/[*«»"'()[\],.:;!?-]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
@@ -893,44 +1056,89 @@
       return row[b.length];
     }
 
+    function isStandInId(id) {
+      return Boolean(id) && (String(id).startsWith('known-') || String(id).startsWith('map-'));
+    }
+
+    function findCatalogProduct(name, id) {
+      const trimmed = String(name || '').trim();
+      const exactRaw = trimmed ? catalogByExactName.get(trimmed.toLowerCase()) : undefined;
+      if (id && !isStandInId(id)) {
+        const byId = catalogById.get(id);
+        if (byId) {
+          if (!trimmed || byId.name.trim().toLowerCase() === trimmed.toLowerCase()) {
+            return byId;
+          }
+          if (!exactRaw && normalizeName(byId.name) === normalizeName(trimmed)) {
+            return byId;
+          }
+        }
+      }
+      if (exactRaw) return exactRaw;
+      return trimmed ? catalogByName.get(normalizeName(trimmed)) : undefined;
+    }
+
+    function apiFetch(url, options = {}) {
+      return fetch(url, {
+        ...options,
+        headers: {
+          ...(tg?.initData ? { Authorization: 'tma ' + tg.initData } : {}),
+          ...options.headers
+        }
+      });
+    }
+
     // Auto-detect best iiko catalog match and suggestions for an item
-    function analyzeItemMatch(rawName, explicitVal) {
+    function analyzeItemMatch(rawName, explicitVal, explicitId) {
       if (!rawName || !rawName.trim()) {
-        return { status: 'not_found', matchedName: '', suggestions: [] };
+        return { status: 'not_found', matchedName: '', matchedId: '', suggestions: [] };
       }
 
       const clean = normalizeName(rawName);
+      const trimmedExplicit = (explicitVal || '').trim();
+      const ignoreLegacyExplicit = Boolean(
+        isStandInId(explicitId) && trimmedExplicit && normalizeName(trimmedExplicit) === clean
+      );
 
       // 1. Explicit user selection or pre-set mapping
-      if (explicitVal && explicitVal.trim()) {
+      const found = ignoreLegacyExplicit ? undefined : findCatalogProduct(trimmedExplicit, explicitId);
+      const mustChooseAgain = !ignoreLegacyExplicit && (Boolean(trimmedExplicit) || (Boolean(explicitId) && !isStandInId(explicitId))) && !found;
+      if (found) {
         return {
           status: 'matched',
-          matchedName: explicitVal.trim(),
+          matchedName: found.name,
+          matchedId: found.id,
           suggestions: []
         };
       }
 
       // 2. Check existing mapping table from database
       const m = existingMappings.find(x => x.raw_name && (x.raw_name.toLowerCase() === rawName.trim().toLowerCase() || normalizeName(x.raw_name) === clean));
-      if (m && m.iiko_product_name) {
+      const ignoreLegacyMapping = Boolean(
+        m && isStandInId(m.iiko_product_id) && normalizeName(m.iiko_product_name) === clean
+      );
+      const mapped = m && !ignoreLegacyMapping
+        ? findCatalogProduct(m.iiko_product_name, m.iiko_product_id)
+        : undefined;
+      if (mapped && !mustChooseAgain) {
         return {
           status: 'matched',
-          matchedName: m.iiko_product_name,
+          matchedName: mapped.name,
+          matchedId: mapped.id,
           suggestions: []
         };
       }
 
-      // Get list of catalog product objects { id, name }
-      const allProducts = (catalogProducts.length > 0)
-        ? catalogProducts.map(p => typeof p === 'string' ? { id: '', name: p } : p)
-        : knownProducts.map(p => ({ id: '', name: p }));
-
       // 3. Exact normalized product match in catalog
-      const exact = allProducts.find(p => normalizeName(p.name) === clean);
+      const exact = catalogByName.get(clean);
       if (exact) {
+        if (mustChooseAgain) {
+          return { status: 'needs_selection', matchedName: '', matchedId: '', suggestions: [exact] };
+        }
         return {
           status: 'matched',
           matchedName: exact.name,
+          matchedId: exact.id,
           suggestions: []
         };
       }
@@ -938,11 +1146,11 @@
       // 4. Score candidates
       const qTokens = tokenize(rawName);
       if (qTokens.length === 0) {
-        return { status: 'not_found', matchedName: '', suggestions: [] };
+        return { status: 'not_found', matchedName: '', matchedId: '', suggestions: [] };
       }
 
       const scored = [];
-      for (const prod of allProducts) {
+      for (const prod of catalogProducts) {
         const prodNorm = normalizeName(prod.name);
         const pTokens = tokenize(prod.name);
         if (pTokens.length === 0) continue;
@@ -981,9 +1189,16 @@
         const jaccard = weight / (pTokens.length + qTokens.length - weight);
         let score = (coverage * 0.65) + (jaccard * 0.35);
         if (prodNorm.includes(clean)) score += 0.05;
-        if (pTokens.length > 0 && qTokens.length > 0) {
+        let headBoostApplied = false;
+        if (pTokens.length > 0 && qTokens.length > 0 && (pTokens.length === 1 || count >= 2 || qTokens.length === 1)) {
           const hd = levenshtein(qTokens[0], pTokens[0]);
-          if (hd <= 1) score += 0.08;
+          if (hd <= 1 || (hd <= 2 && qTokens[0].length >= 5)) {
+            score += 0.08;
+            headBoostApplied = true;
+          }
+        }
+        if (!headBoostApplied && pTokens.length > 0 && count === pTokens.length && weight >= pTokens.length * 0.9 && pTokens.every(t => t.length >= 5)) {
+          score += 0.08;
         }
 
         if (score >= 0.35) {
@@ -999,14 +1214,16 @@
         return {
           status: 'needs_selection',
           matchedName: '',
+          matchedId: '',
           suggestions: top3
         };
       }
 
-      if (top3.length > 0 && top3[0].score >= 0.88) {
+      if (!mustChooseAgain && !sizedGlove(rawName) && top3.length > 0 && top3[0].score >= 0.88) {
         return {
           status: 'matched',
           matchedName: top3[0].name,
+          matchedId: top3[0].id,
           suggestions: top3
         };
       }
@@ -1015,6 +1232,7 @@
         return {
           status: 'needs_selection',
           matchedName: '',
+          matchedId: '',
           suggestions: top3
         };
       }
@@ -1022,6 +1240,7 @@
       return {
         status: 'not_found',
         matchedName: '',
+        matchedId: '',
         suggestions: []
       };
     }
@@ -1032,7 +1251,7 @@
         <div class="suggestion-chips-row">
           <span class="suggestion-chips-label">Подсказки:</span>
           ${suggestions.map(s => `
-            <button type="button" class="chip-suggestion-btn" data-index="${index}" data-name="${escapeHtml(s.name)}">
+            <button type="button" class="chip-suggestion-btn" data-index="${index}" data-id="${escapeHtml(s.id || '')}" data-name="${escapeHtml(s.name)}">
               💡 ${escapeHtml(s.name)}
             </button>
           `).join('')}
@@ -1042,13 +1261,13 @@
 
     function renderItemMatcherBox(item, index) {
       const explicitVal = item.iikoMapping || item.iiko_product_name || '';
-      const analysis = analyzeItemMatch(item.name, explicitVal);
+      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id);
 
       // Auto-assign if high-confidence match
-      if (analysis.status === 'matched' && !item.iikoMapping && analysis.matchedName) {
+      if (analysis.status === 'matched' && (!item.iikoMapping || isStandInId(item.iiko_product_id)) && analysis.matchedName) {
         item.iikoMapping = analysis.matchedName;
         item.iiko_product_name = analysis.matchedName;
-        const found = catalogProducts.find(p => (typeof p === 'object' && p.name === analysis.matchedName) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(analysis.matchedName));
+        const found = findCatalogProduct(analysis.matchedName, analysis.matchedId);
         if (found && typeof found === 'object' && found.id) {
           item.iiko_product_id = found.id;
         }
@@ -1059,9 +1278,8 @@
       let toggleBtnText = '';
 
       if (analysis.status === 'matched') {
-        const val = item.iikoMapping || analysis.matchedName;
         badgeClass += ' matched';
-        badgeHtml = `🟢 iiko: <b>${escapeHtml(val)}</b>`;
+        badgeHtml = `🟢 iiko: <b>${escapeHtml(analysis.matchedName)}</b>`;
         toggleBtnText = 'Изменить ▾';
       } else if (analysis.status === 'needs_selection') {
         badgeClass += ' needs-selection';
@@ -1069,7 +1287,7 @@
         toggleBtnText = '🔍 Выбрать из каталога ▾';
       } else {
         badgeClass += ' not-found';
-        badgeHtml = `🔴 iiko: Не найдено в номенклатуре`;
+        badgeHtml = catalogProducts.length ? '🔴 iiko: Не найдено в номенклатуре' : 'iiko: Не сверено';
         toggleBtnText = '🔍 Найти в iiko ▾';
       }
 
@@ -1079,7 +1297,7 @@
       return `
         <div class="iiko-matcher-row">
           <span id="iiko-badge-${index}" class="${badgeClass}">${badgeHtml}</span>
-          <button type="button" class="btn-toggle-mapping" onclick="toggleMappingEditor(${index})">
+          <button type="button" class="btn-toggle-mapping" onclick="toggleMappingEditor(${index})" ${catalogProducts.length && !isReadOnly ? '' : 'disabled'}>
             ${toggleBtnText}
           </button>
         </div>
@@ -1090,23 +1308,22 @@
             value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}" 
             oninput="applyIikoMapping(${index}, this.value)">
           <label class="mapping-save-checkbox-label">
-            <input type="checkbox" class="mapping-checkbox" ${item.saveMapping !== false ? 'checked' : ''} onchange="markDirty()">
+            <input type="checkbox" class="mapping-checkbox" ${(item.saveMapping ?? (!item.iiko_mapping_scope && !sizedGlove(item.name))) ? 'checked' : ''} onchange="markDirty()">
             Запомнить сопоставление в справочнике ресторана
           </label>
         </div>
       `;
     }
 
-    function selectSuggestion(index, name) {
+    function selectSuggestion(index, name, id) {
       haptic('selection');
       syncItemsFromDom();
       if (!invoiceData.items[index]) return;
-      invoiceData.items[index].iikoMapping = name;
-      invoiceData.items[index].iiko_product_name = name;
-      const found = catalogProducts.find(p => (typeof p === 'object' && p.name === name) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(name));
-      if (found && typeof found === 'object' && found.id) {
-        invoiceData.items[index].iiko_product_id = found.id;
-      }
+      const found = findCatalogProduct(name, id);
+      const chosenName = found?.name || name;
+      invoiceData.items[index].iikoMapping = chosenName;
+      invoiceData.items[index].iiko_product_name = chosenName;
+      invoiceData.items[index].iiko_product_id = found?.id || (id && !isStandInId(id) ? id : undefined);
       markDirty();
       updateItemMatcherBox(index);
       calculateTotals();
@@ -1118,7 +1335,7 @@
       const clean = val.trim();
       invoiceData.items[index].iikoMapping = clean;
       invoiceData.items[index].iiko_product_name = clean || undefined;
-      const found = catalogProducts.find(p => (typeof p === 'object' && p.name === clean) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(clean));
+      const found = findCatalogProduct(clean);
       if (found && typeof found === 'object' && found.id) {
         invoiceData.items[index].iiko_product_id = found.id;
       } else {
@@ -1134,13 +1351,13 @@
 
       const item = invoiceData.items[index];
       const explicitVal = item.iikoMapping || item.iiko_product_name || '';
-      const analysis = analyzeItemMatch(item.name, explicitVal);
+      const analysis = analyzeItemMatch(item.name, explicitVal, item.iiko_product_id);
 
       // Auto-assign if high-confidence match
-      if (analysis.status === 'matched' && !item.iikoMapping && analysis.matchedName) {
+      if (analysis.status === 'matched' && (!item.iikoMapping || isStandInId(item.iiko_product_id)) && analysis.matchedName) {
         item.iikoMapping = analysis.matchedName;
         item.iiko_product_name = analysis.matchedName;
-        const found = catalogProducts.find(p => (typeof p === 'object' && p.name === analysis.matchedName) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(analysis.matchedName));
+        const found = findCatalogProduct(analysis.matchedName, analysis.matchedId);
         if (found && typeof found === 'object' && found.id) {
           item.iiko_product_id = found.id;
         }
@@ -1160,9 +1377,8 @@
         let toggleBtnText = '';
 
         if (analysis.status === 'matched') {
-          const val = item.iikoMapping || analysis.matchedName;
           badgeClass += ' matched';
-          badgeHtml = `🟢 iiko: <b>${escapeHtml(val)}</b>`;
+          badgeHtml = `🟢 iiko: <b>${escapeHtml(analysis.matchedName)}</b>`;
           toggleBtnText = 'Изменить ▾';
         } else if (analysis.status === 'needs_selection') {
           badgeClass += ' needs-selection';
@@ -1170,7 +1386,7 @@
           toggleBtnText = '🔍 Выбрать из каталога ▾';
         } else {
           badgeClass += ' not-found';
-          badgeHtml = `🔴 iiko: Не найдено в номенклатуре`;
+          badgeHtml = catalogProducts.length ? '🔴 iiko: Не найдено в номенклатуре' : 'iiko: Не сверено';
           toggleBtnText = '🔍 Найти в iiko ▾';
         }
 
@@ -1187,6 +1403,142 @@
       } else {
         box.innerHTML = renderItemMatcherBox(item, index);
       }
+      renderCatalogUnit(index);
+    }
+
+    function offerGloveRule() {
+      const panel = document.getElementById('size-offer');
+      panel.replaceChildren();
+      if (isReadOnly || householdOnly || !invoiceData?.items) return;
+      const supplier = normalizeName(document.getElementById('supplier-input').value);
+      if (supplierNames.filter(n => normalizeName(n) === supplier).length !== 1) return;
+      const rows = invoiceData.items.filter(item => sizedGlove(item.name) && item.unit === 'уп' && !item.package_conversion);
+      if (!rows.length) return;
+      const rule = gloveRules.find(r => normalizeName(r.supplier) === supplier);
+      const options = catalogProducts.filter(p => p.unit === 'шт' && /^перчатки(?: |$)/.test(normalizeName(p.name)) && !sizedGlove(p.name));
+      const product = rule ? options.find(p => normalizeName(p.name) === normalizeName(rule.product)) : options.length === 1 ? options[0] : null;
+      if (!product || rows.some(i => i.iiko_product_id && i.iiko_product_id !== product.id)) return;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = `Все размеры → ${product.name} · 1 уп = 1 шт · Хоз`;
+      button.onclick = () => {
+        syncItemsFromDom();
+        for (const row of rows) {
+          Object.assign(row, { iiko_product_id: product.id, iiko_product_name: product.name, iikoMapping: product.name,
+            iiko_mapping_scope: 'invoice', saveMapping: false, all_glove_sizes: true, warehouse: 'household', unit: 'шт' });
+        }
+        markDirty();
+        renderItems();
+      };
+      panel.append(rule ? 'Подтверждённое правило поставщика' : 'Применить для перчаток этого поставщика и запомнить после отправки?', button);
+    }
+
+    function updateAmounts(index, qty, unit, sum) {
+      const item = invoiceData.items[index];
+      const card = document.getElementById(`item-card-${index}`);
+      const price = Number((sum / qty).toPrecision(15));
+      if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || roundMoney(price * qty) !== sum) return false;
+      Object.assign(item, { qty, unit, price, sum });
+      card.querySelector('.stepper-input').value = qty;
+      card.querySelector('.price-input').value = price;
+      const select = card.querySelector('.unit-select');
+      if (![...select.options].some(o => o.value === unit)) select.add(new Option(unit, unit));
+      select.value = unit;
+      markDirty();
+      return true;
+    }
+
+    function renderCatalogUnit(index) {
+      const item = invoiceData.items[index];
+      const panel = document.getElementById(`catalog-unit-${index}`);
+      if (!panel) return;
+      panel.replaceChildren();
+      const hintNote = document.querySelector(`#item-card-${index} .package-hint`);
+      if (hintNote) hintNote.hidden = !item.package_suggestion || item.package_suggestion.sourceUnit !== item.unit
+        || item.package_suggestion.productId !== item.iiko_product_id || item.package_suggestion.sourceQty !== item.qty;
+      const product = catalogById.get(item.iiko_product_id);
+      const pack = item.package_conversion;
+      if (!isReadOnly && pack && pack.productId !== item.iiko_product_id) {
+        updateAmounts(index, pack.sourceQty, pack.sourceUnit, item.sum);
+        delete item.package_conversion;
+      }
+      if (!product?.unit) return;
+      const unit = product.unit;
+      const base = escapeHtml(unit);
+      if (!isReadOnly && !item.unit && !item.ocr_uncertain_fields?.includes('unit')) {
+        updateAmounts(index, item.qty, unit, item.sum || roundMoney(item.qty * item.price));
+      }
+      const factor = { 'г:кг': 0.001, 'гр:кг': 0.001, 'кг:г': 1000, 'мл:л': 0.001, 'л:мл': 1000 }[`${item.unit}:${unit}`];
+      if (!isReadOnly && factor && !item.ocr_uncertain_fields?.length && item.sum === roundMoney(item.qty * item.price)) {
+        updateAmounts(index, Number((item.qty * factor).toPrecision(15)), unit, item.sum);
+      }
+      const source = item.package_conversion;
+      const sourceUnit = source?.sourceUnit || item.unit || 'шт';
+      const sourceQty = source?.sourceQty ?? item.qty;
+      const canPack = !/^(кг|г|гр|л|мл)$/i.test(sourceUnit) && Number.isSafeInteger(sourceQty) && sourceQty > 0;
+      const containers = product.containers || [];
+      let html = `<b>Учёт iiko · ${base}</b>`;
+      if (item.all_glove_sizes) html += '<small>Все размеры · 1 уп = 1 шт · для этого поставщика</small>';
+      const prior = item.supplier_price;
+      if (prior && prior.supplier === invoiceData.supplier && prior.productId === product.id) {
+        const label = prior.calculatedQty ? 'Проверьте количество по сумме и цене' : prior.filled ? 'Проверьте цену из прошлой поставки' : 'Прошлая поставка';
+        html += `<small>${label} · ${escapeHtml(prior.date)} · ${roundMoney(prior.price)} ₽/${escapeHtml(prior.unit)}</small>`;
+      }
+      if (containers.length) {
+        const options = containers.map((c, i) => `<option value="${i}" ${source?.containerId === c.id ? 'selected' : ''}>${escapeHtml(c.name)} · ${c.count.toLocaleString('ru-RU', { maximumFractionDigits: 10 })} ${base}</option>`).join('');
+        html += `<select aria-label="Тара iiko для позиции ${index + 1}" onchange="chooseContainer(${index}, this.value)">
+          <option value="">${source?.containerId ? 'Вернуть исходное количество' : 'Тара iiko'}</option>${options}</select>`;
+      }
+      if (source) html += `<small>${escapeHtml(source.containerName || 'Фасовка поставщика')} · ${sourceQty} ${escapeHtml(sourceUnit)} × ${source.unitsPerPackage} ${base} = ${item.qty} ${base}</small>`;
+      if (item.unit && item.unit !== unit && !isReadOnly) {
+        const hint = item.package_suggestion;
+        const suggested = hint?.productId === product.id && hint.supplier === invoiceData.supplier && hint.targetUnit === unit
+          && hint.sourceQty === item.qty && hint.sourceUnit === item.unit ? Number((item.qty * hint.unitsPerPackage).toPrecision(15)) : '';
+        html += `<small>В накладной ${item.qty} ${escapeHtml(item.unit)}. ${canPack && containers.length ? 'Выберите тару или укажите' : 'Укажите'} итог в ${base}.</small>
+          <input type="number" step="any" min="0" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
+          <button type="button" onclick="applyCatalogTotal(${index})">Пересчитать в ${base}</button>`;
+      }
+      panel.innerHTML = html;
+    }
+
+    function applyCatalogTotal(index) {
+      const panel = document.getElementById(`catalog-unit-${index}`);
+      const item = invoiceData.items[index];
+      const qty = panel.querySelector('input').valueAsNumber;
+      const product = catalogById.get(item.iiko_product_id);
+      if (!product?.unit || !updateAmounts(index, qty, product.unit, item.sum)) {
+        showToast('Укажите положительное количество в единицах iiko', '⚠️');
+        return;
+      }
+      delete item.package_conversion;
+      delete item.package_suggestion;
+      renderCatalogUnit(index);
+      calculateTotals();
+    }
+
+    function chooseContainer(index, value) {
+      const item = invoiceData.items[index];
+      const product = catalogById.get(item.iiko_product_id);
+      const pack = item.package_conversion;
+      const sourceUnit = pack?.sourceUnit || item.unit || 'шт';
+      const sourceQty = pack?.sourceQty ?? item.qty;
+      const container = value === '' ? undefined : product?.containers?.[Number(value)];
+      if (!container && pack?.containerId) {
+        if (updateAmounts(index, sourceQty, sourceUnit, item.sum)) delete item.package_conversion;
+      } else if (container) {
+        const qty = Number((sourceQty * container.count).toPrecision(15));
+        if (!Number.isSafeInteger(sourceQty) || sourceQty <= 0 || /^(кг|г|гр|л|мл)$/i.test(sourceUnit)
+          || !updateAmounts(index, qty, product.unit, item.sum)) {
+          showToast('Сначала укажите количество упаковок и единицу на накладной', '⚠️');
+        } else {
+          item.package_conversion = { supplier: document.getElementById('supplier-input').value.trim(), productId: product.id,
+            sourceQty, sourceUnit, unitsPerPackage: container.count, targetUnit: product.unit,
+            containerId: container.id, containerName: container.name, manual: true };
+          delete item.package_suggestion;
+        }
+      }
+      renderCatalogUnit(index);
+      calculateTotals();
     }
 
     // Helper: Haptic feedback
@@ -1205,6 +1557,7 @@
     }
 
     function markDirty() {
+      reviewedItems.clear();
       if (!isDirty) {
         isDirty = true;
         try {
@@ -1213,21 +1566,31 @@
           }
         } catch (e) {}
       }
+      renderReview();
+    }
+
+    function clearDirty() {
+      isDirty = false;
+      reviewedItems.clear();
+      try { tg?.disableClosingConfirmation?.(); } catch {}
     }
 
     // Helper: Show toast
+    let toastTimer;
     function showToast(text, icon = '✅') {
       const toast = document.getElementById('toast');
       document.getElementById('toast-icon').innerText = icon;
       document.getElementById('toast-text').innerText = text;
       toast.classList.add('show');
-      setTimeout(() => {
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
         toast.classList.remove('show');
       }, 2500);
     }
 
+    const moneyFormatter = new Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 2 });
     function roundMoney(amount) {
-      return Math.round(amount * 100) / 100;
+      return Number(moneyFormatter.format(amount));
     }
 
     // Synchronize all input values from the DOM back into invoiceData.items
@@ -1255,11 +1618,23 @@
 
         if (mappingInput) {
           const mVal = mappingInput.value.trim();
-          invoiceData.items[index].iikoMapping = mVal;
-          invoiceData.items[index].iiko_product_name = mVal || undefined;
-          const found = catalogProducts.find(p => (typeof p === 'object' && p.name === mVal) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(mVal));
+          const prevId = invoiceData.items[index].iiko_product_id;
+          const isLegacySelf = isStandInId(prevId) && Boolean(mVal) && normalizeName(mVal) === normalizeName(invoiceData.items[index].name);
+          const found = isLegacySelf ? undefined : findCatalogProduct(mVal, prevId);
           if (found && typeof found === 'object' && found.id) {
+            invoiceData.items[index].iikoMapping = found.name;
+            invoiceData.items[index].iiko_product_name = found.name;
             invoiceData.items[index].iiko_product_id = found.id;
+          } else if (isLegacySelf) {
+            invoiceData.items[index].iikoMapping = '';
+            invoiceData.items[index].iiko_product_name = undefined;
+            invoiceData.items[index].iiko_product_id = undefined;
+          } else {
+            invoiceData.items[index].iikoMapping = mVal;
+            invoiceData.items[index].iiko_product_name = mVal || undefined;
+            if (catalogProducts.length || isStandInId(prevId)) {
+              invoiceData.items[index].iiko_product_id = undefined;
+            }
           }
         }
         if (mappingCheckbox) {
@@ -1278,6 +1653,7 @@
     }
 
     function toggleItemWarehouse(index) {
+      if (householdOnly) return;
       haptic('selection');
       syncItemsFromDom();
       if (!invoiceData.items[index]) return;
@@ -1288,6 +1664,7 @@
     }
 
     function setWarehouse(wh) {
+      if (householdOnly) return;
       haptic('selection');
       markDirty();
       syncItemsFromDom();
@@ -1323,10 +1700,17 @@
     }
 
     // Render items list
-    function renderItems() {
+    const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', total_written: 'итог на фото', items: 'полнота списка позиций' };
+    const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
+
+    function renderItems(status, iikoDocument, iikoKitchenDocument) {
       const container = document.getElementById('items-list');
       container.innerHTML = '';
       document.getElementById('items-count').innerText = invoiceData.items.length;
+      const headerNote = document.getElementById('ocr-invoice-note');
+      const headerFields = status === 'synced' ? [] : (invoiceData.ocr_uncertain_fields || []).map(field => ocrInvoiceLabels[field]).filter(Boolean);
+      headerNote.hidden = !headerFields.length;
+      headerNote.textContent = headerFields.length ? `Сверка с фото · ${headerFields.join(', ')}` : '';
 
       invoiceData.items.forEach((item, index) => {
         const card = document.createElement('div');
@@ -1336,11 +1720,18 @@
         const qtyVal = Number(item.qty) || 0;
         const priceVal = Number(item.price) || 0;
         const sumVal = roundMoney(item.sum || qtyVal * priceVal);
+        const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
+        const suggestedPack = item.package_suggestion;
+        const packageHint = suggestedPack && suggestedPack.productId === item.iiko_product_id && suggestedPack.supplier === invoiceData.supplier
+          && suggestedPack.sourceQty === qtyVal && suggestedPack.sourceUnit === item.unit
+          ? `По одной подтверждённой накладной · 1 ${suggestedPack.sourceUnit} = ${suggestedPack.unitsPerPackage} ${suggestedPack.targetUnit}. Проверьте вес упаковки.` : '';
 
-        const units = ['кг', 'шт', 'л', 'г', 'уп', 'бан', 'бут', 'порц'];
-        const unitOptions = units.map(u =>
-          `<option value="${u}" ${item.unit === u ? 'selected' : ''}>${u}</option>`
-        ).join('');
+      const units = ['кг', 'шт', 'л', 'мл', 'г', 'уп', 'бан', 'бут', 'порц'];
+      const currentUnit = item.unit || '';
+      if (!units.includes(currentUnit)) units.push(currentUnit);
+      const unitOptions = units.map(u =>
+        `<option value="${escapeHtml(u)}" ${currentUnit === u ? 'selected' : ''}>${escapeHtml(u || 'Ед.')}</option>`
+      ).join('');
 
         const itemWh = item.warehouse || (isHouseholdName(item.name) ? 'household' : (invoiceData.warehouse || 'kitchen'));
         item.warehouse = itemWh;
@@ -1348,10 +1739,10 @@
         card.innerHTML = `
           <div class="item-card-header">
             <span class="item-num">#${index + 1}</span>
-            <input type="text" class="item-name-input" list="products-list" value="${escapeHtml(item.name || '')}" 
+            <input type="text" class="item-name-input" list="recognized-products-list" value="${escapeHtml(item.name || '')}"
               placeholder="Наименование товара" oninput="onItemNameInput(${index}, this.value)">
             <button type="button" class="item-wh-badge ${itemWh === 'household' ? 'household' : 'kitchen'}"
-              id="item-wh-btn-${index}" onclick="toggleItemWarehouse(${index})" title="Склад позиции">
+              id="item-wh-btn-${index}" onclick="toggleItemWarehouse(${index})" title="Склад позиции" ${householdOnly ? 'disabled' : ''}>
               ${itemWh === 'household' ? '🏠 Хоз' : '🍽 Кухня'}
             </button>
             <button type="button" class="btn-del" onclick="deleteItem(${index})" title="Удалить">🗑</button>
@@ -1362,6 +1753,7 @@
             ${renderItemMatcherBox(item, index)}
           </div>
 
+          <div class="catalog-unit" id="catalog-unit-${index}"></div>
           <div class="item-card-body">
             <div class="stepper-container">
               <button type="button" class="stepper-btn" onclick="stepQty(${index}, -1)">−</button>
@@ -1381,18 +1773,41 @@
               = ${sumVal.toLocaleString('ru-RU')} ₽
             </div>
           </div>
+          ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
+          ${packageHint ? `<p class="ocr-review-note package-hint">${escapeHtml(packageHint)}</p>` : ''}
+          ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly ? 'hidden' : ''}>
+            <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
+          </label>` : ''}
         `;
 
         container.appendChild(card);
       });
 
+      if (status) renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument);
+      invoiceData.items.forEach((_, index) => renderCatalogUnit(index));
+      if (isReadOnly) document.querySelectorAll('.catalog-unit :is(input,select,button)').forEach(control => { control.disabled = true; });
       calculateTotals();
+      renderReview();
     }
 
     function onItemNameInput(index, val) {
       markDirty();
-      if (!invoiceData.items[index]) return;
-      invoiceData.items[index].name = val;
+      const item = invoiceData.items[index];
+      if (!item) return;
+      if (normalizeName(item.name) !== normalizeName(val)) {
+        delete item.all_glove_sizes;
+        delete item.supplier_price;
+        if (isHouseholdName(val) && !householdOnly) {
+          item.warehouse = 'household';
+          const button = document.getElementById(`item-wh-btn-${index}`);
+          button.className = 'item-wh-badge household';
+          button.textContent = '🏠 Хоз';
+        }
+        item.iikoMapping = '';
+        item.iiko_product_name = undefined;
+        item.iiko_product_id = undefined;
+      }
+      item.name = val;
       updateItemMatcherBox(index);
       calculateTotals();
     }
@@ -1401,30 +1816,41 @@
       markDirty();
       const num = parseFloat(val) || 0;
       invoiceData.items[index].qty = num;
+      delete invoiceData.items[index].package_conversion;
       updateLineSum(index);
+      renderCatalogUnit(index);
     }
 
     function stepQty(index, delta) {
+      const input = document.querySelector(`#item-card-${index} .stepper-input`);
+      if (!input) return;
       haptic('light');
-      markDirty();
-      syncItemsFromDom();
-      let current = parseFloat(invoiceData.items[index].qty) || 0;
-      current = Math.max(0, current + delta);
-      current = Math.round(current * 100) / 100;
-      invoiceData.items[index].qty = current;
-      renderItems();
+      const quantity = Math.max(0, (input.valueAsNumber || 0) + delta);
+      input.value = String(Number(quantity.toPrecision(15)));
+      onItemQtyInput(index, input.value);
     }
 
     function onItemUnitChange(index, val) {
       markDirty();
       invoiceData.items[index].unit = val;
+      delete invoiceData.items[index].package_conversion;
+      renderCatalogUnit(index);
+      calculateTotals();
     }
 
     function onItemPriceInput(index, val) {
       markDirty();
       const num = parseFloat(val) || 0;
       invoiceData.items[index].price = num;
+      if (invoiceData.items[index].supplier_price?.filled) invoiceData.items[index].supplier_price.filled = false;
       updateLineSum(index);
+      renderCatalogUnit(index);
+    }
+
+    function updateWrittenTotal(value) {
+      invoiceData.total_written = Number.isFinite(value) ? roundMoney(value) : null;
+      markDirty();
+      calculateTotals();
     }
 
     function updateLineSum(index) {
@@ -1442,17 +1868,8 @@
       haptic('warning');
       markDirty();
       syncItemsFromDom();
-      const card = document.getElementById(`item-card-${index}`);
-      if (card) {
-        card.classList.add('removing');
-        setTimeout(() => {
-          invoiceData.items.splice(index, 1);
-          renderItems();
-        }, 160);
-      } else {
-        invoiceData.items.splice(index, 1);
-        renderItems();
-      }
+      invoiceData.items.splice(index, 1);
+      renderItems();
     }
 
     function addItem() {
@@ -1471,12 +1888,7 @@
       });
       renderItems();
 
-      setTimeout(() => {
-        const inputs = document.querySelectorAll('.item-name-input');
-        if (inputs.length > 0) {
-          inputs[inputs.length - 1].focus();
-        }
-      }, 50);
+      document.querySelector(`#item-card-${invoiceData.items.length - 1} .item-name-input`)?.focus();
     }
 
     function calculateTotals() {
@@ -1495,6 +1907,25 @@
       });
 
       const totalVal = roundMoney(total);
+      offerGloveRule();
+      const issues = document.getElementById('review-links');
+      issues.replaceChildren();
+      if (!isReadOnly) {
+        invoiceData.items.forEach((item, index) => {
+          const product = catalogById.get(item.iiko_product_id);
+          const reason = !product ? 'товар' : item.unit !== product.unit && product.unit ? 'единица'
+            : item.supplier_price?.filled ? 'цена' : item.ocr_uncertain_fields?.length ? 'фото' : '';
+          if (!reason) return;
+          const link = document.createElement('button');
+          link.type = 'button';
+          link.textContent = `№${index + 1} · ${reason}`;
+          link.onclick = () => document.getElementById(`item-card-${index}`).scrollIntoView({ block: 'center' });
+          issues.append(link);
+        });
+        if (issues.childElementCount) issues.prepend('Проверить');
+      }
+      if (!householdOnly) document.getElementById('send-iiko').textContent = kitchenTotal > 0 && houseTotal > 0
+        ? 'Создать 2 черновика в iiko · Кухня и Хоз' : 'Создать черновик в iiko';
       document.getElementById('total-val').innerText = `${totalVal.toLocaleString('ru-RU')} ₽`;
 
       const breakdownEl = document.getElementById('warehouse-breakdown');
@@ -1508,7 +1939,7 @@
       }
 
       // Update Telegram MainButton
-      if (tg?.MainButton) {
+      if (tg?.MainButton && !isReadOnly) {
         tg.MainButton.setText(`💾 СОХРАНИТЬ В БОТ (${totalVal.toLocaleString('ru-RU')} ₽)`);
         tg.MainButton.show();
       }
@@ -1517,7 +1948,7 @@
       let unmatchedCount = 0;
       invoiceData.items.forEach(it => {
         const explicit = it.iikoMapping || it.iiko_product_name || '';
-        const an = analyzeItemMatch(it.name, explicit);
+        const an = analyzeItemMatch(it.name, explicit, it.iiko_product_id);
         if (an.status !== 'matched') {
           unmatchedCount++;
         }
@@ -1525,7 +1956,7 @@
 
       const unmatchedBox = document.getElementById('unmatched-warning-container');
       if (unmatchedBox) {
-        if (unmatchedCount > 0) {
+        if (unmatchedCount > 0 && catalogProducts.length) {
           unmatchedBox.innerHTML = `
             <div class="unmatched-warning-box">
               ⚠️ Несопоставленных позиций: <b>${unmatchedCount}</b>. Отправка в iiko заблокирована до их сопоставления.
@@ -1562,27 +1993,79 @@
     // Save Action
     let isSaving = false;
 
+    function renderReview() {
+      const panel = document.getElementById('invoice-review');
+      panel.hidden = !tg?.initData || isReadOnly || !invoiceData.items.length;
+      if (panel.hidden) return;
+      const ready = Boolean(invoiceVersion) && !isDirty && !referencesLoading && !isLoading && !isSaving && !isSending;
+      document.querySelectorAll('.item-reviewed input').forEach((input, index) => {
+        input.checked = reviewedItems.has(index);
+        input.disabled = !ready;
+      });
+      document.getElementById('review-status').textContent = isSending ? 'Отправляем в iiko…'
+        : isDirty ? 'Сохраните правки и отметьте сверенные позиции.'
+        : `Сверено ${reviewedItems.size} из ${invoiceData.items.length}`;
+      document.getElementById('send-iiko').disabled = !ready || reviewedItems.size !== invoiceData.items.length;
+    }
+
+    function setItemReviewed(index, checked) {
+      if (checked) reviewedItems.add(index);
+      else reviewedItems.delete(index);
+      renderReview();
+    }
+
+    async function sendReviewedInvoice() {
+      if (document.getElementById('send-iiko').disabled || !invoiceId) return;
+      const id = invoiceId;
+      let reload = false;
+      isSending = true;
+      const container = document.querySelector('.container');
+      container.inert = true;
+      renderReview();
+      try {
+        const response = await apiFetch(`/api/invoice/${id}/confirm`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version: invoiceVersion, reviewedItems: [...reviewedItems].sort((a, b) => a - b) })
+        });
+        const result = await response.json();
+        reload = Boolean(result.success || result.alreadySynced || result.requiresReview || result.partial || result.stale);
+        if (result.success || result.alreadySynced) {
+          showToast(result.isMock ? 'Черновик создан в демо-режиме' : `Черновик в iiko ${result.documentNumber || 'создан'}`, '✅');
+        } else {
+          showToast(result.message || 'Не удалось создать черновик', '⚠️');
+        }
+      } catch {
+        showToast('Не удалось получить ответ. Проверьте статус накладной.', '⚠️');
+        reload = true;
+      } finally {
+        isSending = false;
+        container.inert = false;
+      }
+      if (reload) await loadInvoiceData(id);
+      else renderReview();
+    }
+
     async function saveInvoice() {
+      if (isLoading || isSaving || isSending || isReadOnly) return;
       if (!invoiceId) {
         showToast('Накладная не выбрана', '⚠️');
         return;
       }
-      if (isSaving) return; // double tap: one request is already on its way
       isSaving = true;
-      let saved = false;
+      document.querySelector('.container').inert = true;
       try {
-        saved = await saveInvoiceNow();
+        await saveInvoiceNow();
       } finally {
-        // After a successful save inside Telegram the Mini App closes: ignore taps until then.
-        // In a plain browser (no tg.close) the page stays open, so saving must stay possible.
-        if (!saved || typeof tg?.close !== 'function') isSaving = false;
+        isSaving = false;
+        document.querySelector('.container').inert = false;
+        renderReview();
       }
     }
 
     async function saveInvoiceNow() {
       let ok = false;
 
-      haptic('success');
       syncItemsFromDom();
 
       invoiceData.supplier = document.getElementById('supplier-input').value.trim() || 'Не указан';
@@ -1592,18 +2075,22 @@
       const mappingsToSave = [];
       invoiceData.items.forEach(it => {
         const val = (it.iikoMapping || it.iiko_product_name || '').trim();
-        it.iikoMapping = val;
-        it.iiko_product_name = val || undefined;
-        if (val) {
-          const found = catalogProducts.find(p => (typeof p === 'object' && p.name === val) || normalizeName(typeof p === 'string' ? p : p.name) === normalizeName(val));
-          if (found && typeof found === 'object' && found.id) {
-            it.iiko_product_id = found.id;
-          }
+        const isLegacySelf = isStandInId(it.iiko_product_id) && Boolean(val) && normalizeName(val) === normalizeName(it.name);
+        const found = isLegacySelf ? undefined : findCatalogProduct(val, it.iiko_product_id);
+        if (!found && isLegacySelf) {
+          it.iikoMapping = '';
+          it.iiko_product_name = undefined;
+          it.iiko_product_id = undefined;
+        } else {
+          it.iikoMapping = found?.name || val;
+          it.iiko_product_name = it.iikoMapping || undefined;
+          if (isStandInId(it.iiko_product_id)) it.iiko_product_id = undefined;
+          if (found || catalogProducts.length) it.iiko_product_id = found?.id;
         }
-        if (it.name && val && it.saveMapping !== false) {
+        if (it.name && found && (it.saveMapping ?? !it.iiko_mapping_scope)) {
           mappingsToSave.push({
             rawName: it.name,
-            iikoProductName: val,
+            iikoProductName: found.name,
             iikoProductId: it.iiko_product_id
           });
         }
@@ -1619,36 +2106,29 @@
 
       // Single save path: HTTP API (data + mappings are written in one transaction)
       try {
-        const res = await fetch(`/api/invoice/${invoiceId}`, {
+        const res = await apiFetch(`/api/invoice/${invoiceId}`, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(tg?.initData ? {
-              'Authorization': 'tma ' + tg.initData,
-              'X-Telegram-Init-Data': tg.initData
-            } : {})
-          },
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
 
         if (res.ok) {
           const saved = await res.json().catch(() => ({}));
           if (saved.version) invoiceVersion = saved.version;
-          isDirty = false;
-          try {
-            if (typeof tg?.disableClosingConfirmation === 'function') {
-              tg.disableClosingConfirmation();
-            }
-          } catch (e) {}
-
+          clearDirty();
+          if (tg?.initData && saved.data) {
+            invoiceData = saved.data;
+            document.getElementById('supplier-input').value = invoiceData.supplier || '';
+            document.getElementById('date-input').value = invoiceData.date || '';
+            document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+            renderSupplierStatus();
+            renderWarehouse();
+            renderItems();
+          }
+          haptic('success');
           showToast('Сохранено в базу!', '✅');
           ok = true;
 
-          setTimeout(() => {
-            if (tg && typeof tg.close === 'function') {
-              tg.close();
-            }
-          }, 800);
         } else {
           const err = await res.json().catch(() => ({}));
           showToast(err.message || 'Ошибка сохранения', '⚠️');
@@ -1675,94 +2155,278 @@
       if (chipBtn) {
         const idx = parseInt(chipBtn.getAttribute('data-index'), 10);
         const name = chipBtn.getAttribute('data-name');
+        const id = chipBtn.getAttribute('data-id') || undefined;
         if (!isNaN(idx) && name) {
-          selectSuggestion(idx, name);
+          selectSuggestion(idx, name, id);
         }
       }
     });
 
     // Switch invoice from header dropdown
     function switchInvoice(newId) {
-      if (!newId) return;
-      invoiceId = parseInt(newId, 10);
-      const url = new URL(window.location.href);
-      url.searchParams.set('invoiceId', String(invoiceId));
-      window.history.replaceState({}, '', url.toString());
-      loadInvoiceData(invoiceId);
+      const picker = document.getElementById('invoice-picker');
+      picker.value = String(invoiceId);
+      if (!newId || Number(newId) === invoiceId || isLoading || isSaving || isSending) return;
+      const load = () => loadInvoiceData(Number(newId));
+      if (!isDirty) return load();
+
+      const question = 'Перейти к другой накладной без сохранения правок?';
+      if (tg?.initData && typeof tg.showConfirm === 'function') {
+        try {
+          tg.showConfirm(question, confirmed => { if (confirmed) load(); });
+          return;
+        } catch {}
+      }
+      if (window.confirm(question)) load();
+    }
+
+    function renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument) {
+      const labels = {
+        synced: 'Создана в iiko', rejected: 'Отклонена',
+        needs_review: 'Проверьте в iikoWeb', unavailable: 'Недоступна'
+      };
+      isReadOnly = Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly);
+      document.getElementById('status-badge').innerText = labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
+      const documentStatus = document.getElementById('iiko-document-status');
+      documentStatus.textContent = householdOnly ? `Кухня: ${iikoKitchenDocument}. Здесь показаны только неотправленные позиции хозсклада.`
+        : iikoKitchenDocument ? `Кухня: ${iikoKitchenDocument}. Продолжите работу с хозскладом в карточке Telegram.`
+          : iikoDocument ? `iiko: ${iikoDocument}` : '';
+      documentStatus.hidden = !iikoDocument && !iikoKitchenDocument;
+      document.querySelectorAll('.item-reviewed').forEach(label => { label.hidden = isReadOnly; });
+      document.querySelectorAll('.input-row input, #written-total-input, .warehouse-toggle button, #items-list :is(button,input,select), .btn-add-item, .btn-save-main')
+        .forEach(control => { control.disabled = isReadOnly; });
+      document.querySelectorAll('.input-row input, #written-total-input, .warehouse-toggle button, .item-wh-badge')
+        .forEach(control => { control.disabled = isReadOnly || householdOnly; });
+      document.getElementById('written-total-input').closest('.photo-total').hidden = householdOnly;
+      document.getElementById('send-iiko').textContent = householdOnly ? 'Создать черновик хозсклада' : 'Создать черновик в iiko';
+      if (!catalogProducts.length) {
+        document.querySelectorAll('#items-list .btn-toggle-mapping').forEach(button => { button.disabled = true; });
+      }
+      if (isReadOnly) tg?.MainButton?.hide();
+    }
+
+    function renderSupplierStatus() {
+      const field = document.getElementById('supplier-input');
+      const status = document.getElementById('supplier-status');
+      const name = normalizeName(field.value);
+      if (referencesLoading && !supplierNames.length) {
+        status.textContent = 'Загружаем поставщиков из iiko…';
+      } else if (!supplierNames.length) {
+        status.textContent = 'Справочник поставщиков iiko недоступен';
+      } else if (name && name !== 'не указан' && supplierNames.filter(value => normalizeName(value) === name).length === 1) {
+        status.textContent = 'Есть в справочнике iiko';
+      } else {
+        status.textContent = 'Сверьте с фото и выберите поставщика из iiko';
+      }
+    }
+
+    async function loadEditorReferences(forceRefresh = false) {
+      if (referencesLoading) return;
+      referencesLoading = true;
+      renderReview();
+      const catalogStatus = document.getElementById('catalog-status');
+      const retry = document.getElementById('retry-references');
+      let refreshIssue = '';
+      catalogStatus.textContent = 'Загружаем каталог товаров iiko…';
+      catalogStatus.hidden = false;
+      retry.hidden = true;
+      renderSupplierStatus();
+      try {
+        const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products');
+        if (!res.ok) throw new Error('Справочники недоступны');
+        const refs = await res.json();
+        refreshIssue = refs.refreshIssue || (refs.refreshFailed ? 'Не все справочники iiko обновились' : '');
+        gloveRules = refs.approvedGloves || [];
+        const nextSuppliers = refs.suppliers || [];
+        if (nextSuppliers.length || !supplierNames.length) {
+          supplierNames = nextSuppliers;
+          document.getElementById('suppliers-list').innerHTML = supplierNames.map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
+        }
+        const nextCatalog = refs.catalogProducts || [];
+        if (nextCatalog.length || !catalogProducts.length) {
+          catalogProducts = nextCatalog;
+          catalogById.clear();
+          catalogByExactName.clear();
+          catalogByName.clear();
+          const preferProduct = (existing, candidate) => !existing || (existing.type !== 'GOODS' && candidate.type === 'GOODS');
+          for (const product of catalogProducts) {
+            if (product.id && !catalogById.has(product.id)) catalogById.set(product.id, product);
+            const exactRaw = String(product.name || '').trim().toLowerCase();
+            if (exactRaw && preferProduct(catalogByExactName.get(exactRaw), product)) {
+              catalogByExactName.set(exactRaw, product);
+            }
+            const name = normalizeName(product.name);
+            if (name && preferProduct(catalogByName.get(name), product)) {
+              catalogByName.set(name, product);
+            }
+          }
+          document.getElementById('products-list').innerHTML = catalogProducts.map(product => `<option value="${escapeHtml(product.name)}"></option>`).join('');
+        }
+        document.getElementById('recognized-products-list').innerHTML = (refs.knownItems || []).map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
+        existingMappings = refs.mappings || [];
+        if (invoiceId && !isSaving) {
+          invoiceData.items.forEach((item, index) => {
+            const checkbox = document.querySelector(`#item-card-${index} .mapping-checkbox`);
+            if (checkbox) item.saveMapping = checkbox.checked;
+            updateItemMatcherBox(index);
+          });
+          // Matcher controls have just been rendered again.
+          if (isReadOnly) document.querySelectorAll('#items-list :is(button,input,select)').forEach(control => { control.disabled = true; });
+          calculateTotals();
+        }
+      } catch (err) {
+        console.warn('Ошибка загрузки справочников iiko:', err);
+        refreshIssue = 'Обновление каталога не завершилось';
+      } finally {
+        referencesLoading = false;
+        reviewedItems.clear();
+        renderReview();
+        renderSupplierStatus();
+        const withTare = catalogProducts.filter(p => p.containers?.length).length;
+        const missing = catalogProducts.every(p => p.containers === undefined);
+        catalogStatus.hidden = !!catalogProducts.length && !refreshIssue && !missing && !forceRefresh;
+        catalogStatus.textContent = !catalogProducts.length
+          ? 'Каталог товаров iiko недоступен. Названия в накладной можно исправить вручную.'
+          : [refreshIssue, refreshIssue ? 'Показаны сохранённые данные' : '', missing ? 'Список тары ещё не загружен'
+            : `Товаров с тарой в iiko — ${withTare} из ${catalogProducts.length}`].filter(Boolean).join('. ');
+        retry.hidden = isReadOnly;
+      }
+    }
+
+    function zoomPhoto(percent) {
+      photoZoom = Math.min(300, Math.max(100, percent));
+      document.getElementById('invoice-photo').style.width = `${photoZoom}%`;
+      document.getElementById('photo-zoom-out').disabled = photoZoom === 100;
+      document.getElementById('photo-zoom-in').disabled = photoZoom === 300;
+    }
+
+    async function loadInvoicePhoto(id, hasPhoto) {
+      photoRequest?.abort();
+      const request = new AbortController();
+      photoRequest = request;
+      if (photoUrl) URL.revokeObjectURL(photoUrl);
+      photoUrl = undefined;
+
+      const panel = document.getElementById('photo-review');
+      const status = document.getElementById('photo-status');
+      const viewport = document.getElementById('photo-viewport');
+      const toolbar = document.getElementById('photo-toolbar');
+      const image = document.getElementById('invoice-photo');
+      panel.hidden = !hasPhoto;
+      panel.closest('.container').classList.toggle('with-photo', hasPhoto);
+      viewport.hidden = toolbar.hidden = image.hidden = true;
+      image.removeAttribute('src');
+      if (!hasPhoto) return;
+
+      status.hidden = false;
+      status.textContent = 'Загружаем фото…';
+      try {
+        const response = await apiFetch(`/api/invoice/${id}/photo`, { signal: request.signal });
+        if (!response.ok) throw new Error('Фото недоступно');
+        const photo = await response.blob();
+        if (request.signal.aborted) return;
+        photoUrl = URL.createObjectURL(photo);
+        image.src = photoUrl;
+        await image.decode();
+        if (request.signal.aborted) return;
+        status.hidden = true;
+        viewport.hidden = toolbar.hidden = image.hidden = false;
+        zoomPhoto(100);
+        viewport.scrollTo(0, 0);
+      } catch {
+        if (!request.signal.aborted) status.textContent = 'Фото не удалось загрузить. Его можно открыть в карточке Telegram.';
+      }
+    }
+
+    function renderRecentInvoices(invoices) {
+      const visibleInvoices = invoices.some(invoice => invoice.id === invoiceId)
+        ? invoices
+        : [...invoices, { id: invoiceId, supplier: invoiceData.supplier }];
+      const signature = JSON.stringify([invoiceId, visibleInvoices]);
+      if (signature === recentSignature) return;
+      recentSignature = signature;
+      const picker = document.getElementById('invoice-picker');
+      picker.replaceChildren(...visibleInvoices.map(inv => {
+        const detail = Number.isFinite(inv.total) ? ` (${inv.supplier} · ${roundMoney(inv.total).toLocaleString('ru-RU')} ₽)` : '';
+        return new Option(`#${inv.id}${detail}`, String(inv.id), false, inv.id === invoiceId);
+      }));
+      picker.style.display = visibleInvoices.length > 1 ? 'inline-block' : 'none';
+    }
+
+    let refreshingRecent = false;
+    async function refreshRecentInvoices() {
+      if (document.hidden || isLoading || refreshingRecent) return;
+      refreshingRecent = true;
+      try {
+        const response = await apiFetch('/api/invoices/recent');
+        if (!response.ok || isLoading) return;
+        const { invoices } = await response.json();
+        if (isLoading) return;
+        if (invoiceId) renderRecentInvoices(invoices);
+        else if (invoices.length && !requestedInvoiceId) void loadInvoiceData(null);
+      } catch {
+        // A temporary connection failure leaves the current list and edits visible.
+      } finally {
+        refreshingRecent = false;
+      }
     }
 
     // Load invoice data
     async function loadInvoiceData(id) {
+      if (isLoading || isSaving || isSending) return;
+      isLoading = true;
+      const container = document.querySelector('.container');
+      container.inert = true;
       try {
         const url = id ? `/api/invoice/${id}` : '/api/invoice/latest';
-        const res = await fetch(url, {
-          headers: tg?.initData ? {
-            'Authorization': 'tma ' + tg.initData,
-            'X-Telegram-Init-Data': tg.initData
-          } : {}
-        });
+        const res = await apiFetch(url + '?includeReferences=0');
         if (res.ok) {
           const json = await res.json();
-          if (json.invoiceId) {
-            invoiceId = json.invoiceId;
-            document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
-          }
-          if (json.data) {
-            invoiceData = json.data;
+          invoiceId = json.invoiceId;
+          invoiceData = json.data;
+          householdOnly = json.householdOnly === true;
+          document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
+          if (id) {
+            const pageUrl = new URL(window.location.href);
+            pageUrl.searchParams.set('invoiceId', String(invoiceId));
+            window.history.replaceState({}, '', pageUrl.toString());
           }
           invoiceVersion = json.version || null;
-          if (Array.isArray(json.suppliers)) {
-            knownSuppliers = json.suppliers;
-            const suppList = document.getElementById('suppliers-list');
-            suppList.innerHTML = knownSuppliers.map(s => `<option value="${escapeHtml(s)}">`).join('');
-          }
-          if (Array.isArray(json.catalogProducts) && json.catalogProducts.length > 0) {
-            catalogProducts = json.catalogProducts;
-            const prodList = document.getElementById('products-list');
-            prodList.innerHTML = catalogProducts.map(p => {
-              const name = typeof p === 'string' ? p : p.name;
-              return `<option value="${escapeHtml(name)}">`;
-            }).join('');
-          } else if (Array.isArray(json.knownItems)) {
-            knownProducts = json.knownItems;
-            const prodList = document.getElementById('products-list');
-            prodList.innerHTML = knownProducts.map(p => `<option value="${escapeHtml(p)}">`).join('');
-          }
-          if (json.matcherAnalysis) {
-            serverMatcherAnalysis = json.matcherAnalysis;
-          }
           if (Array.isArray(json.householdRoots)) {
             householdRoots = json.householdRoots;
-          }
-          if (Array.isArray(json.mappings)) {
-            existingMappings = json.mappings;
-          }
-          if (Array.isArray(json.recentInvoices) && json.recentInvoices.length > 1) {
-            recentInvoices = json.recentInvoices;
-            const picker = document.getElementById('invoice-picker');
-            picker.innerHTML = recentInvoices.map(inv =>
-              `<option value="${inv.id}" ${inv.id === invoiceId ? 'selected' : ''}>#${inv.id} (${escapeHtml(inv.supplier)} - ${roundMoney(inv.total).toLocaleString('ru-RU')} ₽)</option>`
-            ).join('');
-            picker.style.display = 'inline-block';
           }
 
           document.getElementById('supplier-input').value = invoiceData.supplier || '';
           document.getElementById('date-input').value = invoiceData.date || '';
+          document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+          renderSupplierStatus();
+          renderRecentInvoices(json.recentInvoices);
+          void loadInvoicePhoto(invoiceId, Boolean(json.hasPhoto));
           renderWarehouse();
-          isDirty = false;
-          renderItems();
+          clearDirty();
+          renderItems(json.status, json.iikoDocument, json.iikoKitchenDocument);
         } else {
           const errJson = await res.json().catch(() => ({}));
-          document.getElementById('invoice-id-display').innerText = `#?`;
+          if (!invoiceId) renderInvoiceStatus('unavailable');
           showToast(errJson.message || 'Накладная не найдена', '⚠️');
         }
       } catch (err) {
         console.warn('Ошибка загрузки данных накладной:', err);
+        if (!invoiceId) renderInvoiceStatus('unavailable');
+        showToast('Не удалось загрузить накладную. Проверьте соединение и откройте редактор снова.', '⚠️');
+      } finally {
+        isLoading = false;
+        container.inert = false;
+        renderReview();
       }
     }
 
     // Initial load
-    loadInvoiceData(invoiceId);
+    const requestedInvoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
+    void loadInvoiceData(requestedInvoiceId);
+    void loadEditorReferences();
+    document.addEventListener('visibilitychange', refreshRecentInvoices);
+    setInterval(refreshRecentInvoices, 5000);
   </script>
 </body>
 </html>

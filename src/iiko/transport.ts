@@ -8,6 +8,8 @@ export interface IikoDraftLine {
   qty: number;
   price: number;
   sum: number;
+  /** Original invoice values, which the HTTP adapter checks against the current iiko template. */
+  source?: { qty: number; price: number; unit?: string; catalogUnit?: string; container?: { id: string; count: number } };
 }
 
 /**
@@ -24,7 +26,14 @@ export interface IikoDraftResult {
   documentId?: string;
   documentNumber?: string;
   isMock?: boolean;
+  requiresReview?: boolean;
+  unitWarnings?: string[];
   message?: string;
+}
+
+export interface IikoGetProductsOptions {
+  forceRefresh?: boolean;
+  knownUnits?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -32,7 +41,8 @@ export interface IikoDraftResult {
  * Adapters: IikoClient (iikoWeb HTTP) and InMemoryIikoTransport (tests and demo mode).
  */
 export interface IikoTransport {
-  getProducts(): Promise<CatalogProduct[]>;
+  getProducts(options?: IikoGetProductsOptions): Promise<CatalogProduct[]>;
+  getSuppliers?(forceRefresh?: boolean): Promise<Array<{ id?: string; name: string }>>;
   createDraft(draft: IikoDraft): Promise<IikoDraftResult>;
   clearProductsCache?(): void;
 }

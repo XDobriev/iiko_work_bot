@@ -4,6 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { getDatabase } from './database.js';
 import {
   InvoiceData,
+  InvoiceDataSchema,
+  InvoiceItemSchema,
   InvoiceItem,
   InvoiceRecord,
   InvoiceItemRecord,
@@ -13,10 +15,14 @@ import {
   HistoricalComparison,
   PriceComparisonItem,
   WarehouseType,
-  ModelUsageStat
+  ModelUsageStat,
+  OcrInvoiceFields,
+  OcrItemFields,
+  PackageConversionSchema
 } from '../types/index.js';
-import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
-import { lineSum } from '../workflow/invoice-rules.js';
+import { classifyItemWarehouse, partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
+import { haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
+import { invoiceDateInMoscow, invoiceDateVariants, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 
 export function normalizeName(name: string): string {
   return name
@@ -29,19 +35,41 @@ export function normalizeName(name: string): string {
 
 const SNAPSHOT_LIMIT = 10;
 
+function csvText(value: string): string {
+  const escaped = value.replace(/"/g, '""');
+  const prefix = /^(?:[\t\r\n]|\s*[=+@-])/.test(value) ? "'" : '';
+  return `"${prefix}${escaped}"`;
+}
+
 export interface ProductMappingInput {
   rawName: string;
   iikoProductName: string;
   iikoProductId?: string;
 }
 
+export type SupplierItemKey = { supplier: string; item: string; sourceUnit: string };
+
+export interface SupplierItemRule extends SupplierItemKey {
+  productId: string;
+  unitsPerPackage?: number;
+  targetUnit?: 'кг' | 'г' | 'л' | 'мл' | 'шт' | 'порц';
+}
+
+export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean };
+export type ConfirmedSupplierPhoto = { id: number; date: string; source: string; approved: string };
+
+type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review' | 'partially_synced';
+
 export type CommitEditOutcome =
   | { ok: true; data: InvoiceData }
-  | { ok: false; reason: 'not_found' | 'synced' | 'no_snapshot' | 'write_failed' | 'stale' };
+  | { ok: false; reason: EditBlockReason | 'invalid_household' | 'no_snapshot' | 'write_failed' | 'stale' };
+
+type EditFailure = Extract<CommitEditOutcome, { ok: false }>;
+type HouseholdEditOutcome = { ok: true; data: InvoiceData; version: string } | EditFailure;
 
 class WriteFailed extends Error {}
 
-function recoverWriteFailed(err: unknown): CommitEditOutcome | undefined {
+function recoverWriteFailed(err: unknown): EditFailure | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
 }
 
@@ -50,11 +78,11 @@ export function invoiceVersion(rawJson?: string | null): string {
   return crypto.createHash('sha1').update(rawJson ?? '').digest('hex').slice(0, 16);
 }
 
-function readNotesFromRawJson(rawJson?: string | null): string | undefined {
+function readRawInvoice(rawJson?: string | null): { notes?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
   if (!rawJson) return undefined;
   try {
     const parsed = JSON.parse(rawJson);
-    return typeof parsed?.notes === 'string' && parsed.notes ? parsed.notes : undefined;
+    return parsed && typeof parsed === 'object' ? parsed : undefined;
   } catch {
     return undefined;
   }
@@ -69,7 +97,38 @@ export interface SaveInvoiceMeta {
   localPhotoPath?: string;
   restaurantId?: string;
   modelUsed?: string;
+  recognitionSource?: RecognitionSource;
 }
+
+export interface RecognitionSource extends Partial<Pick<InvoiceData, 'date' | 'warehouse' | 'total_written' | 'ocr_uncertain_fields'>> {
+  supplier: InvoiceData['supplier'];
+  items: Array<Pick<InvoiceItem, 'name' | 'unit' | 'qty' | 'price'> & Partial<Pick<InvoiceItem, 'sum' | 'warehouse' | 'ocr_uncertain_fields'>>>;
+}
+
+export interface RecognitionCorrection {
+  field: 'supplier' | 'item';
+  recognized: string;
+  approved: string;
+  supplier?: string;
+}
+
+export interface TelegramInvoiceInput {
+  chatId: number;
+  messageId: number;
+  userId?: number;
+  type: 'photo' | 'voice';
+  fileId: string;
+  caption?: string;
+}
+
+export interface TelegramInvoiceQueueEntry extends Omit<TelegramInvoiceInput, 'userId' | 'caption'> {
+  id: number;
+  userId: number | null;
+  caption: string | null;
+  failed: 0 | 1;
+}
+
+const telegramInputColumns = 'id, chat_id AS chatId, message_id AS messageId, user_id AS userId, type, file_id AS fileId, caption, failed';
 
 export interface DailyStats {
   date: string;
@@ -95,22 +154,23 @@ export class InvoicesRepository {
     data: InvoiceData,
     meta?: SaveInvoiceMeta
   ): { invoiceId: number; totalCalculated: number } {
-    const totalCalculated = data.items.reduce((acc, item) => acc + lineSum(item), 0);
+    const totalCalculated = invoiceTotal(data);
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const insertInvoice = this.db.prepare(`
         INSERT INTO invoices (
           restaurant_id, date, supplier, warehouse, total_calculated, total_written,
-          status, telegram_user_id, telegram_chat_id, telegram_message_id, card_message_id, photo_file_id, local_photo_path, raw_json, model_used
-        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+          status, telegram_user_id, telegram_chat_id, telegram_message_id, card_message_id, photo_file_id, local_photo_path,
+          raw_json, model_used, recognition_source
+        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       const modelUsed = meta?.modelUsed || data.model_used || null;
 
       const result = insertInvoice.run(
         meta?.restaurantId || 'beyni',
-        data.date || new Date().toISOString().slice(0, 10),
+        data.date || invoiceDateInMoscow(),
         data.supplier || 'Не указан',
         data.warehouse || 'kitchen',
         totalCalculated,
@@ -122,7 +182,8 @@ export class InvoicesRepository {
         meta?.photoFileId ?? null,
         meta?.localPhotoPath ?? null,
         JSON.stringify(data),
-        modelUsed
+        modelUsed,
+        meta?.recognitionSource ? JSON.stringify(meta.recognitionSource) : null
       );
 
       const invoiceId = Number(result.lastInsertRowid);
@@ -151,12 +212,15 @@ export class InvoicesRepository {
 
     const itemsStmt = this.db.prepare('SELECT * FROM invoice_items WHERE invoice_id = ? ORDER BY id ASC');
     const items = itemsStmt.all(id) as unknown as InvoiceItemRecord[];
+    const raw = readRawInvoice(invoice.raw_json);
+    const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+    const headerFields = OcrInvoiceFields.parse(raw?.ocr_uncertain_fields);
 
     const data: InvoiceData = {
       date: invoice.date || '',
       supplier: invoice.supplier || 'Не указан',
       warehouse: invoice.warehouse || 'kitchen',
-      items: items.map(it => ({
+      items: items.map((it, index) => ({
         name: it.name,
         qty: it.qty,
         price: it.price,
@@ -164,13 +228,29 @@ export class InvoicesRepository {
         unit: it.unit || undefined,
         warehouse: (it.warehouse as WarehouseType) || classifyItemWarehouse(it.name, undefined, invoice.warehouse || 'kitchen'),
         iiko_product_name: it.iiko_product_name || undefined,
-        iiko_product_id: it.iiko_product_id || undefined
+        iiko_product_id: it.iiko_product_id || undefined,
+        ...(rawItems[index]?.all_glove_sizes === true ? { all_glove_sizes: true } : {}),
+        ...(rawItems[index]?.supplier_price ? {
+          supplier_price: InvoiceItemSchema.shape.supplier_price.parse(rawItems[index].supplier_price)
+        } : {}),
+        ...(rawItems[index]?.iiko_mapping_scope === 'invoice' || rawItems[index]?.iiko_mapping_scope === 'supplier' ? {
+          iiko_mapping_scope: rawItems[index].iiko_mapping_scope
+        } : {}),
+        ...(rawItems[index]?.package_conversion ? {
+          package_conversion: PackageConversionSchema.parse(rawItems[index].package_conversion)
+        } : {}),
+        ...(rawItems[index]?.package_suggestion ? {
+          package_suggestion: PackageConversionSchema.parse(rawItems[index].package_suggestion)
+        } : {}),
+        ...(rawItems[index]?.ocr_uncertain_fields ? {
+          ocr_uncertain_fields: OcrItemFields.parse(rawItems[index].ocr_uncertain_fields)
+        } : {})
       })),
       total_written: invoice.total_written ?? null,
-      model_used: invoice.model_used || undefined
+      model_used: invoice.model_used || undefined,
+      ...(headerFields ? { ocr_uncertain_fields: headerFields } : {})
     };
-    const notes = readNotesFromRawJson(invoice.raw_json);
-    if (notes) data.notes = notes;
+    if (typeof raw?.notes === 'string' && raw.notes) data.notes = raw.notes;
 
     return {
       invoice,
@@ -197,7 +277,56 @@ export class InvoicesRepository {
   }
 
   updateInvoiceData(id: number, data: InvoiceData): boolean {
-    return this.inTransaction(() => this.writeInvoiceData(id, data));
+    return this.inTransaction(() => {
+      const current = this.db.prepare('SELECT iiko_kitchen_document FROM invoices WHERE id = ?')
+        .get(id) as Pick<InvoiceRecord, 'iiko_kitchen_document'> | undefined;
+      return Boolean(current && !current.iiko_kitchen_document && this.writeInvoiceData(id, data));
+    });
+  }
+
+  /** Replaces only the unsent part after the kitchen draft has been recorded. */
+  replaceUnsentHousehold(id: number, version: string, items: InvoiceItem[], mappings: ProductMappingInput[]): HouseholdEditOutcome {
+    return this.inTransaction<HouseholdEditOutcome>(() => {
+      const current = this.getInvoice(id);
+      if (!current) return { ok: false, reason: 'not_found' };
+      if (current.invoice.status === 'needs_review') return { ok: false, reason: 'needs_review' };
+      if (current.invoice.status !== 'confirmed' || !current.invoice.iiko_kitchen_document) {
+        return { ok: false, reason: 'partially_synced' };
+      }
+      if (invoiceVersion(current.invoice.raw_json) !== version) return { ok: false, reason: 'stale' };
+
+      const { kitchen, household, indices } = partitionItemsByWarehouse(current.data.items, current.data.warehouse);
+      if (!kitchen.length || !household.length || !items.length || items.some(item => item.warehouse === 'kitchen')) {
+        return { ok: false, reason: 'invalid_household' };
+      }
+      const edited = normalizeInvoiceData({
+        ...current.data,
+        warehouse: 'household',
+        items: items.map(item => ({ ...item, warehouse: 'household' }))
+      }).items;
+      let data = current.data;
+      let updatedVersion = version;
+      if (haveItemsChanged(household, edited) || edited.some((item, index) => lineSum(item) !== lineSum(household[index]))) {
+        const kitchenIndices = new Set(indices.kitchen);
+        const remaining = edited.values();
+        const kept = current.data.items.flatMap((item, index) => {
+          if (kitchenIndices.has(index)) return [item];
+          const replacement = remaining.next();
+          return replacement.done ? [] : [replacement.value];
+        });
+        const next = { ...current.data, items: [...kept, ...remaining] };
+        if (!Number.isFinite(invoiceTotal(next))) return { ok: false, reason: 'invalid_household' };
+        if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+        data = next;
+        updatedVersion = invoiceVersion(JSON.stringify(next));
+      }
+      const unsentNames = new Set(edited.map(item => normalizeName(item.name)));
+      for (const mapping of mappings) {
+        if (!unsentNames.has(normalizeName(mapping.rawName))) continue;
+        this.saveProductMapping(mapping.rawName, mapping.iikoProductName, mapping.iikoProductId);
+      }
+      return { ok: true, data, version: updatedVersion };
+    }, recoverWriteFailed);
   }
 
   /**
@@ -210,6 +339,8 @@ export class InvoicesRepository {
     next: InvoiceData,
     options: {
       mappings?: ProductMappingInput[];
+      supplierRule?: SupplierRuleChange;
+      unchanged?: boolean;
       /** raw_json read before the edit started; the edit is refused if the invoice changed since. */
       expectedRawJson?: string | null;
     } = {}
@@ -221,11 +352,14 @@ export class InvoicesRepository {
         const row = this.db.prepare('SELECT raw_json FROM invoices WHERE id = ?').get(id) as { raw_json: string | null } | undefined;
         if ((row?.raw_json ?? null) !== (options.expectedRawJson ?? null)) return { ok: false, reason: 'stale' };
       }
-      this.insertSnapshot(id, previous);
-      if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+      if (!options.unchanged) {
+        this.insertSnapshot(id, previous);
+        if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+      }
       for (const m of options.mappings || []) {
         this.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
       }
+      if (options.supplierRule) this.changeSupplierRule(options.supplierRule);
       return { ok: true, data: next };
     }, recoverWriteFailed);
   }
@@ -254,10 +388,12 @@ export class InvoicesRepository {
     return this.popSnapshotRow(invoiceId);
   }
 
-  private editBlockReason(id: number): 'not_found' | 'synced' | null {
-    const row = this.db.prepare('SELECT status FROM invoices WHERE id = ?').get(id) as { status: InvoiceStatus } | undefined;
+  private editBlockReason(id: number): EditBlockReason | null {
+    const row = this.db.prepare('SELECT status, iiko_kitchen_document FROM invoices WHERE id = ?')
+      .get(id) as Pick<InvoiceRecord, 'status' | 'iiko_kitchen_document'> | undefined;
     if (!row) return 'not_found';
-    if (row.status === 'synced') return 'synced';
+    if (row.status === 'synced' || row.status === 'rejected' || row.status === 'needs_review') return row.status;
+    if (row.iiko_kitchen_document) return 'partially_synced';
     return null;
   }
 
@@ -294,7 +430,7 @@ export class InvoicesRepository {
 
   /** Writes header + replaces items. Must run inside a transaction. Returns false if the invoice is missing. */
   private writeInvoiceData(id: number, data: InvoiceData): boolean {
-    const totalCalculated = data.items.reduce((acc, item) => acc + lineSum(item), 0);
+    const totalCalculated = invoiceTotal(data);
 
     const res = this.db.prepare(`
       UPDATE invoices
@@ -303,7 +439,7 @@ export class InvoicesRepository {
       WHERE id = ?
     `).run(
       data.supplier || 'Не указан',
-      data.date || new Date().toISOString().slice(0, 10),
+      data.date || invoiceDateInMoscow(),
       data.warehouse || 'kitchen',
       totalCalculated,
       data.total_written ?? null,
@@ -333,7 +469,7 @@ export class InvoicesRepository {
         item.qty,
         item.price,
         lineSum(item),
-        item.unit || 'шт',
+        item.unit || null,
         item.warehouse || classifyItemWarehouse(item.name, undefined, data.warehouse || 'kitchen'),
         item.iiko_product_name || null,
         item.iiko_product_id || null
@@ -371,11 +507,54 @@ export class InvoicesRepository {
   updateInvoiceStatus(id: number, status: InvoiceStatus, iikoDocumentId?: string): boolean {
     const stmt = this.db.prepare(`
       UPDATE invoices
-      SET status = ?, iiko_document_id = COALESCE(?, iiko_document_id)
+      SET status = ?, iiko_document_id = COALESCE(?, iiko_document_id),
+          iiko_attempt_token = CASE WHEN ? = 'needs_review' THEN iiko_attempt_token ELSE NULL END
       WHERE id = ?
     `);
-    const res = stmt.run(status, iikoDocumentId ?? null, id);
+    const res = stmt.run(status, iikoDocumentId ?? null, status, id);
     return res.changes > 0;
+  }
+
+  /** Reserves the invoice before an external write, including across a process restart. */
+  reserveForIiko(id: number, expectedRawJson?: string | null): string | null {
+    const token = crypto.randomBytes(8).toString('hex');
+    const result = this.db.prepare(`
+      UPDATE invoices SET status = 'needs_review', iiko_attempt_token = ?
+      WHERE id = ? AND status IN ('pending', 'confirmed') AND raw_json IS ?
+    `).run(token, id, expectedRawJson ?? null);
+    return result.changes > 0 ? token : null;
+  }
+
+  recordIikoKitchenDraft(id: number, token: string, document: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE invoices SET iiko_kitchen_document = ?, iiko_document_id = NULL
+      WHERE id = ? AND status = 'needs_review' AND iiko_attempt_token = ? AND iiko_kitchen_document IS NULL
+    `).run(document, id, token);
+    return result.changes > 0;
+  }
+
+  allowIikoRetry(id: number, token: string): boolean {
+    const result = this.db.prepare(`
+      UPDATE invoices SET status = CASE WHEN iiko_kitchen_document IS NULL THEN 'pending' ELSE 'confirmed' END,
+        iiko_document_id = NULL, iiko_attempt_token = NULL
+      WHERE id = ? AND status = 'needs_review' AND iiko_attempt_token = ?
+    `).run(id, token);
+    return result.changes > 0;
+  }
+
+  confirmIikoDraftFound(id: number, token: string, documentNumber: string, completion?: {
+    kitchenOnly?: boolean;
+    documentLabel?: string;
+  }): boolean {
+    const kitchen = completion?.kitchenOnly ? documentNumber : null;
+    const result = this.db.prepare(`
+      UPDATE invoices SET status = ?, iiko_document_id = ?, iiko_attempt_token = NULL,
+        iiko_kitchen_document = COALESCE(?, iiko_kitchen_document)
+      WHERE id = ? AND status = 'needs_review' AND iiko_attempt_token = ?
+        AND (iiko_document_id IS NULL OR iiko_document_id = ?)
+    `).run(kitchen ? 'confirmed' : 'synced', kitchen ? null : completion?.documentLabel ?? documentNumber,
+      kitchen, id, token, documentNumber);
+    return result.changes > 0;
   }
 
   updateInvoiceModel(invoiceId: number, modelUsed: string): boolean {
@@ -413,6 +592,41 @@ export class InvoicesRepository {
       'SELECT id FROM invoices WHERE telegram_chat_id = ? AND card_message_id = ? ORDER BY id DESC LIMIT 1'
     ).get(chatId, messageId) as { id: number } | undefined;
     return row ? row.id : null;
+  }
+
+  findInvoiceByTelegramInput(chatId: number, messageId: number): Pick<InvoiceRecord, 'id' | 'card_message_id'> | null {
+    const row = this.db.prepare(`
+      SELECT id, card_message_id FROM invoices
+      WHERE telegram_chat_id = ? AND telegram_message_id = ? ORDER BY id DESC LIMIT 1
+    `).get(chatId, messageId) as Pick<InvoiceRecord, 'id' | 'card_message_id'> | undefined;
+    return row || null;
+  }
+
+  addTelegramInvoiceInput(input: TelegramInvoiceInput): TelegramInvoiceQueueEntry {
+    this.db.prepare(`
+      INSERT INTO telegram_invoice_queue (chat_id, message_id, user_id, type, file_id, caption)
+      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, message_id) DO NOTHING
+    `).run(input.chatId, input.messageId, input.userId ?? null, input.type, input.fileId, input.caption ?? null);
+    return this.getTelegramInvoiceInput(input.chatId, input.messageId)!;
+  }
+
+  getTelegramInvoiceInput(chatId: number, messageId: number): TelegramInvoiceQueueEntry | undefined {
+    return this.db.prepare(`
+      SELECT ${telegramInputColumns} FROM telegram_invoice_queue WHERE chat_id = ? AND message_id = ?
+    `).get(chatId, messageId) as TelegramInvoiceQueueEntry | undefined;
+  }
+
+  getPendingTelegramInvoiceInputs(): TelegramInvoiceQueueEntry[] {
+    return this.db.prepare(`SELECT ${telegramInputColumns} FROM telegram_invoice_queue WHERE failed = 0 ORDER BY id`)
+      .all() as unknown as TelegramInvoiceQueueEntry[];
+  }
+
+  removePendingTelegramInvoiceInput(id: number): void {
+    this.db.prepare('DELETE FROM telegram_invoice_queue WHERE id = ?').run(id);
+  }
+
+  markTelegramInvoiceInputFailed(id: number): void {
+    this.db.prepare("UPDATE telegram_invoice_queue SET failed = 1, caption = NULL, file_id = '' WHERE id = ?").run(id);
   }
 
   getLatestInvoice(status?: InvoiceStatus): InvoiceDomainRecord | null {
@@ -478,18 +692,27 @@ export class InvoicesRepository {
     }
 
     const currentNormSupplier = normalizeName(data.supplier);
-    const currentTotal = data.items.reduce((acc, it) => acc + lineSum(it), 0);
+    const currentTotal = invoiceTotal(data);
     const currentNormNames = new Set(data.items.map(it => normalizeName(it.name)));
+    const rawDate = data.date?.trim() || invoiceDateInMoscow();
+    const currentDate = normalizeInvoiceDate(rawDate);
+    const nearbyDates = currentDate
+      ? [-1, 0, 1].flatMap(offset => {
+        const time = Date.parse(`${currentDate}T00:00:00Z`) + offset * 86_400_000;
+        return invoiceDateVariants(new Date(time).toISOString().slice(0, 10));
+      })
+      : [rawDate];
 
     const stmt = this.db.prepare(`
       SELECT id, supplier, date, total_calculated, total_written
       FROM invoices
       WHERE restaurant_id = ? AND status != 'rejected'
         AND (? IS NULL OR id != ?)
-      ORDER BY id DESC LIMIT 50
+        AND date IN (${nearbyDates.map(() => '?').join(', ')})
+      ORDER BY id DESC
     `);
 
-    const allCandidates = stmt.all(restaurantId, excludeInvoiceId ?? null, excludeInvoiceId ?? null) as Array<{
+    const allCandidates = stmt.all(restaurantId, excludeInvoiceId ?? null, excludeInvoiceId ?? null, ...nearbyDates) as Array<{
       id: number;
       supplier: string;
       date: string;
@@ -507,7 +730,7 @@ export class InvoicesRepository {
     `);
 
     for (const cand of candidates) {
-      const isSameDate = cand.date === data.date;
+      const isSameDate = currentDate ? normalizeInvoiceDate(cand.date) === currentDate : cand.date === rawDate;
       const totalDiff = Math.abs(cand.total_calculated - currentTotal);
       const isTotalIdentical = totalDiff < 2;
       const isWrittenIdentical = cand.total_written != null && data.total_written != null && Math.abs(cand.total_written - data.total_written) < 2;
@@ -592,9 +815,9 @@ export class InvoicesRepository {
       SELECT ii.price, ii.unit, i.date, i.supplier
       FROM invoice_items ii
       JOIN invoices i ON ii.invoice_id = i.id
-      WHERE ii.normalized_name = ? AND i.restaurant_id = ? AND i.status != 'rejected'
+      WHERE ii.normalized_name = ? AND i.restaurant_id = ? AND i.supplier = ? AND i.status != 'rejected'
         AND (? IS NULL OR i.id != ?)
-      ORDER BY i.id DESC LIMIT 1
+      ORDER BY (i.status = 'synced') DESC, i.id DESC LIMIT 1
     `);
 
     for (const item of data.items) {
@@ -605,6 +828,7 @@ export class InvoicesRepository {
       const prev = findPriceStmt.get(
         normName,
         restaurantId,
+        data.supplier,
         excludeInvoiceId ?? null,
         excludeInvoiceId ?? null
       ) as
@@ -736,7 +960,131 @@ export class InvoicesRepository {
     return stmt.all() as unknown as ProductMappingRecord[];
   }
 
+  findSupplierRule(key: SupplierItemKey): SupplierItemRule | undefined {
+    const stored = this.db.prepare(`
+      SELECT product_id AS productId, units_per_package AS unitsPerPackage, target_unit AS targetUnit
+      FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?
+    `).get(normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)) as
+      { productId: string; unitsPerPackage: number | null; targetUnit: SupplierItemRule['targetUnit'] | null } | undefined;
+    if (stored) return { ...key, productId: stored.productId, unitsPerPackage: stored.unitsPerPackage ?? undefined, targetUnit: stored.targetUnit ?? undefined };
+    return undefined;
+  }
+
+  private changeSupplierRule(change: SupplierRuleChange): void {
+    const key = 'save' in change ? change.save : change.forget;
+    const params = [normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)];
+    if ('forget' in change) {
+      const statement = change.packageOnly
+        ? 'UPDATE supplier_item_rules SET units_per_package = NULL, target_unit = NULL WHERE supplier = ? AND item = ? AND source_unit = ?'
+        : 'DELETE FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?';
+      this.db.prepare(statement).run(...params);
+      const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
+      this.db.prepare(`
+        INSERT INTO supplier_learning_resets (supplier, item, source_unit, product_through, package_through)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
+          product_through = MAX(product_through, excluded.product_through),
+          package_through = MAX(package_through, excluded.package_through)
+      `).run(...params, change.packageOnly ? 0 : id, id);
+      return;
+    }
+    const { productId, unitsPerPackage, targetUnit } = change.save;
+    this.db.prepare(`
+      INSERT INTO supplier_item_rules (supplier, item, source_unit, product_id, units_per_package, target_unit)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
+        product_id = excluded.product_id,
+        units_per_package = COALESCE(excluded.units_per_package, CASE WHEN supplier_item_rules.product_id = excluded.product_id THEN supplier_item_rules.units_per_package END),
+        target_unit = COALESCE(excluded.target_unit, CASE WHEN supplier_item_rules.product_id = excluded.product_id THEN supplier_item_rules.target_unit END)
+    `).run(...params, productId, unitsPerPackage ?? null, targetUnit ?? null);
+  }
+
+  getRecognitionSource(id: number): RecognitionSource | undefined {
+    const row = this.db.prepare('SELECT recognition_source FROM invoices WHERE id = ?').get(id) as { recognition_source: string | null } | undefined;
+    if (!row?.recognition_source) return undefined;
+    try {
+      const source = JSON.parse(row.recognition_source) as RecognitionSource;
+      return Array.isArray(source?.items) ? source : undefined;
+    } catch { return undefined; }
+  }
+
+  getSupplierLearningReset(key: SupplierItemKey): { productThrough: number; packageThrough: number } | undefined {
+    return this.db.prepare(`
+      SELECT product_through AS productThrough, package_through AS packageThrough
+      FROM supplier_learning_resets WHERE supplier = ? AND item = ? AND source_unit = ?
+    `).get(normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)) as
+      { productThrough: number; packageThrough: number } | undefined;
+  }
+
+  getConfirmedSupplierPhotos(supplier: string, restaurantId = 'beyni') {
+    return this.db.prepare(`
+      SELECT id, date, recognition_source AS source, raw_json AS approved FROM invoices
+      WHERE supplier = ? AND restaurant_id = ? AND status = 'synced'
+        AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
+        AND trim(iiko_document_id) <> '' AND iiko_document_id NOT LIKE '%MOCK-%'
+        AND iiko_document_id NOT LIKE '% (Хоз склад:%'
+      ORDER BY id DESC
+    `).iterate(supplier, restaurantId) as IterableIterator<ConfirmedSupplierPhoto>;
+  }
+
   // --- Memory Context & Analytics ---
+
+  getRecognitionCorrections(restaurantId = 'beyni'): RecognitionCorrection[] {
+    const rows = this.db.prepare(`
+      SELECT recognition_source, raw_json FROM invoices
+      WHERE restaurant_id = ? AND status = 'synced' AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
+      ORDER BY id DESC LIMIT 50
+    `).all(restaurantId) as Array<{ recognition_source: string; raw_json: string }>;
+    const corrections = new Map<string, RecognitionCorrection | null>();
+    const remember = (correction: RecognitionCorrection) => {
+      const { field, supplier, recognized, approved } = correction;
+      const before = normalizeName(recognized);
+      const after = normalizeName(approved);
+      if (!before || !after || before === 'не указан' || after === 'не указан' || before === after) return;
+      const key = JSON.stringify([field, normalizeName(supplier || ''), before]);
+      const previous = corrections.get(key);
+      if (previous === null || (previous && normalizeName(previous.approved) !== after)) {
+        corrections.set(key, null);
+      } else if (!previous) {
+        corrections.set(key, correction);
+      }
+    };
+
+    for (const row of rows) {
+      let source: RecognitionSource;
+      let verified: InvoiceData;
+      try {
+        source = JSON.parse(row.recognition_source) as RecognitionSource;
+        const parsed = InvoiceDataSchema.safeParse(JSON.parse(row.raw_json));
+        if (!Array.isArray(source?.items) || !parsed.success) continue;
+        verified = parsed.data;
+      } catch {
+        continue;
+      }
+      if (source.supplier && verified.supplier) {
+        remember({ field: 'supplier', recognized: source.supplier, approved: verified.supplier });
+      }
+
+      // Only pair lines that are unique in both versions, independently of their order.
+      const keyOf = (item: Pick<InvoiceItem, 'qty' | 'price'>) => `${item.qty}:${item.price}`;
+      const byAmount = (items: RecognitionSource['items']) => {
+        const result = new Map<string, RecognitionSource['items'][number] | null>();
+        for (const item of items) {
+          const key = keyOf(item);
+          result.set(key, result.has(key) ? null : item);
+        }
+        return result;
+      };
+      const originals = byAmount(source.items);
+      for (const [key, approved] of byAmount(verified.items.filter(item => !item.package_conversion))) {
+        const original = originals.get(key);
+        if (!original || !approved) continue;
+        const label = (item: Pick<InvoiceItem, 'name' | 'unit'>) => [item.name, item.unit].filter(Boolean).join(' · ');
+        remember({ field: 'item', recognized: label(original), approved: label(approved), supplier: verified.supplier });
+      }
+    }
+    return [...corrections.values()].filter((value): value is RecognitionCorrection => value !== null).slice(0, 20);
+  }
 
   getKnownItems(limit: number = 100, restaurantId = 'beyni'): string[] {
     const stmt = this.db.prepare(`
@@ -755,9 +1103,9 @@ export class InvoicesRepository {
       SELECT ii.name, ii.unit, COUNT(*) as cnt
       FROM invoice_items ii
       JOIN invoices i ON ii.invoice_id = i.id
-      WHERE i.restaurant_id = ? AND ii.name IS NOT NULL
+      WHERE i.restaurant_id = ? AND i.status = 'synced' AND ii.name IS NOT NULL
       GROUP BY ii.name, ii.unit
-      ORDER BY cnt DESC LIMIT ?
+      ORDER BY cnt DESC, MAX(ii.id) DESC LIMIT ?
     `);
     const rows = stmt.all(restaurantId, limit) as Array<{ name: string; unit?: string }>;
     return rows.map(r => ({ name: r.name, unit: r.unit || undefined }));
@@ -767,83 +1115,109 @@ export class InvoicesRepository {
     const stmt = this.db.prepare(`
       SELECT DISTINCT supplier
       FROM invoices
-      WHERE restaurant_id = ? AND supplier != 'Не указан'
+      WHERE restaurant_id = ? AND status = 'synced' AND supplier != 'Не указан'
       ORDER BY id DESC LIMIT ?
     `);
     const rows = stmt.all(restaurantId, limit) as { supplier: string }[];
     return rows.map(r => r.supplier);
   }
 
-  getRecentInvoices(limit: number = 10, restaurantId = 'beyni'): InvoiceRecord[] {
+  getRecentInvoices(limit: number = 10, restaurantId = 'beyni', chatId?: number): InvoiceRecord[] {
     const stmt = this.db.prepare(`
       SELECT * FROM invoices
-      WHERE restaurant_id = ?
+      WHERE restaurant_id = ? AND (? IS NULL OR telegram_chat_id = ?)
       ORDER BY id DESC LIMIT ?
     `);
-    return stmt.all(restaurantId, limit) as unknown as InvoiceRecord[];
+    return stmt.all(restaurantId, chatId ?? null, chatId ?? null, limit) as unknown as InvoiceRecord[];
+  }
+
+  getInvoiceWorkList(chatId: number, limit: number, offset: number) {
+    const invoices = this.db.prepare(`
+      SELECT id, supplier, status FROM invoices
+      WHERE telegram_chat_id = ? AND status IN ('pending', 'confirmed', 'needs_review')
+      ORDER BY (status = 'needs_review') DESC, id DESC
+      LIMIT ? OFFSET ?
+    `).all(chatId, limit, offset) as Array<Pick<InvoiceRecord, 'id' | 'supplier' | 'status'>>;
+    const queued = this.db.prepare(`
+      SELECT COUNT(*) AS count FROM telegram_invoice_queue q
+      WHERE q.chat_id = ? AND q.failed = 0 AND NOT EXISTS (
+        SELECT 1 FROM invoices i WHERE i.telegram_chat_id = q.chat_id AND i.telegram_message_id = q.message_id
+      )
+    `).get(chatId) as { count: number };
+    return { invoices, queuedCount: queued.count };
   }
 
   getDailyStats(dateStr?: string, restaurantId = 'beyni'): DailyStats {
-    const date = dateStr || new Date().toISOString().slice(0, 10);
-
-    const invoicesStmt = this.db.prepare(`
-      SELECT warehouse, total_calculated
-      FROM invoices
-      WHERE restaurant_id = ? AND (date = ? OR created_at LIKE ?) AND status != 'rejected'
-    `);
-    const invs = invoicesStmt.all(restaurantId, date, `${date}%`) as Array<{ warehouse: string; total_calculated: number }>;
-
-    let totalSpend = 0;
+    const date = normalizeInvoiceDate(dateStr) || invoiceDateInMoscow();
+    const midnight = `${date}T00:00:00+03:00`;
+    const filter = `i.restaurant_id = ? AND i.status != 'rejected' AND (
+      i.date IN (?, ?, ?, ?, ?) OR (
+        i.created_at >= datetime(?, 'localtime') AND i.created_at < datetime(?, '+1 day', 'localtime')
+      )
+    )`;
+    const params = [restaurantId, ...invoiceDateVariants(date), midnight, midnight];
+    const lines = this.db.prepare(`
+      SELECT i.warehouse AS invoice_warehouse, ii.warehouse AS item_warehouse, ii.name,
+             COALESCE(ii.sum, i.total_calculated) AS total
+      FROM invoices i LEFT JOIN invoice_items ii ON i.id = ii.invoice_id
+      WHERE ${filter}
+    `).all(...params) as Array<{
+      invoice_warehouse: WarehouseType | null;
+      item_warehouse: WarehouseType | null;
+      name: string | null;
+      total: number;
+    }>;
     let kitchenSpend = 0;
     let householdSpend = 0;
 
-    for (const inv of invs) {
-      totalSpend += inv.total_calculated;
-      if (inv.warehouse === 'household') {
-        householdSpend += inv.total_calculated;
+    for (const line of lines) {
+      const warehouse = line.item_warehouse || classifyItemWarehouse(line.name || '', undefined, line.invoice_warehouse || 'kitchen');
+      if (warehouse === 'household') {
+        householdSpend += line.total;
       } else {
-        kitchenSpend += inv.total_calculated;
+        kitchenSpend += line.total;
       }
     }
 
-    const suppliersStmt = this.db.prepare(`
+    const suppliers = this.db.prepare(`
       SELECT supplier, COUNT(*) as count, SUM(total_calculated) as total
-      FROM invoices
-      WHERE restaurant_id = ? AND (date = ? OR created_at LIKE ?) AND status != 'rejected'
+      FROM invoices i
+      WHERE ${filter}
       GROUP BY supplier
       ORDER BY total DESC
-    `);
-    const suppliers = suppliersStmt.all(restaurantId, date, `${date}%`) as Array<{ supplier: string; count: number; total: number }>;
-
+    `).all(...params) as DailyStats['suppliers'];
     return {
       date,
-      totalInvoices: invs.length,
-      totalSpend: Math.round(totalSpend),
-      kitchenSpend: Math.round(kitchenSpend),
-      householdSpend: Math.round(householdSpend),
+      totalInvoices: suppliers.reduce((count, supplier) => count + supplier.count, 0),
+      totalSpend: roundMoney(kitchenSpend + householdSpend),
+      kitchenSpend: roundMoney(kitchenSpend),
+      householdSpend: roundMoney(householdSpend),
       supplierCount: suppliers.length,
-      suppliers
+      suppliers: suppliers.map(supplier => ({ ...supplier, total: roundMoney(supplier.total) }))
     };
   }
 
   exportCsv(limit = 100, restaurantId = 'beyni'): string {
     const stmt = this.db.prepare(`
+      WITH recent AS (
+        SELECT id, date, supplier, warehouse, status, iiko_document_id
+        FROM invoices WHERE restaurant_id = ? ORDER BY id DESC LIMIT ?
+      )
       SELECT 
         i.id as invoice_id,
         i.date,
         i.supplier,
-        i.warehouse,
+        i.warehouse as invoice_warehouse,
         i.status,
         i.iiko_document_id,
         ii.name as item_name,
+        ii.warehouse as item_warehouse,
         ii.qty,
         ii.price,
         ii.sum
-      FROM invoices i
+      FROM recent i
       JOIN invoice_items ii ON i.id = ii.invoice_id
-      WHERE i.restaurant_id = ?
-      ORDER BY i.id DESC
-      LIMIT ?
+      ORDER BY i.id DESC, ii.id ASC
     `);
 
     const rows = stmt.all(restaurantId, limit) as any[];
@@ -851,14 +1225,15 @@ export class InvoicesRepository {
     const csvLines = [headers.join(';')];
 
     for (const r of rows) {
+      const warehouse = r.item_warehouse || classifyItemWarehouse(r.item_name, undefined, r.invoice_warehouse || 'kitchen');
       csvLines.push([
         r.invoice_id,
-        `"${r.date || ''}"`,
-        `"${(r.supplier || '').replace(/"/g, '""')}"`,
-        r.warehouse === 'household' ? 'Хоз склад' : 'Кухня',
+        csvText(r.date || ''),
+        csvText(r.supplier || ''),
+        warehouse === 'household' ? 'Хоз склад' : 'Кухня',
         r.status,
-        r.iiko_document_id || '',
-        `"${(r.item_name || '').replace(/"/g, '""')}"`,
+        r.iiko_document_id ? csvText(r.iiko_document_id) : '',
+        csvText(r.item_name || ''),
         r.qty,
         r.price,
         r.sum
@@ -926,5 +1301,40 @@ export class InvoicesRepository {
     const stmt = this.db.prepare('DELETE FROM bot_edit_sessions WHERE user_id = ?');
     const res = stmt.run(userId);
     return res.changes > 0;
+  }
+
+  // --- iiko Reference Cache (Persistence) ---
+
+  getIikoReferenceCache<T>(kind: string): { data: T; updatedAt: string } | null {
+    const stmt = this.db.prepare(`
+      SELECT payload_json, updated_at
+      FROM iiko_reference_cache
+      WHERE kind = ?
+    `);
+    const row = stmt.get(kind) as { payload_json: string; updated_at: string } | undefined;
+    if (!row) return null;
+    try {
+      return {
+        data: JSON.parse(row.payload_json) as T,
+        updatedAt: row.updated_at
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  saveIikoReferenceCache(kind: string, data: unknown, updatedAt = new Date().toISOString()): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO iiko_reference_cache (kind, payload_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(kind) DO UPDATE SET
+        payload_json = excluded.payload_json,
+        updated_at = excluded.updated_at
+    `);
+    stmt.run(kind, JSON.stringify(data), updatedAt);
+  }
+
+  clearIikoReferenceCache(): void {
+    this.db.prepare('DELETE FROM iiko_reference_cache').run();
   }
 }

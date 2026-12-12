@@ -1,7 +1,29 @@
 import dotenv from 'dotenv';
 import path from 'node:path';
+import { z } from 'zod';
 
 dotenv.config();
+
+const PackageRuleSchema = z.object({
+  supplier: z.string().trim().min(1),
+  item: z.string().trim().min(1),
+  product: z.string().trim().min(1),
+  sourceUnit: z.string().trim().min(1),
+  unitsPerPackage: z.number().finite().positive(),
+  targetUnit: z.enum(['кг', 'г', 'л', 'мл'])
+});
+
+export type PackageRule = z.infer<typeof PackageRuleSchema>;
+
+function parsePackageRules(raw?: string): PackageRule[] {
+  if (!raw?.trim()) return [];
+  try {
+    return z.array(PackageRuleSchema).parse(JSON.parse(raw));
+  } catch {
+    console.warn('[iiko] Проверьте формат IIKO_PACKAGE_RULES. Правила фасовки пропущены.');
+    return [];
+  }
+}
 
 export interface Config {
   gemini: {
@@ -14,6 +36,7 @@ export interface Config {
     timeoutMs: number;
     stalledTimeoutMs: number;
     pingTimeoutMs: number;
+    vertexOcr?: { endpoint: string; serviceAccountJson: string };
   };
   telegram: {
     token: string;
@@ -23,6 +46,7 @@ export interface Config {
     url: string;
     login: string;
     password?: string;
+    packageRules: PackageRule[];
   };
   db: {
     path: string;
@@ -72,9 +96,14 @@ const parseModelList = (rawModels?: string, primary?: string, fallbackList?: str
   return result;
 };
 
-const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.6-flash';
 
-const generalModels = parseModelList(process.env.GEMINI_MODELS, primaryModel);
+const generalModels = parseModelList(process.env.GEMINI_MODELS, primaryModel, [
+  'gemini-3.6-flash',
+  'gemini-3.5-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview'
+]);
 
 export const normalizeWebappUrl = (raw?: string): string => {
   if (!raw || !raw.trim()) return '';
@@ -90,12 +119,16 @@ export const config: Config = {
     apiKey: process.env.GEMINI_API_KEY || '',
     model: primaryModel,
     models: generalModels,
-    photoModels: parseModelList(process.env.GEMINI_MODELS_PHOTO, undefined, [primaryModel, ...generalModels]),
-    voiceModels: parseModelList(process.env.GEMINI_MODELS_VOICE, undefined, ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-3.5-flash']),
-    complexModels: parseModelList(process.env.GEMINI_MODELS_COMPLEX, undefined, ['gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.5-flash-lite']),
+    photoModels: parseModelList(process.env.GEMINI_MODELS_PHOTO, undefined, ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite', ...generalModels]),
+    voiceModels: parseModelList(process.env.GEMINI_MODELS_VOICE, undefined, ['gemini-3.5-transcribe', 'gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite']),
+    complexModels: parseModelList(process.env.GEMINI_MODELS_COMPLEX, undefined, ['gemini-3.6-flash', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.5-flash-lite']),
     timeoutMs: parseInt(process.env.GEMINI_TIMEOUT_MS || '120000', 10) || 120000,
     stalledTimeoutMs: parseInt(process.env.GEMINI_STALLED_TIMEOUT_MS || '25000', 10) || 25000,
-    pingTimeoutMs: parseInt(process.env.GEMINI_PING_TIMEOUT_MS || '35000', 10) || 35000
+    pingTimeoutMs: parseInt(process.env.GEMINI_PING_TIMEOUT_MS || '35000', 10) || 35000,
+    vertexOcr: process.env.GEMINI_VERTEX_PHOTO_ENDPOINT?.trim() ? {
+      endpoint: process.env.GEMINI_VERTEX_PHOTO_ENDPOINT.trim(),
+      serviceAccountJson: process.env.GEMINI_VERTEX_SERVICE_ACCOUNT_JSON || ''
+    } : undefined
   },
   telegram: {
     token: process.env.TELEGRAM_TOKEN || '',
@@ -104,7 +137,8 @@ export const config: Config = {
   iiko: {
     url: (process.env.IIKO_URL || 'https://beyni.iikoweb.ru').replace(/\/+$/, ''),
     login: process.env.IIKO_LOGIN || '',
-    password: process.env.IIKO_PASSWORD || ''
+    password: process.env.IIKO_PASSWORD || '',
+    packageRules: parsePackageRules(process.env.IIKO_PACKAGE_RULES)
   },
   db: {
     path: path.resolve(process.cwd(), process.env.DATABASE_PATH || './data/invoices.db')

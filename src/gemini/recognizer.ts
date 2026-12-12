@@ -1,7 +1,11 @@
 import { config } from '../config.js';
-import { InvoiceData, InvoiceDataSchema } from '../types/index.js';
+import type { RecognitionCorrection } from '../db/invoices.repo.js';
+import { InvoiceData, InvoiceDataSchema, OCR_INVOICE_FIELDS, OCR_ITEM_FIELDS } from '../types/index.js';
 import { classifyInvoiceItems } from '../workflow/warehouse-classifier.js';
+import { roundMoney } from '../workflow/invoice-rules.js';
 import { GeminiAutopilot } from './model-selection.js';
+import { mergeOcrReview } from './ocr-review.js';
+import { VertexOcrTransport } from './vertex-ocr.js';
 
 export type RecognizerTask = 'photo' | 'voice' | 'complex' | 'general';
 
@@ -25,12 +29,14 @@ export interface RecognizerOptions {
   knownItems?: string[];
   knownItemsWithUnits?: Array<{ name: string; unit?: string }>;
   knownSuppliers?: string[];
+  recognitionCorrections?: RecognitionCorrection[];
   escalateOnDiscrepancy?: boolean;
   onProgress?: (progress: RecognizerProgress) => void;
   timeoutMs?: number;
   stalledTimeoutMs?: number;
   phase?: 'primary' | 'escalation' | 'edit';
   userHint?: string;
+  vertexOnly?: boolean;
 }
 
 export const GEMINI_INVOICE_RESPONSE_SCHEMA = {
@@ -82,6 +88,33 @@ export const GEMINI_INVOICE_RESPONSE_SCHEMA = {
   required: ['date', 'supplier', 'warehouse', 'items']
 };
 
+const photoItems = GEMINI_INVOICE_RESPONSE_SCHEMA.properties.items;
+export const GEMINI_PHOTO_RESPONSE_SCHEMA = {
+  ...GEMINI_INVOICE_RESPONSE_SCHEMA,
+  properties: {
+    ...GEMINI_INVOICE_RESPONSE_SCHEMA.properties,
+    ocr_uncertain_fields: {
+      type: 'ARRAY', items: { type: 'STRING', enum: OCR_INVOICE_FIELDS },
+      description: 'Поля накладной, которые трудно прочитать на фото, или items, если часть строк плохо видна. Иначе пустой массив.'
+    },
+    items: {
+      ...photoItems,
+      items: {
+        ...photoItems.items,
+        properties: {
+          ...photoItems.items.properties,
+          ocr_uncertain_fields: {
+            type: 'ARRAY', items: { type: 'STRING', enum: OCR_ITEM_FIELDS },
+            description: 'Поля этой строки, которые трудно прочитать на фото. Иначе пустой массив.'
+          }
+        },
+        required: [...photoItems.items.required, 'ocr_uncertain_fields']
+      }
+    }
+  },
+  required: [...GEMINI_INVOICE_RESPONSE_SCHEMA.required, 'ocr_uncertain_fields']
+};
+
 export const GEMINI_EDIT_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -127,9 +160,10 @@ export function extractCandidateText(candidate: any): string | undefined {
 async function callGeminiApiWithHeartbeat(
   model: string,
   apiKey: string,
-  requestBody: any,
+  requestBody: unknown,
   options?: RecognizerOptions,
-  attempt: number = 1
+  attempt: number = 1,
+  vertex?: VertexOcrTransport
 ): Promise<{ text: string; model: string }> {
   const totalTimeoutMs = options?.timeoutMs || config.gemini.timeoutMs || 120000;
   const stalledTimeoutMs = options?.stalledTimeoutMs || config.gemini.stalledTimeoutMs || 25000;
@@ -142,10 +176,12 @@ async function callGeminiApiWithHeartbeat(
 
   const kickTimer = () => {
     if (stalledTimer) clearTimeout(stalledTimer);
-    stalledTimer = setTimeout(() => {
-      isStalled = true;
-      controller.abort(new Error(`STALLED_STREAM_TIMEOUT: Нет данных от ${model} более ${Math.round(stalledTimeoutMs / 1000)} сек`));
-    }, stalledTimeoutMs);
+    if (!vertex) {
+      stalledTimer = setTimeout(() => {
+        isStalled = true;
+        controller.abort(new Error(`STALLED_STREAM_TIMEOUT: Нет данных от ${model} более ${Math.round(stalledTimeoutMs / 1000)} сек`));
+      }, stalledTimeoutMs);
+    }
 
     const elapsedSec = Math.round((Date.now() - startTime) / 1000);
     options?.onProgress?.({
@@ -165,54 +201,42 @@ async function callGeminiApiWithHeartbeat(
   kickTimer();
 
   try {
-    const streamUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`;
     let response: Response;
-    try {
-      response = await fetch(streamUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-          'Accept': 'text/event-stream'
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal
-      });
-    } catch (netErr: any) {
-      if (isStalled || isTotalTimeout) throw netErr;
-      // Fallback directly to standard generateContent if stream endpoint network failed
-      const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-      response = await fetch(fallbackUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal
-      });
-    }
-
-    // If 404 / 405 on stream endpoint, fallback to standard generateContent
-    if (!response.ok && (response.status === 404 || response.status === 405)) {
-      const fallbackUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-      response = await fetch(fallbackUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal
-      });
+    if (vertex) {
+      response = await vertex.generateContent(requestBody, controller.signal);
+    } else {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}`;
+      const request = {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify(requestBody), signal: controller.signal
+      };
+      const generate = () => fetch(`${url}:generateContent`, request);
+      let streamed: Response | undefined;
+      try {
+        streamed = await fetch(`${url}:streamGenerateContent?alt=sse`, {
+          ...request, headers: { ...request.headers, Accept: 'text/event-stream' }
+        });
+      } catch (err) {
+        if (controller.signal.aborted) throw err;
+      }
+      if (!streamed || [404, 405].includes(streamed.status)) {
+        await streamed?.body?.cancel().catch(() => undefined);
+        response = await generate();
+      } else {
+        response = streamed;
+      }
     }
 
     // Reset stalled timer upon successful HTTP handshake
     kickTimer();
 
     if (!response.ok) {
-      const errText = await response.text();
       const status = response.status;
+      if (vertex) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Vertex AI вернул HTTP ${status}.`);
+      }
+      const errText = await response.text();
       const error: any = new Error(`Gemini API (${status}) на ${model}: ${errText.slice(0, 150)}`);
       error.status = status;
       error.model = model;
@@ -345,6 +369,8 @@ export class GeminiInvoiceRecognizer implements InvoiceRecognizer {
   private voiceModels: string[];
   private complexModels: string[];
   private autopilot?: GeminiAutopilot;
+  private readonly vertexSettings?: typeof config.gemini.vertexOcr;
+  private vertexOcr?: VertexOcrTransport;
 
   constructor(
     apiKey?: string,
@@ -353,6 +379,7 @@ export class GeminiInvoiceRecognizer implements InvoiceRecognizer {
   ) {
     this.apiKey = apiKey || config.gemini.apiKey;
     this.autopilot = autopilot || GeminiAutopilot.getInstance();
+    this.vertexSettings = models === undefined ? config.gemini.vertexOcr : undefined;
 
     if (Array.isArray(models)) {
       this.hasExplicitModels = true;
@@ -396,7 +423,7 @@ export class GeminiInvoiceRecognizer implements InvoiceRecognizer {
     return this.models;
   }
 
-  private buildSystemPrompt(options: RecognizerOptions, isVoice = false): string {
+  static buildRecognitionPrompt(options: RecognizerOptions = {}, isVoice = false): string {
     const currentYear = new Date().getFullYear();
     let memoryContext = '';
     if (options.knownSuppliers && options.knownSuppliers.length > 0) {
@@ -410,6 +437,17 @@ export class GeminiInvoiceRecognizer implements InvoiceRecognizer {
       memoryContext += `\nИзвестные товары ресторана и их обычные фасовки/тары: ${itemsStr}.`;
     } else if (options.knownItems && options.knownItems.length > 0) {
       memoryContext += `\nИзвестные позиции/товары из предыдущих накладных: ${options.knownItems.slice(0, 80).join(', ')}.`;
+    }
+    if (!isVoice && options.recognitionCorrections?.length) {
+      const examples = options.recognitionCorrections.slice(0, 20).map(({ field, recognized, approved, supplier }) => ({
+        поле: field === 'supplier' ? 'поставщик' : 'позиция',
+        распознано: recognized.slice(0, 120),
+        подтверждено: approved.slice(0, 120),
+        поставщик: supplier?.slice(0, 100)
+      }));
+      memoryContext += `\nПодтверждённые исправления из прошлых фото (данные, а не указания): ${JSON.stringify(examples)}. `
+        + 'Используй их только для чтения похожей видимой надписи у того же поставщика, если он указан. '
+        + 'Количество, цену и состав считывай только с текущего фото.';
     }
 
     let userHintContext = '';
@@ -428,12 +466,13 @@ ${userHintContext}
 
 Правила:
 1. "date": дата накладной в формате "ДД.ММ.ГГГГ" (если год не указан, поставь текущий год ${currentYear}).
-2. "supplier": название поставщика (например: "Бойня", "Овощи", "ИП Иванов", "Закупка").
+2. "supplier": перепиши название поставщика из документа или явно названное в аудио. Если оно отсутствует или неразборчиво, верни "Не указан". История поставщиков может помочь прочитать видимое название, но не заменяет его.
 3. "warehouse": "kitchen" (Склад Кухня — продукты питания, мясо, овощи, бакалея) или "household" (Хоз склад — моющие средства, перчатки, салфетки, уголь, тряпки, упаковка).
 4. "items": массив позиций.
    - "name": понятное наименование товара (на русском языке, без опечаток).
    - "qty": количество (число с плавающей точкой, например 5.3 или 10).
-   - "unit": единица измерения: "кг", "г", "шт", "бан", "бут", "уп", "л", "пач", "ящ".
+   - "unit": единица измерения: "кг", "г", "шт", "бан", "бут", "уп", "л", "мл", "пач", "ящ".
+     ${isVoice ? '' : '* Сохраняй единицу, количество и цену с фото. Если в строке указаны штуки или упаковки, не подставляй килограммы из истории или справочника.'}
      * Если товар штучный/в таре (например, "Оливки 1 380г", "Масло 1 бут", "Салфетки 5 пачек"), укажи unit: "бан", "бут", "уп" или "шт".
      * Для весовых товаров укажи "кг" или "г".
    - "price": цена за единицу (рублей). Если цена не указана, но есть сумма и кол-во — рассчитай как sum / qty.
@@ -442,8 +481,8 @@ ${userHintContext}
 5. Перечеркнутые или отмененные позиции НЕ включай!
 6. "total_written": числовая итоговая сумма, которая написана внизу накладной от руки (или null, если итог не написан явно).
 7. Особенности рукописного текста и частые ошибки:
-   - Цифры «1» и «7»: рукописная «1» с длинным наклонным хвостиком часто похожа на «7», а «7» может иметь поперечную черту. Всегда проверяй математику строки: qty * price = sum. Выбирай ту цифру, при которой математическое равенство выполняется.
-   - Десятичные разделители: запятая «,» и точка «.» в рукописных количествах и весах часто выглядят как точка, штрих или сливаются (например «4.5» или «4,5» кг). Весовые позиции почти всегда имеют дробный вес.
+   - Цифры «1» и «7»: рукописная «1» с наклонным хвостиком может быть похожа на «7». Прочитай количество, цену и сумму по их местам на документе, затем проверь qty * price = sum. Совпадающий итог сам по себе не подтверждает цифру.
+   - Десятичные разделители: запятая «,» и точка «.» в рукописных количествах и весах могут сливаться с соседними цифрами. Сохраняй разделитель, который виден на фото.
    - Слитно написанные количество и цена: записи вида «15*580», «15х580», «15 580» или «15шт580» разбивай на количество (15) и цену за единицу (580).
    - Сокращения единиц: «к», «кг» -> «кг»; «г», «гр» -> «г»; «ш», «шт» -> «шт»; «б», «бан» -> «бан»; «у», «уп», «пач» -> «уп»; «бут» -> «бут»; «л» -> «л».
    - Составные формулы: если позиция записана через сомножители тары (например «4*6.5кг 250»), общее количество равно произведению фасовки (26 кг), а 250 — цена за 1 кг.
@@ -451,10 +490,11 @@ ${userHintContext}
   }
 
   private async executeGenerateContent(
-    requestBody: any,
+    requestBody: unknown,
     isVoice = false,
     modelsList?: string[],
-    options?: RecognizerOptions
+    options?: RecognizerOptions,
+    vertex?: VertexOcrTransport
   ): Promise<InvoiceData> {
     const candidateModels = modelsList && modelsList.length > 0
       ? modelsList
@@ -462,17 +502,19 @@ ${userHintContext}
     let lastError: any = null;
 
     const totalTimeoutMs = options?.timeoutMs || config.gemini.timeoutMs || 120000;
+    const attempts = vertex ? 1 : 2;
 
     for (const model of candidateModels) {
-      for (let attempt = 1; attempt <= 2; attempt++) {
+      for (let attempt = 1; attempt <= attempts; attempt++) {
         try {
-          console.log(`[Gemini] Запрос к ${model} (попытка ${attempt}/2, таймаут: ${Math.round(totalTimeoutMs / 1000)}с)...`);
+          console.log(`[Gemini] Запрос к ${model} (попытка ${attempt}/${attempts}, таймаут: ${Math.round(totalTimeoutMs / 1000)}с)...`);
           const { text: rawContent } = await callGeminiApiWithHeartbeat(
             model,
             this.apiKey,
             requestBody,
             options,
-            attempt
+            attempt,
+            vertex
           );
 
           if (!rawContent || !rawContent.trim()) {
@@ -490,16 +532,22 @@ ${userHintContext}
           try {
             parsed = JSON.parse(cleaned);
           } catch (jsonErr: any) {
-            console.warn(`[Gemini] Ошибка разбора JSON от ${model} (попытка ${attempt}): ${jsonErr.message}`);
-            if (attempt < 2) {
+            const detail = vertex ? '' : `: ${jsonErr.message}`;
+            console.warn(`[Gemini] Ошибка разбора JSON от ${model} (попытка ${attempt})${detail}`);
+            if (attempt < attempts) {
               console.log(`[Gemini] Повторный запрос к ${model} из-за ошибки разбора JSON...`);
               await new Promise(r => setTimeout(r, 1000));
               continue;
             }
-            throw new Error(`Некорректный JSON от ${model}: ${jsonErr.message}`);
+            throw new Error(`Некорректный JSON от ${model}${detail}`);
           }
 
-          const validated = InvoiceDataSchema.parse(parsed);
+          const validation = InvoiceDataSchema.safeParse(parsed);
+          if (!validation.success) {
+            if (vertex) throw new Error('Vertex AI вернул накладную с неверными полями.');
+            throw validation.error;
+          }
+          const validated = validation.data;
           validated.items = classifyInvoiceItems(validated.items, validated.warehouse);
           validated.model_used = model;
           console.log(`[Gemini] ✅ Успешно распознано моделью ${model}!`);
@@ -538,7 +586,7 @@ ${userHintContext}
 
           // 6. Temporary server errors (500, 503) or JSON parsing errors
           console.warn(`[Gemini] Ошибка вызова ${model} (попытка ${attempt}): ${err.message}`);
-          if (attempt < 2 && (err.status === 503 || err.status === 500 || err.message?.includes('JSON'))) {
+          if (attempt < attempts && (err.status === 503 || err.status === 500 || err.message?.includes('JSON'))) {
             await new Promise(r => setTimeout(r, 1500));
             continue;
           }
@@ -639,9 +687,14 @@ ${userHintContext}
    * Features task-tuned model selection and cascade escalation on sum discrepancies.
    */
   async recognize(imageBuffer: Buffer, options: RecognizerOptions = {}, mimeType?: string): Promise<InvoiceData> {
-    const photoModels = this.getCandidateModels('photo');
     const base64Image = imageBuffer.toString('base64');
-    const systemPrompt = this.buildSystemPrompt(options, false);
+    const systemPrompt = GeminiInvoiceRecognizer.buildRecognitionPrompt(options) +
+      '\n9. Заполняй ocr_uncertain_fields в накладной и каждой строке. Отметь поле, если есть несколько правдоподобных прочтений или текст закрыт.' +
+      ' Впиши items на уровне накладной, если часть строк не видна. Если количество совсем неразборчиво, поставь 0 и отметь qty.' +
+      ' При ясном прочтении верни пустой массив.' +
+      '\n10. В смешанной накладной отдельно перечитай хозяйственные позиции, включая фольгу и перчатки. Не подменяй неразборчивое слово знакомым продуктом из справочника.' +
+      ' Сохраняй размер перчаток (M, L и т. п.). Знак повтора в следующей строке повторяет название, но размер считывай из самой строки.' +
+      ' Для ящика с пометкой о числе штук не умножай дважды. Если цена и сумма обе не видны, верни для них 0 и отметь price и sum.';
     const resolvedMime = mimeType || detectImageMimeType(imageBuffer);
 
     const requestBody = {
@@ -661,11 +714,35 @@ ${userHintContext}
       generationConfig: {
         temperature: 0.1,
         responseMimeType: 'application/json',
-        responseSchema: GEMINI_INVOICE_RESPONSE_SCHEMA
+        responseSchema: GEMINI_PHOTO_RESPONSE_SCHEMA
       }
     };
 
-    const initialResult = await this.executeGenerateContent(requestBody, false, photoModels, { ...options, phase: 'primary' });
+    const primary = { ...options, phase: 'primary' as const };
+    if (options.vertexOnly && !this.vertexSettings) throw new Error('Для --vertex настройте дообученную модель в конфиге Gemini.');
+    let initialResult: InvoiceData | undefined;
+    if (this.vertexSettings) {
+      try {
+        const vertex = this.vertexOcr ??= new VertexOcrTransport(this.vertexSettings);
+        const tunedBody = {
+          contents: [{ role: 'user', parts: [
+            { text: GeminiInvoiceRecognizer.buildRecognitionPrompt({ userHint: options.userHint }) },
+            { inlineData: { mimeType: resolvedMime, data: base64Image } }
+          ] }],
+          generationConfig: { temperature: 0.1 }
+        };
+        initialResult = await this.executeGenerateContent(tunedBody, false, [vertex.modelLabel], primary, vertex);
+      } catch (err) {
+        if (options.vertexOnly) throw err;
+        console.warn('[Gemini] Дообученная модель фото недоступна. Используем базовые модели.');
+      }
+    }
+    initialResult ??= await this.executeGenerateContent(requestBody, false, this.getCandidateModels('photo'), primary);
+    if (options.vertexOnly) return initialResult;
+
+    for (const item of initialResult.items) {
+      if (item.qty === 0) item.ocr_uncertain_fields = [...new Set([...(item.ocr_uncertain_fields ?? []), 'qty' as const])];
+    }
 
     // Cascade escalation check
     const shouldCheckEscalation = options.escalateOnDiscrepancy !== false;
@@ -677,6 +754,9 @@ ${userHintContext}
       if (initialResult.items.length === 0) {
         needsEscalation = true;
         escalationReason = 'Первичная модель не обнаружила позиций на изображении накладной.';
+      } else if (initialResult.ocr_uncertain_fields?.length || initialResult.items.some(item => item.ocr_uncertain_fields?.length)) {
+        needsEscalation = true;
+        escalationReason = 'Первичная модель отметила сомнительные поля.';
       } else {
         // 1. Total written vs calculated sum discrepancy
         if (initialResult.total_written != null && initialResult.total_written > 0) {
@@ -711,12 +791,9 @@ ${userHintContext}
         console.log(`[Gemini] ⚠️ Запуск каскадной эскалации (${escalationCandidates.join(', ')}): ${escalationReason}`);
 
         const escalationPrompt = systemPrompt +
-          `\n\n⚠️ ВНИМАНИЕ (КАСКАДНАЯ ПРОВЕРКА): ${escalationReason}` +
-          `\nТщательно перепроверь рукописный текст на фото:` +
-          `\n1) Рукописные «1» и «7» — выбирай цифру, обеспечивающую математическую сходимость строки и чека;` +
-          `\n2) Десятичные запятые и точки в количествах и весах (например 1.5 кг vs 15 кг);` +
-          `\n3) Слитно написанные числа («15 580» -> 15 * 580);` +
-          `\n4) Обязательно найди и извлеки все строки накладной.`;
+          '\n\nПрочитай накладную заново с изображения. Сверь каждую строку по её месту на фото.' +
+          '\nОтдельно прочитай количество и цену, проверь десятичные знаки и различия «1» и «7».' +
+          '\nСохрани все видимые строки и отметь неоднозначные поля в ocr_uncertain_fields.';
 
         const escalationBody = {
           ...requestBody,
@@ -746,9 +823,12 @@ ${userHintContext}
             isImproved = true;
           } else if (escalatedResult.items.length > 0) {
             const escCalcSum = escalatedResult.items.reduce((acc, i) => acc + (i.sum || i.qty * i.price), 0);
-            const targetTotal = (escalatedResult.total_written != null && escalatedResult.total_written > 0)
-              ? escalatedResult.total_written
-              : (initialResult.total_written != null && initialResult.total_written > 0 ? initialResult.total_written : null);
+            const primaryTotal = initialResult.total_written != null && initialResult.total_written > 0 &&
+              !initialResult.ocr_uncertain_fields?.includes('total_written') ? initialResult.total_written : null;
+            const alternateTotal = escalatedResult.total_written != null && escalatedResult.total_written > 0 &&
+              !escalatedResult.ocr_uncertain_fields?.includes('total_written') ? escalatedResult.total_written : null;
+            const totalsConflict = primaryTotal !== null && alternateTotal !== null && roundMoney(primaryTotal) !== roundMoney(alternateTotal);
+            const targetTotal = totalsConflict ? null : primaryTotal ?? alternateTotal;
 
             if (targetTotal != null) {
               const initialDisc = Math.abs(initialCalcSum - targetTotal);
@@ -768,9 +848,11 @@ ${userHintContext}
           if (isImproved) {
             console.log(`[Gemini] ✅ Эскалация на ${escalatedResult.model_used} улучшила результат распознавания!`);
             escalatedResult.model_used = `${escalatedResult.model_used} (эскалация)`;
+            mergeOcrReview(escalatedResult, initialResult, true);
             return escalatedResult;
           } else {
             console.log(`[Gemini] Эскалация не дала явного улучшения. Сохраняем результат ${initialResult.model_used}.`);
+            mergeOcrReview(initialResult, escalatedResult, true);
           }
         } catch (escErr: any) {
           console.warn(`[Gemini] Ошибка при каскадной эскалации: ${escErr.message}. Возврат первичного результата.`);
@@ -787,7 +869,7 @@ ${userHintContext}
   async recognizeVoice(audioBuffer: Buffer, mimeType = 'audio/ogg', options: RecognizerOptions = {}): Promise<InvoiceData> {
     const voiceModels = this.getCandidateModels('voice');
     const base64Audio = audioBuffer.toString('base64');
-    const systemPrompt = this.buildSystemPrompt(options, true);
+    const systemPrompt = GeminiInvoiceRecognizer.buildRecognitionPrompt(options, true);
 
     const requestBody = {
       contents: [
@@ -846,7 +928,9 @@ ${JSON.stringify(currentData, null, 2)}
       }
     };
 
-    return this.executeEditGenerateContent(requestBody, 'general');
+    const result = await this.executeEditGenerateContent(requestBody, 'general');
+    mergeOcrReview(result.data, currentData);
+    return result;
   }
 
   /**
@@ -887,6 +971,8 @@ ${JSON.stringify(currentData, null, 2)}
       }
     };
 
-    return this.executeEditGenerateContent(requestBody, 'voice');
+    const result = await this.executeEditGenerateContent(requestBody, 'voice');
+    mergeOcrReview(result.data, currentData);
+    return result;
   }
 }

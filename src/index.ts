@@ -1,6 +1,7 @@
 import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
+import { downloadTelegramFile, showMiniAppIikoResult } from './bot/invoice-card.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -16,13 +17,13 @@ async function main() {
   console.log('✅ База данных SQLite готова.');
 
   // 2. Validate Gemini Config & Initialize Autopilot
+  if (config.gemini.vertexOcr) console.log('📸 Для фото настроен endpoint Vertex AI.');
   if (!config.gemini.apiKey) {
     console.warn('⚠️ Внимание: GEMINI_API_KEY не задан в .env! Автопилот работает в fallback-режиме.');
   } else {
     console.log('🔑 Gemini API ключ загружен.');
-    console.log('🚀 Инициализация динамического автопилота Gemini...');
-    try {
-      const plan = await GeminiAutopilot.getInstance().refresh();
+    console.log('🚀 Фоновый запуск автопилота Gemini...');
+    void GeminiAutopilot.getInstance().refresh().then(plan => {
       if (plan.fromFallback) {
         console.log('⚠️ [Автопилот] Активирован резервный режим (.env).');
       } else {
@@ -31,9 +32,9 @@ async function main() {
         console.log(`   🎙 Голос: ${plan.voiceModels.join(' -> ')}`);
         console.log(`   ⚡️ Эскалация: ${plan.complexModels.join(' -> ')}`);
       }
-    } catch (err: any) {
+    }).catch((err: Error) => {
       console.warn('⚠️ [Автопилот] Ошибка при первичном бенчмарке, включен fallback:', err.message || err);
-    }
+    });
   }
 
   // 3. iiko status
@@ -54,6 +55,59 @@ async function main() {
   }
 
   const bot = createBot(workflow);
+  let referenceTimer: ReturnType<typeof setTimeout> | null = null;
+  let referenceWarmupStopped = false;
+  if (config.iiko.url && config.iiko.login && config.iiko.password) {
+    const backoffDelaysMs = [30_000, 120_000, 300_000, 600_000];
+    const periodicRefreshMs = 6 * 60 * 60 * 1000;
+    let retryAttempt = 0;
+
+    const scheduleReferenceWarmup = (delayMs: number) => {
+      if (referenceWarmupStopped) return;
+      if (referenceTimer) clearTimeout(referenceTimer);
+      referenceTimer = setTimeout(() => {
+        referenceTimer = null;
+        void runReferenceWarmup();
+      }, delayMs);
+      referenceTimer.unref();
+    };
+
+    const runReferenceWarmup = async () => {
+      if (referenceWarmupStopped) return;
+      try {
+        let snapshot = await workflow.editorReferences(80, {
+          forceRefresh: false,
+          waitForRefresh: true
+        });
+        // A pre-container SQLite snapshot can still be fresh for several hours after an upgrade.
+        if (!referenceWarmupStopped && snapshot.referencesUpdatedAt && snapshot.catalogProducts.length
+          && snapshot.catalogProducts.every(p => p.containers === undefined)) {
+          snapshot = await workflow.editorReferences(80, { forceRefresh: true, waitForRefresh: true });
+        }
+        const { suppliers, catalogProducts, referencesUpdatedAt, refreshFailed } = snapshot;
+        if (referenceWarmupStopped) return;
+        console.log(`[iiko] Справочники — поставщиков: ${suppliers.length}, товаров: ${catalogProducts.length}`);
+        if (suppliers.length === 0 || catalogProducts.length === 0 || refreshFailed) {
+          const delay = backoffDelaysMs[Math.min(retryAttempt++, backoffDelaysMs.length - 1)];
+          scheduleReferenceWarmup(delay);
+        } else {
+          retryAttempt = 0;
+          const updatedMs = referencesUpdatedAt ? Date.parse(referencesUpdatedAt) : NaN;
+          const remainingMs = Number.isFinite(updatedMs)
+            ? Math.max(5_000, updatedMs + periodicRefreshMs - Date.now() + 5_000)
+            : periodicRefreshMs;
+          scheduleReferenceWarmup(remainingMs);
+        }
+      } catch {
+        if (referenceWarmupStopped) return;
+        console.warn('[iiko] Не удалось загрузить справочники');
+        const delay = backoffDelaysMs[Math.min(retryAttempt++, backoffDelaysMs.length - 1)];
+        scheduleReferenceWarmup(delay);
+      }
+    };
+
+    void runReferenceWarmup();
+  }
 
   // 6. Start Telegram Mini App Server (if enabled)
   let webappInstance: WebAppServerInstance | null = null;
@@ -63,15 +117,21 @@ async function main() {
         requireAuth: config.webapp.requireAuth,
         botToken: config.telegram.token,
         allowedUserIds: config.telegram.allowedUserIds,
-        onInvoiceUpdated: async (invoiceId, cardText, hasPhoto) => {
-          await updateTelegramInvoiceCard(bot, workflow, invoiceId, cardText, hasPhoto);
+        downloadInvoicePhoto: fileId => downloadTelegramFile(bot.api, fileId, 'фото'),
+        onIikoResult: (invoiceId, result) => showMiniAppIikoResult(bot, workflow, invoiceId, result),
+        onInvoiceUpdated: async (invoiceId) => {
+          await updateTelegramInvoiceCard(bot, workflow, invoiceId);
         }
       });
-      console.log(`🌐 Telegram Mini App сервер запущен: http://localhost:${config.webapp.port}/webapp`);
-      if (config.webapp.url && config.webapp.url.startsWith('https://')) {
-        console.log(`📱 Внешний Mini App URL: ${config.webapp.url}`);
-      }
+      webappInstance.server.once('listening', () => {
+        console.log(`🌐 Telegram Mini App сервер запущен: http://localhost:${config.webapp.port}/webapp`);
+      });
+      webappInstance.server.once('error', err => {
+        config.webapp.enabled = false;
+        console.warn('⚠️ Mini App недоступен. Telegram продолжает работать:', err.message);
+      });
     } catch (err) {
+      config.webapp.enabled = false;
       console.warn('⚠️ Не удалось запустить сервер WebApp:', err);
     }
   }
@@ -87,15 +147,21 @@ async function main() {
   }
 
   console.log('🚀 Запуск Telegram Polling...');
-  bot.start({
+  const polling = bot.start({
     onStart: async (botInfo) => {
       console.log(`✨ Бот @${botInfo.username} успешно запущен и готов к приему накладных!`);
       console.log('📸 Отправьте фото накладной в Telegram для проверки.');
+      void bot.resumePendingInvoices().catch(err => {
+        console.error('⚠️ Не удалось восстановить очередь накладных из SQLite:', err);
+      });
       try {
         await bot.api.setMyCommands([
+          { command: 'work', description: 'Накладные в работе' },
+          { command: 'new', description: 'Начать новую накладную' },
           { command: 'webapp', description: '📱 Сенсорный редактор (Mini App)' },
           { command: 'today', description: '📊 Сводка за сегодня' },
           { command: 'history', description: '📋 Последние накладные' },
+          { command: 'invoice', description: '🔎 Открыть накладную по номеру' },
           { command: 'models', description: '🤖 Статус моделей Gemini' },
           { command: 'export', description: '📥 Выгрузка накладных в CSV' },
           { command: 'help', description: 'ℹ️ Справка и форматы' }
@@ -105,7 +171,7 @@ async function main() {
         console.warn('⚠️ Не удалось установить команды:', err);
       }
 
-      if (config.webapp.url && config.webapp.url.startsWith('https://')) {
+      if (config.webapp.enabled && config.webapp.url.startsWith('https://')) {
         try {
           await bot.api.setChatMenuButton({
             menu_button: {
@@ -124,6 +190,11 @@ async function main() {
 
   const stop = async () => {
     console.log('🛑 Остановка бота...');
+    referenceWarmupStopped = true;
+    if (referenceTimer) {
+      clearTimeout(referenceTimer);
+      referenceTimer = null;
+    }
     bot.stop();
     dailyBackup?.stop();
     if (webappInstance) {
@@ -134,6 +205,7 @@ async function main() {
 
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
+  await polling;
 }
 
 main().catch((err) => {

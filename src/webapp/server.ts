@@ -3,9 +3,12 @@ import { AddressInfo } from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
+import { invoiceVersion } from '../db/invoices.repo.js';
 import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
+import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 
 export interface TelegramAuthValidationResult {
   isValid: boolean;
@@ -149,6 +152,8 @@ function resolveHtmlPath(): string | null {
 
 export interface WebAppServerOptions {
   onInvoiceUpdated?: (invoiceId: number, cardText: string, hasPhoto: boolean) => Promise<void> | void;
+  onIikoResult?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['confirmAndSync']>>) => Promise<void> | void;
+  downloadInvoicePhoto?: (fileId: string) => Promise<Buffer>;
   botToken?: string;
   requireAuth?: boolean;
   allowedUserIds?: number[];
@@ -160,7 +165,7 @@ export function createWebAppRequestHandler(
 ) {
   const htmlPath = resolveHtmlPath();
 
-  return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+  const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     // Enable CORS
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
@@ -174,6 +179,9 @@ export function createWebAppRequestHandler(
 
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
+    const invoiceConfirmation = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/confirm$/);
+    const allowedIds = options?.allowedUserIds ?? config.telegram.allowedUserIds;
+    let operatorId: number | undefined;
 
     // 1. Health check
     if (pathname === '/health') {
@@ -186,7 +194,7 @@ export function createWebAppRequestHandler(
     if (pathname === '/' || pathname === '/webapp' || pathname === '/index.html') {
       if (htmlPath && fs.existsSync(htmlPath)) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        fs.createReadStream(htmlPath).pipe(res);
+        await pipeline(fs.createReadStream(htmlPath), res);
       } else {
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Шаблон Telegram Mini App не найден на диске.');
@@ -196,11 +204,12 @@ export function createWebAppRequestHandler(
 
     // 2.1. Authentication middleware for /api/* endpoints
     if (pathname.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
       const botToken = options?.botToken || config.telegram.token;
       const requireAuth = options?.requireAuth ?? false;
       const initData = extractTelegramInitData(req, parsedUrl);
 
-      if (requireAuth || initData) {
+      if (requireAuth || initData || invoiceConfirmation) {
         if (!initData) {
           res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ success: false, message: 'Необходима авторизация Telegram WebApp (отсутствует initData)' }));
@@ -214,10 +223,9 @@ export function createWebAppRequestHandler(
           return;
         }
 
-        const allowedIds = options?.allowedUserIds !== undefined ? options.allowedUserIds : config.telegram.allowedUserIds;
+        operatorId = authResult.user?.id;
         if (allowedIds.length > 0) {
-          const userId = authResult.user?.id;
-          if (!userId || !allowedIds.includes(userId)) {
+          if (!operatorId || !allowedIds.includes(operatorId)) {
             res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ success: false, message: 'Доступ ограничен: пользователь не входит в список разрешенных' }));
             return;
@@ -226,16 +234,101 @@ export function createWebAppRequestHandler(
       }
     }
 
+    if (invoiceConfirmation) {
+      const invoiceId = Number(invoiceConfirmation[1]);
+      const domain = workflow.getInvoiceCard(invoiceId)?.domain;
+      if (!domain) {
+        sendJson(res, 404, { success: false, message: 'Накладная не найдена' });
+        return;
+      }
+      if (!operatorId || (!allowedIds.length && operatorId !== domain.invoice.telegram_user_id
+        && operatorId !== domain.invoice.telegram_chat_id)) {
+        sendJson(res, 403, { success: false, message: 'Подтвердите накладную из своего Telegram-чата с ботом' });
+        return;
+      }
+
+      let payload: { version?: unknown; reviewedItems?: unknown } | null;
+      try {
+        payload = JSON.parse(await readRequestBody(req));
+      } catch (err) {
+        if (!(err instanceof RequestBodyTooLarge) && !(err instanceof SyntaxError)) throw err;
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400,
+          { success: false, message: 'Не удалось прочитать подтверждение накладной' });
+        return;
+      }
+      if (typeof payload?.version !== 'string' || !/^[a-f0-9]{16}$/.test(payload.version)) {
+        sendJson(res, 400, { success: false, message: 'Откройте актуальную версию накладной' });
+        return;
+      }
+      if (payload.version !== invoiceVersion(domain.invoice.raw_json)) {
+        sendJson(res, 409, { success: false, stale: true, message: 'Накладная изменилась. Сверьте её заново.' });
+        return;
+      }
+      const reviewed = payload.reviewedItems;
+      if (!Array.isArray(reviewed) || !reviewed.length || !reviewed.every((item, index) => item === index)) {
+        sendJson(res, 400, { success: false, message: 'Сверьте все позиции накладной перед отправкой' });
+        return;
+      }
+      const kitchenSent = Boolean(domain.invoice.iiko_kitchen_document);
+      // Replays can carry the original full review after the first draft was written.
+      if (kitchenSent && reviewed.length === domain.data.items.length) {
+        if (domain.invoice.status === 'synced') {
+          sendJson(res, 200, { success: false, alreadySynced: true, documentNumber: domain.invoice.iiko_document_id });
+          return;
+        }
+        if (domain.invoice.status === 'needs_review') {
+          sendJson(res, 409, { success: false, requiresReview: true, message: 'Проверьте черновик хозсклада в iikoWeb.' });
+          return;
+        }
+      }
+      const expectedCount = kitchenSent
+        ? partitionItemsByWarehouse(domain.data.items, domain.data.warehouse).household.length
+        : domain.data.items.length;
+      if (reviewed.length !== expectedCount) {
+        sendJson(res, 400, { success: false, message: 'Сверьте все позиции накладной перед отправкой' });
+        return;
+      }
+      const result = await workflow.confirmAndSync(invoiceId, payload.version);
+      try {
+        await options?.onIikoResult?.(invoiceId, result);
+      } catch (err) {
+        console.warn('[WebApp] Не удалось показать результат отправки в Telegram:', err);
+      }
+      sendJson(res, result.success || result.alreadySynced ? 200 : 409, result);
+      return;
+    }
+
     // 3. GET /api/invoice/latest and GET /api/invoice/:id — editor view
     const invoiceMatch = pathname.match(/^\/api\/invoice\/(\d+)$/);
     if (req.method === 'GET' && (pathname === '/api/invoice/latest' || invoiceMatch)) {
-      const view = await workflow.editorView(invoiceMatch ? parseInt(invoiceMatch[1], 10) : 'latest');
+      const id = invoiceMatch ? Number(invoiceMatch[1]) : 'latest';
+      const view = parsedUrl.searchParams.get('includeReferences') === '0'
+        ? workflow.editorInvoice(id)
+        : await workflow.editorView(id);
       if (!view) {
         const message = invoiceMatch ? 'Накладная не найдена' : 'В базе пока нет накладных';
         sendJson(res, 404, { success: false, message });
         return;
       }
       sendJson(res, 200, { success: true, ...view });
+      return;
+    }
+
+    const photoMatch = pathname.match(/^\/api\/invoice\/(\d+)\/photo$/);
+    if (req.method === 'GET' && photoMatch) {
+      const id = Number(photoMatch[1]);
+      const photoPath = workflow.getPhotoPath(id);
+      let photo: Buffer | undefined = photoPath ? await fs.promises.readFile(photoPath).catch(() => undefined) : undefined;
+      if (!photo?.length && options?.downloadInvoicePhoto) {
+        const fileId = workflow.getPhotoFileId(id);
+        if (fileId) photo = await options.downloadInvoicePhoto(fileId);
+      }
+      if (!photo?.length) {
+        sendJson(res, 404, { success: false, message: 'Фото накладной не найдено' });
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff' });
+      res.end(photo);
       return;
     }
 
@@ -250,7 +343,8 @@ export function createWebAppRequestHandler(
       const analysis = await workflow.matchItem(
         parsedUrl.searchParams.get('name') || '',
         parsedUrl.searchParams.get('unit') || undefined,
-        parsedUrl.searchParams.get('explicit') || undefined
+        parsedUrl.searchParams.get('explicit') || undefined,
+        parsedUrl.searchParams.get('explicitId') || undefined
       );
       sendJson(res, 200, { success: true, analysis });
       return;
@@ -275,15 +369,25 @@ export function createWebAppRequestHandler(
         }
 
         sendJson(res, 200, { success: true, message: saved.message, data: saved.data, cardText: saved.cardText, version: saved.version });
-      } catch (err: any) {
-        sendJson(res, 400, { success: false, message: err.message || 'Ошибка обработки данных' });
+      } catch (err) {
+        if (err instanceof RequestBodyTooLarge) {
+          sendJson(res, 413, { success: false, message: err.message });
+          return;
+        }
+        if (!(err instanceof SyntaxError)) throw err;
+        sendJson(res, 400, { success: false, message: 'Не удалось прочитать данные накладной' });
       }
       return;
     }
 
     // 7. GET /api/products (autocomplete / catalog)
     if (pathname === '/api/products' && req.method === 'GET') {
-      sendJson(res, 200, { success: true, ...(await workflow.editorReferences({ knownItems: 100, suppliers: 50 })) });
+      const forceRefresh = parsedUrl.searchParams.get('refresh') === '1';
+      const references = await workflow.editorReferences(100, { forceRefresh });
+      if (!references.suppliers.length || !references.catalogProducts.length) {
+        console.info(`[Mini App] Справочники iiko — поставщиков: ${references.suppliers.length}, товаров: ${references.catalogProducts.length}`);
+      }
+      sendJson(res, 200, { success: true, ...references });
       return;
     }
 
@@ -298,7 +402,7 @@ export function createWebAppRequestHandler(
         workflow.saveProductMapping(body.rawName, body.iikoProductName, body.iikoProductId);
         sendJson(res, 200, { success: true });
       } catch (err: any) {
-        sendJson(res, 400, { success: false, message: err.message || 'Ошибка сохранения сопоставления' });
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: err.message || 'Ошибка сохранения сопоставления' });
       }
       return;
     }
@@ -306,6 +410,19 @@ export function createWebAppRequestHandler(
     // 404 Fallback
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Endpoint not found' }));
+  };
+
+  return async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    try {
+      await handleRequest(req, res);
+    } catch (err) {
+      console.warn('[WebApp] Ошибка обработки запроса:', err);
+      if (res.headersSent || res.destroyed) {
+        res.destroy();
+      } else {
+        sendJson(res, 500, { success: false, message: 'Не удалось обработать запрос. Попробуйте ещё раз.' });
+      }
+    }
   };
 }
 
@@ -347,17 +464,24 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
   res.end(JSON.stringify(body));
 }
 
+class RequestBodyTooLarge extends Error {}
+
 function readRequestBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      // Safeguard max 5MB payload
-      if (body.length > 5 * 1024 * 1024) {
-        reject(new Error('Размер тела запроса превышает лимит'));
+    const chunks: Buffer[] = [];
+    const limit = 5 * 1024 * 1024;
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      if (size > limit) return;
+      size += chunk.length;
+      if (size > limit) {
+        chunks.length = 0;
+        reject(new RequestBodyTooLarge('Размер запроса превышает 5 МБ'));
+        return;
       }
+      chunks.push(chunk);
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => { if (size <= limit) resolve(Buffer.concat(chunks, size).toString('utf8')); });
     req.on('error', reject);
   });
 }

@@ -1,4 +1,4 @@
-import { CommitEditOutcome, InvoicesRepository, ProductMappingInput } from '../db/invoices.repo.js';
+import { CommitEditOutcome, InvoicesRepository, ProductMappingInput, SupplierRuleChange, invoiceVersion } from '../db/invoices.repo.js';
 import type { InvoiceRecognizer } from '../gemini/recognizer.js';
 import {
   InvoiceData,
@@ -11,8 +11,10 @@ import { parseInvoiceEditText } from './edit-commands.js';
 import { InvoicePresentationAdapter } from '../presentation/telegram-adapter.js';
 import {
   hasInvoiceChanged,
+  invoiceTotal,
   normalizeInvoiceData,
   removeItemAt,
+  removePreviousSupplierRules,
   toggleInvoiceWarehouse
 } from './invoice-rules.js';
 
@@ -63,7 +65,7 @@ export interface MutationEngineDeps {
  * message), or a rejection that leaves the invoice untouched.
  */
 type EditDecision<Extra = object> =
-  | ({ ok: true; next: InvoiceData; message: string; mappings?: ProductMappingInput[] } & Extra)
+  | ({ ok: true; next: InvoiceData; message: string; mappings?: ProductMappingInput[]; supplierRule?: SupplierRuleChange } & Extra)
   | { ok: false; message: string };
 
 type Committed<Extra = object> = {
@@ -81,6 +83,10 @@ type Failed = { success: false; message: string };
 const BLOCK_MESSAGES: Record<Exclude<CommitEditOutcome, { ok: true }>['reason'], string> = {
   not_found: 'Накладная не найдена в базе',
   synced: 'Накладная уже была создана в iiko и не может быть изменена.',
+  rejected: 'Накладная отклонена. Редактирование недоступно.',
+  needs_review: 'Накладная ждёт проверки в iikoWeb. Редактирование пока недоступно.',
+  partially_synced: 'Черновик кухни уже создан в iiko. Откройте редактор хозсклада из карточки.',
+  invalid_household: 'Оставьте хотя бы одну позицию хозсклада с корректной суммой. Строки кухни уже отправлены.',
   no_snapshot: 'Нет предыдущих сохраненных правок для отмены.',
   write_failed: 'Не удалось сохранить изменения в базе',
   stale: 'Накладная изменилась, пока обрабатывалась правка. Посмотрите актуальную карточку и повторите правку.'
@@ -103,6 +109,22 @@ export class InvoiceMutationEngine {
    */
   public applyData(invoiceId: number, data: InvoiceData, mappings: ProductMappingInput[] = []): EditInvoiceResult {
     return this.commitSync(invoiceId, () => ({ ok: true, next: data, mappings, message: 'Накладная успешно обновлена' }));
+  }
+
+  public applyCatalogEdit(invoiceId: number, version: string, data: InvoiceData, message: string, supplierRule?: SupplierRuleChange): EditInvoiceResult {
+    const current = this.loadEditable(invoiceId);
+    if ('success' in current) return current;
+    if (invoiceVersion(current.invoice.raw_json) !== version) return { success: false, message: BLOCK_MESSAGES.stale };
+    return this.persist(invoiceId, current, { ok: true, next: data, message, supplierRule });
+  }
+
+  public applyHouseholdData(
+    invoiceId: number, version: string, items: InvoiceItem[], mappings: ProductMappingInput[]
+  ): Committed<{ version: string }> | (Failed & { stale?: boolean }) {
+    if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
+    const outcome = this.deps.repo.replaceUnsentHousehold(invoiceId, version, items, mappings);
+    if (!outcome.ok) return { success: false, message: BLOCK_MESSAGES[outcome.reason], stale: outcome.reason === 'stale' };
+    return this.finish(invoiceId, outcome, 'Позиции хозсклада сохранены', { version: outcome.version });
   }
 
   /** Deterministic regex/text command edit. */
@@ -208,7 +230,10 @@ export class InvoiceMutationEngine {
     if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
     const domain = this.deps.repo.getInvoice(invoiceId);
     if (!domain) return { success: false, message: BLOCK_MESSAGES.not_found };
-    if (domain.invoice.status === 'synced') return { success: false, message: BLOCK_MESSAGES.synced };
+    if (domain.invoice.status === 'synced' || domain.invoice.status === 'rejected' || domain.invoice.status === 'needs_review') {
+      return { success: false, message: BLOCK_MESSAGES[domain.invoice.status] };
+    }
+    if (domain.invoice.iiko_kitchen_document) return { success: false, message: BLOCK_MESSAGES.partially_synced };
     return domain;
   }
 
@@ -221,11 +246,15 @@ export class InvoiceMutationEngine {
     // A long AI call may have overlapped with a sync that started meanwhile.
     if (this.deps.isSyncInProgress(invoiceId)) return { success: false, message: SYNC_IN_PROGRESS };
 
-    const { ok: _ok, next, message, mappings, ...extra } = decision;
-    const normalized = normalizeInvoiceData(next);
+    const { ok: _ok, next, message, mappings, supplierRule, ...extra } = decision;
+    const normalized = normalizeInvoiceData(removePreviousSupplierRules(next, current.data.supplier));
+    if (!Number.isFinite(invoiceTotal(normalized))) {
+      return { success: false, message: 'Сумма позиций слишком велика. Проверьте количество и цены.' };
+    }
 
     // A repeated or no-op save must not grow the undo stack or rewrite the invoice.
-    if (!hasInvoiceChanged(current.data, normalized)) {
+    const unchanged = !hasInvoiceChanged(current.data, normalized);
+    if (unchanged && !supplierRule) {
       for (const m of mappings || []) {
         this.deps.repo.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
       }
@@ -233,8 +262,10 @@ export class InvoiceMutationEngine {
     }
 
     // Optimistic check: a concurrent edit during a long AI call must not be overwritten.
-    const outcome = this.deps.repo.commitEdit(invoiceId, current.data, normalized, {
+    const outcome = this.deps.repo.commitEdit(invoiceId, current.data, unchanged ? current.data : normalized, {
       mappings,
+      supplierRule,
+      unchanged,
       expectedRawJson: current.invoice.raw_json ?? null
     });
     return this.finish(invoiceId, outcome, message, extra as unknown as Extra, current);
