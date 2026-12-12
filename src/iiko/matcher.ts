@@ -1,9 +1,17 @@
 import { isLocalStandInId } from './stand-in-ids.js';
 
+export interface CatalogContainer {
+  id: string;
+  name: string;
+  /** Number of this product's main units in one container. */
+  count: number;
+}
+
 export interface CatalogProduct {
   id: string;
   name: string;
   unit?: string;
+  containers?: CatalogContainer[];
   type?: string;
   isDeleted?: boolean;
 }
@@ -93,7 +101,7 @@ export function getUnitCategory(unit?: string): UnitCategory {
   if (['л', 'мл', 'литр', 'литра', 'литров', 'миллилитр', 'миллилитра', 'миллилитров', 'l', 'ml'].includes(u) || u.startsWith('литр') || u.startsWith('миллилитр')) {
     return 'volume';
   }
-  if (['шт', 'бан', 'банка', 'бут', 'бутылка', 'уп', 'упаковка', 'пач', 'пачка', 'ящ', 'ящик', 'короб', 'порц', 'порция', 'рулон'].some(x => u.startsWith(x))) {
+  if (u === 'кор' || ['шт', 'бан', 'банка', 'бут', 'бутылка', 'уп', 'упаковка', 'пач', 'пачка', 'ящ', 'ящик', 'короб', 'порц', 'порция', 'рулон'].some(x => u.startsWith(x))) {
     return 'piece';
   }
   return 'unknown';
@@ -122,7 +130,10 @@ export function checkUnitMismatch(rawUnit?: string, catalogUnit?: string): { mis
   const catRaw = getUnitCategory(rawUnit);
   const catCatalog = getUnitCategory(catalogUnit);
 
-  if (catRaw !== 'unknown' && catCatalog !== 'unknown' && catRaw !== catCatalog) {
+  const distinctCounts = catRaw === 'piece' && catCatalog === 'piece' &&
+    normalizeUnit(rawUnit).slice(0, 3) !== normalizeUnit(catalogUnit).slice(0, 3)
+    && ![normalizeUnit(rawUnit), normalizeUnit(catalogUnit)].every(u => u.startsWith('шт'));
+  if (distinctCounts || (catRaw !== 'unknown' && catCatalog !== 'unknown' && catRaw !== catCatalog)) {
     return {
       mismatch: true,
       warning: `Внимание: расхождение единиц! В накладной: «${rawUnit}», в номенклатуре iiko: «${catalogUnit}».`
@@ -316,6 +327,7 @@ export class ProductCatalogMatcher {
     }
 
     // 3. Token-based and similarity scoring
+    if (/^перчатки (?:размер )?(?:xxs|xs|s|m|м|l|xl|xxl|xxxl)$/i.test(normQuery)) return null;
     const queryTokens = tokenizeName(trimmed);
     if (queryTokens.length === 0) {
       return null;

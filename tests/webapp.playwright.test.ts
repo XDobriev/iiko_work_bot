@@ -13,6 +13,88 @@ import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
 const webAppOrigin = 'http://webapp.test';
 
+test('Mini App requests permission for a common glove product, keeps both sizes and previews the split', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [
+    { id: 'glove', name: '|Т| Перчатки черные', unit: 'шт' }, { id: 'salt', name: 'Соль', unit: 'кг' }
+  ] });
+  Object.assign(iiko, { getSuppliers: async () => [{ name: 'Ферма' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const source: InvoiceData = { date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 980,
+    items: [{ name: 'Перчатки M', qty: 2, price: 220, sum: 440, unit: 'уп' },
+      { name: 'Перчатки L', qty: 2, price: 220, sum: 440, unit: 'уп' },
+      { name: 'Соль', qty: 1, price: 100, sum: 100, unit: 'кг' }] };
+  const { invoiceId } = repo.saveInvoice(source, { userId: 123, chatId: 123, recognitionSource: source });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-gloves';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#size-offer button').waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('#item-card-0 .unit-select').inputValue(), 'уп');
+  await page.locator('#size-offer button').click();
+  assert.match(await page.locator('#send-iiko').innerText(), /2 черновика/i);
+  await page.evaluate(() => (window as any).saveInvoice());
+  const rows = repo.getInvoiceData(invoiceId)!.items;
+  assert.deepEqual(rows.slice(0, 2).map(i => [i.name, i.unit, i.iiko_product_id, i.all_glove_sizes]),
+    [['Перчатки M', 'шт', 'glove', true], ['Перчатки L', 'шт', 'glove', true]]);
+  assert.equal(repo.findProductMapping('Перчатки M'), null);
+  assert.equal(iiko.drafts.length, 0);
+});
+
+test('Mini App distinguishes the iiko unit, container choice and manual supplier weight', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const products = [
+    { id: 'kefir', name: '|Т| Кефир', unit: 'л', containers: [
+      { id: 'box', name: 'ящ-6 шт', count: 5.4 }, { id: 'bottle', name: 'упаковка-900 гр', count: 0.9 }
+    ] },
+    { id: 'fillet', name: '|Т| Куриное филе', unit: 'кг', containers: [] }
+  ];
+  const iiko = new InMemoryIikoTransport({ products });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 5392,
+    items: products.map((p, i) => ({ name: p.name, iiko_product_id: p.id, iiko_product_name: p.name,
+      qty: i ? 1 : 2, price: i ? 5200 : 96, sum: i ? 5200 : 192, unit: 'шт' }))
+  }, { userId: 123, chatId: 123 });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-unit-test';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const kefir = page.locator('#item-card-0');
+  const packs = kefir.locator('.catalog-unit select');
+  await packs.waitFor({ timeout: 5000 });
+  assert.equal(await packs.locator('option').count(), 3);
+  assert.equal(await kefir.locator('.unit-select').inputValue(), 'шт');
+  await packs.selectOption('0');
+  assert.equal(await kefir.locator('.stepper-input').inputValue(), '10.8');
+  await packs.selectOption('1');
+  assert.equal(await kefir.locator('.stepper-input').inputValue(), '1.8');
+  await packs.selectOption('');
+  assert.equal(await kefir.locator('.stepper-input').inputValue(), '2');
+  await packs.selectOption('1');
+  const chicken = page.locator('#item-card-1');
+  assert.equal(await chicken.locator('.catalog-unit select').count(), 0);
+  await chicken.getByLabel('Всего в кг').fill('10');
+  await chicken.getByText('Пересчитать в кг').click();
+  assert.equal(await chicken.locator('.price-input').inputValue(), '520');
+  assert.equal(await chicken.locator('.unit-select').inputValue(), 'кг');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.evaluate(() => (window as any).saveInvoice());
+  const saved = repo.getInvoiceData(invoiceId)!.items;
+  assert.deepEqual(saved.map(i => [i.qty, i.unit, i.sum, i.package_conversion?.containerId]),
+    [[1.8, 'л', 192, 'bottle'], [10, 'кг', 5200, undefined]]);
+  assert.equal(iiko.drafts.length, 0);
+});
+
 test('Playwright: displays the photo and edits while iiko loads, then lists new invoices without replacing a draft', async () => {
   const repo = new InvoicesRepository(getDatabase(':memory:'));
   let releaseCatalog!: () => void;

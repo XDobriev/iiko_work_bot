@@ -1,7 +1,7 @@
 import { InvoicesRepository, invoiceVersion } from '../db/invoices.repo.js';
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
-import { lineSum } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, lineSum } from '../workflow/invoice-rules.js';
 import {
   CatalogProduct,
   MatchStatus,
@@ -95,6 +95,7 @@ interface RefreshLockedOptions {
 function compactProduct(p: CatalogProduct): CatalogProduct {
   const out: CatalogProduct = { id: p.id, name: p.name };
   if (p.unit) out.unit = p.unit;
+  if (p.containers) out.containers = p.containers;
   if (p.type) out.type = p.type;
   return out;
 }
@@ -619,6 +620,8 @@ export class IikoInvoiceSync {
     for (const index of lineIndices) {
       const item = data.items[index];
       const source: NonNullable<IikoDraftLine['source']> = { qty: item.qty, price: item.price, unit: item.unit };
+      const pack = currentPackageConversion(item, data.supplier);
+      if (pack?.containerId) source.container = { id: pack.containerId, count: pack.unitsPerPackage };
       const line: IikoDraftLine = { name: item.name, qty: item.qty, price: item.price, sum: lineSum(item), source };
       if (matcher) {
         const analysis = matcher.analyzeItem(item.name, item.unit, item.iiko_product_name, false, item.iiko_product_id);
@@ -627,8 +630,15 @@ export class IikoInvoiceSync {
           unmatched.push(item.name);
           continue;
         }
-        if (match.unitMismatch && match.unitWarning) unitWarnings.push(match.unitWarning);
+        if (match.unitMismatch && match.unitWarning) {
+          return { blocked: { success: false, message: `Позиция №${index + 1} «${item.name}». ${match.unitWarning} Выберите тару или пересчитайте количество.` } };
+        }
         source.catalogUnit = match.product.unit;
+        if (!source.unit) source.unit = source.catalogUnit;
+        if (pack?.containerId && (pack.productId !== match.product.id || pack.targetUnit !== match.product.unit ||
+          !match.product.containers?.some(c => c.id === pack.containerId && c.count === pack.unitsPerPackage))) {
+          return { blocked: { success: false, message: `Проверьте выбранную тару «${item.name}» в справочнике iiko.` } };
+        }
         const factor = metricUnitFactor(item.unit, match.product.unit);
         if (factor !== 1) {
           Object.assign(line, convertMetricAmount(item.qty, item.price, factor));

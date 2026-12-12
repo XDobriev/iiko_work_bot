@@ -589,6 +589,30 @@
       border-radius: 7px;
     }
 
+    .catalog-unit:not(:empty) {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin: 8px 0;
+      color: var(--text-color);
+      font-size: 12px;
+    }
+    .catalog-unit select, .catalog-unit input, .catalog-unit button {
+      min-width: 0;
+      max-width: 100%;
+      padding: 7px 9px;
+      background: #19191d;
+      border: 1px solid var(--border-color);
+      border-radius: 7px;
+      color: inherit;
+      font-size: 12px;
+    }
+    .catalog-unit select { flex: 1 1 175px; }
+    .catalog-unit input { width: 110px; }
+    .catalog-unit button { color: #e6bf87; cursor: pointer; }
+    .catalog-unit small { flex-basis: 100%; font-size: 12px; color: #e6bf87; }
+
     .price-input-wrapper {
       position: relative;
       display: flex;
@@ -834,7 +858,7 @@
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
           <label class="form-label" for="supplier-input">Поставщик</label>
-          <input type="text" id="supplier-input" list="suppliers-list" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" oninput="markDirty(); renderSupplierStatus()">
+          <input type="text" id="supplier-input" list="suppliers-list" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" oninput="markDirty(); renderSupplierStatus()" onchange="offerGloveRule()">
           <datalist id="suppliers-list"></datalist>
           <p class="reference-status" id="supplier-status" aria-live="polite"></p>
         </div>
@@ -867,6 +891,8 @@
       <button type="button" onclick="loadEditorReferences(true)">Обновить справочники iiko</button>
     </div>
 
+    <div class="catalog-unit" id="size-offer"></div>
+    <div class="catalog-unit" id="review-links"></div>
     <div id="items-list">
       <!-- Item cards rendered dynamically -->
     </div>
@@ -991,6 +1017,8 @@
     const catalogByName = new Map();
     let existingMappings = [];
     let supplierNames = [];
+    let gloveRules = [];
+    const sizedGlove = name => /^перчатки (?:размер )?(?:xxs|xs|s|m|м|l|xl|xxl|xxxl)$/i.test(normalizeName(name));
     let referencesLoading = false;
     let photoRequest;
     let photoUrl;
@@ -1191,7 +1219,7 @@
         };
       }
 
-      if (!mustChooseAgain && top3.length > 0 && top3[0].score >= 0.88) {
+      if (!mustChooseAgain && !sizedGlove(rawName) && top3.length > 0 && top3[0].score >= 0.88) {
         return {
           status: 'matched',
           matchedName: top3[0].name,
@@ -1280,7 +1308,7 @@
             value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}" 
             oninput="applyIikoMapping(${index}, this.value)">
           <label class="mapping-save-checkbox-label">
-            <input type="checkbox" class="mapping-checkbox" ${(item.saveMapping ?? !item.iiko_mapping_scope) ? 'checked' : ''} onchange="markDirty()">
+            <input type="checkbox" class="mapping-checkbox" ${(item.saveMapping ?? (!item.iiko_mapping_scope && !sizedGlove(item.name))) ? 'checked' : ''} onchange="markDirty()">
             Запомнить сопоставление в справочнике ресторана
           </label>
         </div>
@@ -1375,6 +1403,142 @@
       } else {
         box.innerHTML = renderItemMatcherBox(item, index);
       }
+      renderCatalogUnit(index);
+    }
+
+    function offerGloveRule() {
+      const panel = document.getElementById('size-offer');
+      panel.replaceChildren();
+      if (isReadOnly || householdOnly || !invoiceData?.items) return;
+      const supplier = normalizeName(document.getElementById('supplier-input').value);
+      if (supplierNames.filter(n => normalizeName(n) === supplier).length !== 1) return;
+      const rows = invoiceData.items.filter(item => sizedGlove(item.name) && item.unit === 'уп' && !item.package_conversion);
+      if (!rows.length) return;
+      const rule = gloveRules.find(r => normalizeName(r.supplier) === supplier);
+      const options = catalogProducts.filter(p => p.unit === 'шт' && /^перчатки(?: |$)/.test(normalizeName(p.name)) && !sizedGlove(p.name));
+      const product = rule ? options.find(p => normalizeName(p.name) === normalizeName(rule.product)) : options.length === 1 ? options[0] : null;
+      if (!product || rows.some(i => i.iiko_product_id && i.iiko_product_id !== product.id)) return;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = `Все размеры → ${product.name} · 1 уп = 1 шт · Хоз`;
+      button.onclick = () => {
+        syncItemsFromDom();
+        for (const row of rows) {
+          Object.assign(row, { iiko_product_id: product.id, iiko_product_name: product.name, iikoMapping: product.name,
+            iiko_mapping_scope: 'invoice', saveMapping: false, all_glove_sizes: true, warehouse: 'household', unit: 'шт' });
+        }
+        markDirty();
+        renderItems();
+      };
+      panel.append(rule ? 'Подтверждённое правило поставщика' : 'Применить для перчаток этого поставщика и запомнить после отправки?', button);
+    }
+
+    function updateAmounts(index, qty, unit, sum) {
+      const item = invoiceData.items[index];
+      const card = document.getElementById(`item-card-${index}`);
+      const price = Number((sum / qty).toPrecision(15));
+      if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || roundMoney(price * qty) !== sum) return false;
+      Object.assign(item, { qty, unit, price, sum });
+      card.querySelector('.stepper-input').value = qty;
+      card.querySelector('.price-input').value = price;
+      const select = card.querySelector('.unit-select');
+      if (![...select.options].some(o => o.value === unit)) select.add(new Option(unit, unit));
+      select.value = unit;
+      markDirty();
+      return true;
+    }
+
+    function renderCatalogUnit(index) {
+      const item = invoiceData.items[index];
+      const panel = document.getElementById(`catalog-unit-${index}`);
+      if (!panel) return;
+      panel.replaceChildren();
+      const hintNote = document.querySelector(`#item-card-${index} .package-hint`);
+      if (hintNote) hintNote.hidden = !item.package_suggestion || item.package_suggestion.sourceUnit !== item.unit
+        || item.package_suggestion.productId !== item.iiko_product_id || item.package_suggestion.sourceQty !== item.qty;
+      const product = catalogById.get(item.iiko_product_id);
+      const pack = item.package_conversion;
+      if (!isReadOnly && pack && pack.productId !== item.iiko_product_id) {
+        updateAmounts(index, pack.sourceQty, pack.sourceUnit, item.sum);
+        delete item.package_conversion;
+      }
+      if (!product?.unit) return;
+      const unit = product.unit;
+      const base = escapeHtml(unit);
+      if (!isReadOnly && !item.unit && !item.ocr_uncertain_fields?.includes('unit')) {
+        updateAmounts(index, item.qty, unit, item.sum || roundMoney(item.qty * item.price));
+      }
+      const factor = { 'г:кг': 0.001, 'гр:кг': 0.001, 'кг:г': 1000, 'мл:л': 0.001, 'л:мл': 1000 }[`${item.unit}:${unit}`];
+      if (!isReadOnly && factor && !item.ocr_uncertain_fields?.length && item.sum === roundMoney(item.qty * item.price)) {
+        updateAmounts(index, Number((item.qty * factor).toPrecision(15)), unit, item.sum);
+      }
+      const source = item.package_conversion;
+      const sourceUnit = source?.sourceUnit || item.unit || 'шт';
+      const sourceQty = source?.sourceQty ?? item.qty;
+      const canPack = !/^(кг|г|гр|л|мл)$/i.test(sourceUnit) && Number.isSafeInteger(sourceQty) && sourceQty > 0;
+      const containers = product.containers || [];
+      let html = `<b>Учёт iiko · ${base}</b>`;
+      if (item.all_glove_sizes) html += '<small>Все размеры · 1 уп = 1 шт · для этого поставщика</small>';
+      const prior = item.supplier_price;
+      if (prior && prior.supplier === invoiceData.supplier && prior.productId === product.id) {
+        const label = prior.calculatedQty ? 'Проверьте количество по сумме и цене' : prior.filled ? 'Проверьте цену из прошлой поставки' : 'Прошлая поставка';
+        html += `<small>${label} · ${escapeHtml(prior.date)} · ${roundMoney(prior.price)} ₽/${escapeHtml(prior.unit)}</small>`;
+      }
+      if (containers.length) {
+        const options = containers.map((c, i) => `<option value="${i}" ${source?.containerId === c.id ? 'selected' : ''}>${escapeHtml(c.name)} · ${c.count.toLocaleString('ru-RU', { maximumFractionDigits: 10 })} ${base}</option>`).join('');
+        html += `<select aria-label="Тара iiko для позиции ${index + 1}" onchange="chooseContainer(${index}, this.value)">
+          <option value="">${source?.containerId ? 'Вернуть исходное количество' : 'Тара iiko'}</option>${options}</select>`;
+      }
+      if (source) html += `<small>${escapeHtml(source.containerName || 'Фасовка поставщика')} · ${sourceQty} ${escapeHtml(sourceUnit)} × ${source.unitsPerPackage} ${base} = ${item.qty} ${base}</small>`;
+      if (item.unit && item.unit !== unit && !isReadOnly) {
+        const hint = item.package_suggestion;
+        const suggested = hint?.productId === product.id && hint.supplier === invoiceData.supplier && hint.targetUnit === unit
+          && hint.sourceQty === item.qty && hint.sourceUnit === item.unit ? Number((item.qty * hint.unitsPerPackage).toPrecision(15)) : '';
+        html += `<small>В накладной ${item.qty} ${escapeHtml(item.unit)}. ${canPack && containers.length ? 'Выберите тару или укажите' : 'Укажите'} итог в ${base}.</small>
+          <input type="number" step="any" min="0" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
+          <button type="button" onclick="applyCatalogTotal(${index})">Пересчитать в ${base}</button>`;
+      }
+      panel.innerHTML = html;
+    }
+
+    function applyCatalogTotal(index) {
+      const panel = document.getElementById(`catalog-unit-${index}`);
+      const item = invoiceData.items[index];
+      const qty = panel.querySelector('input').valueAsNumber;
+      const product = catalogById.get(item.iiko_product_id);
+      if (!product?.unit || !updateAmounts(index, qty, product.unit, item.sum)) {
+        showToast('Укажите положительное количество в единицах iiko', '⚠️');
+        return;
+      }
+      delete item.package_conversion;
+      delete item.package_suggestion;
+      renderCatalogUnit(index);
+      calculateTotals();
+    }
+
+    function chooseContainer(index, value) {
+      const item = invoiceData.items[index];
+      const product = catalogById.get(item.iiko_product_id);
+      const pack = item.package_conversion;
+      const sourceUnit = pack?.sourceUnit || item.unit || 'шт';
+      const sourceQty = pack?.sourceQty ?? item.qty;
+      const container = value === '' ? undefined : product?.containers?.[Number(value)];
+      if (!container && pack?.containerId) {
+        if (updateAmounts(index, sourceQty, sourceUnit, item.sum)) delete item.package_conversion;
+      } else if (container) {
+        const qty = Number((sourceQty * container.count).toPrecision(15));
+        if (!Number.isSafeInteger(sourceQty) || sourceQty <= 0 || /^(кг|г|гр|л|мл)$/i.test(sourceUnit)
+          || !updateAmounts(index, qty, product.unit, item.sum)) {
+          showToast('Сначала укажите количество упаковок и единицу на накладной', '⚠️');
+        } else {
+          item.package_conversion = { supplier: document.getElementById('supplier-input').value.trim(), productId: product.id,
+            sourceQty, sourceUnit, unitsPerPackage: container.count, targetUnit: product.unit,
+            containerId: container.id, containerName: container.name, manual: true };
+          delete item.package_suggestion;
+        }
+      }
+      renderCatalogUnit(index);
+      calculateTotals();
     }
 
     // Helper: Haptic feedback
@@ -1557,19 +1721,16 @@
         const priceVal = Number(item.price) || 0;
         const sumVal = roundMoney(item.sum || qtyVal * priceVal);
         const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
-        const pack = item.package_conversion;
-        const packageNote = pack && pack.productId === item.iiko_product_id && pack.targetUnit === item.unit && pack.supplier === invoiceData.supplier
-          ? `Фасовка поставщика · ${pack.sourceQty} ${pack.sourceUnit} × ${pack.unitsPerPackage} ${pack.targetUnit} за упаковку` : '';
         const suggestedPack = item.package_suggestion;
         const packageHint = suggestedPack && suggestedPack.productId === item.iiko_product_id && suggestedPack.supplier === invoiceData.supplier
           && suggestedPack.sourceQty === qtyVal && suggestedPack.sourceUnit === item.unit
           ? `По одной подтверждённой накладной · 1 ${suggestedPack.sourceUnit} = ${suggestedPack.unitsPerPackage} ${suggestedPack.targetUnit}. Проверьте вес упаковки.` : '';
 
       const units = ['кг', 'шт', 'л', 'мл', 'г', 'уп', 'бан', 'бут', 'порц'];
-      const currentUnit = item.unit || 'шт';
+      const currentUnit = item.unit || '';
       if (!units.includes(currentUnit)) units.push(currentUnit);
       const unitOptions = units.map(u =>
-        `<option value="${escapeHtml(u)}" ${currentUnit === u ? 'selected' : ''}>${escapeHtml(u)}</option>`
+        `<option value="${escapeHtml(u)}" ${currentUnit === u ? 'selected' : ''}>${escapeHtml(u || 'Ед.')}</option>`
       ).join('');
 
         const itemWh = item.warehouse || (isHouseholdName(item.name) ? 'household' : (invoiceData.warehouse || 'kitchen'));
@@ -1592,6 +1753,7 @@
             ${renderItemMatcherBox(item, index)}
           </div>
 
+          <div class="catalog-unit" id="catalog-unit-${index}"></div>
           <div class="item-card-body">
             <div class="stepper-container">
               <button type="button" class="stepper-btn" onclick="stepQty(${index}, -1)">−</button>
@@ -1612,8 +1774,7 @@
             </div>
           </div>
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
-          ${packageNote ? `<p class="ocr-review-note">${escapeHtml(packageNote)}</p>` : ''}
-          ${packageHint ? `<p class="ocr-review-note">${escapeHtml(packageHint)}</p>` : ''}
+          ${packageHint ? `<p class="ocr-review-note package-hint">${escapeHtml(packageHint)}</p>` : ''}
           ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly ? 'hidden' : ''}>
             <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
           </label>` : ''}
@@ -1623,6 +1784,8 @@
       });
 
       if (status) renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument);
+      invoiceData.items.forEach((_, index) => renderCatalogUnit(index));
+      if (isReadOnly) document.querySelectorAll('.catalog-unit :is(input,select,button)').forEach(control => { control.disabled = true; });
       calculateTotals();
       renderReview();
     }
@@ -1632,6 +1795,14 @@
       const item = invoiceData.items[index];
       if (!item) return;
       if (normalizeName(item.name) !== normalizeName(val)) {
+        delete item.all_glove_sizes;
+        delete item.supplier_price;
+        if (isHouseholdName(val) && !householdOnly) {
+          item.warehouse = 'household';
+          const button = document.getElementById(`item-wh-btn-${index}`);
+          button.className = 'item-wh-badge household';
+          button.textContent = '🏠 Хоз';
+        }
         item.iikoMapping = '';
         item.iiko_product_name = undefined;
         item.iiko_product_id = undefined;
@@ -1645,7 +1816,9 @@
       markDirty();
       const num = parseFloat(val) || 0;
       invoiceData.items[index].qty = num;
+      delete invoiceData.items[index].package_conversion;
       updateLineSum(index);
+      renderCatalogUnit(index);
     }
 
     function stepQty(index, delta) {
@@ -1660,13 +1833,18 @@
     function onItemUnitChange(index, val) {
       markDirty();
       invoiceData.items[index].unit = val;
+      delete invoiceData.items[index].package_conversion;
+      renderCatalogUnit(index);
+      calculateTotals();
     }
 
     function onItemPriceInput(index, val) {
       markDirty();
       const num = parseFloat(val) || 0;
       invoiceData.items[index].price = num;
+      if (invoiceData.items[index].supplier_price?.filled) invoiceData.items[index].supplier_price.filled = false;
       updateLineSum(index);
+      renderCatalogUnit(index);
     }
 
     function updateWrittenTotal(value) {
@@ -1729,6 +1907,25 @@
       });
 
       const totalVal = roundMoney(total);
+      offerGloveRule();
+      const issues = document.getElementById('review-links');
+      issues.replaceChildren();
+      if (!isReadOnly) {
+        invoiceData.items.forEach((item, index) => {
+          const product = catalogById.get(item.iiko_product_id);
+          const reason = !product ? 'товар' : item.unit !== product.unit && product.unit ? 'единица'
+            : item.supplier_price?.filled ? 'цена' : item.ocr_uncertain_fields?.length ? 'фото' : '';
+          if (!reason) return;
+          const link = document.createElement('button');
+          link.type = 'button';
+          link.textContent = `№${index + 1} · ${reason}`;
+          link.onclick = () => document.getElementById(`item-card-${index}`).scrollIntoView({ block: 'center' });
+          issues.append(link);
+        });
+        if (issues.childElementCount) issues.prepend('Проверить');
+      }
+      if (!householdOnly) document.getElementById('send-iiko').textContent = kitchenTotal > 0 && houseTotal > 0
+        ? 'Создать 2 черновика в iiko · Кухня и Хоз' : 'Создать черновик в iiko';
       document.getElementById('total-val').innerText = `${totalVal.toLocaleString('ru-RU')} ₽`;
 
       const breakdownEl = document.getElementById('warehouse-breakdown');
@@ -2037,6 +2234,7 @@
         const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products');
         if (!res.ok) throw new Error('Справочники недоступны');
         const refs = await res.json();
+        gloveRules = refs.approvedGloves || [];
         const nextSuppliers = refs.suppliers || [];
         if (nextSuppliers.length || !supplierNames.length) {
           supplierNames = nextSuppliers;
@@ -2083,7 +2281,7 @@
         renderSupplierStatus();
         catalogStatus.hidden = catalogProducts.length > 0;
         catalogStatus.textContent = 'Каталог товаров iiko недоступен. Названия в накладной можно исправить вручную.';
-        retry.hidden = catalogProducts.length > 0 && supplierNames.length > 0;
+        retry.hidden = isReadOnly;
       }
     }
 

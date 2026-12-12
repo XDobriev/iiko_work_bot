@@ -294,6 +294,18 @@ test('catalog does not present local mappings or scanned names as iiko products 
   assert.deepEqual(products, []);
 });
 
+test('omitted unit uses the product unit while an explicit package blocks both drafts until resolved', async () => {
+  const { repo, sync, transport } = setup([catalog[0], { ...catalog[1], unit: 'шт' }]);
+  const { invoiceId } = repo.saveInvoice(mixed);
+  const result = await sync.sync(invoiceId);
+  assert.equal(result.success, false);
+  assert.match(result.message || '', /уп.*шт/);
+  assert.equal(transport.drafts.length, 0);
+  const single = repo.saveInvoice({ ...mixed, items: [{ ...mixed.items[0], unit: undefined }], total_written: 300 });
+  assert.equal((await sync.sync(single.invoiceId)).success, true);
+  assert.equal(transport.drafts[0].lines[0].source?.unit, 'кг');
+});
+
 test('demo transport marks results as mock', async () => {
   const { repo, sync } = setup([{ id: 'p1', name: 'Сыр Фета', unit: 'кг' }], { demo: true });
   const { invoiceId } = repo.saveInvoice({
@@ -975,7 +987,7 @@ test('IikoClient getProducts uses differential product/ids enrichment when known
     if (path === '/api/auth/login') return Response.json({}, { headers: { 'Set-Cookie': 'PHPSESSID=s' } });
     if (path === '/api/documents/product/short_list') {
       return Response.json([
-        { id: 'old-1', name: '|Т| Сахар', type: 'GOODS', isDeleted: false },
+        { id: 'old-1', name: '|Т| Сахар', type: 'GOODS', isDeleted: false, containers: [{ id: 'bag', name: 'Мешок', count: 25 }] },
         { id: 'new-2', name: '|Т| Соль', type: 'GOODS', isDeleted: false }
       ]);
     }
@@ -990,6 +1002,7 @@ test('IikoClient getProducts uses differential product/ids enrichment when known
   const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
   const products = await client.getProducts({ knownUnits: new Map([['old-1', 'кг']]) });
   assert.deepEqual(requestedIds, [['new-2']], 'only newly added GOODS without cached unit must be fetched');
+  assert.equal(products[0].containers?.[0].count, 25);
   assert.deepEqual(products.map(p => ({ id: p.id, unit: p.unit })), [
     { id: 'old-1', unit: 'кг' },
     { id: 'new-2', unit: 'кг' }

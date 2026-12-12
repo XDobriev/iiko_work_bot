@@ -46,11 +46,14 @@ type CatalogEditCommand =
   | { kind: 'product'; index: number; query: string; remember: boolean }
   | { kind: 'package'; index: number; unitsPerPackage: number; targetUnit: 'кг' | 'г' | 'л' | 'мл'; remember: boolean }
   | { kind: 'memory'; index: number }
+  | { kind: 'containers'; index: number }
   | { kind: 'forget'; index: number; packageOnly: boolean }
   | { kind: 'invalid' };
 
 function parseCatalogEdit(text: string): CatalogEditCommand | undefined {
   const command = text.trim();
+  const containers = command.match(/^тара\s+#?(\d+)$/i);
+  if (containers) return { kind: 'containers', index: Number(containers[1]) - 1 };
   if (!/^(?:(?:запомнить|запомни)\s+)?(?:товар|фасовк[ау]|память)(?:\s+#?\d|$)|^забыть\s+(?:товар|фасовку)(?:\s|$)/i.test(command)) return undefined;
   const memory = command.match(/^память\s+#?(\d+)$/i);
   if (memory) return { kind: 'memory', index: Number(memory[1]) - 1 };
@@ -1160,7 +1163,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   const reviewReplies = new Map<number, { invoiceId: number; token: string; chatId: number; promptId: number }>();
   const catalogChoices = new Map<number, {
     token: string; chatId: number; messageId: number; invoiceId: number; version: string;
-    index: number; productIds: string[]; remember: boolean; expiresAt: number;
+    index: number; expiresAt: number;
+    choices: Array<{ productId: string; remember: boolean } | { containerId: string; count: number; unit: string; remember: false }>;
   }>();
 
   const showCatalogEdit = async (ctx: Context, invoiceId: number, result: EditInvoiceResult) => {
@@ -1170,18 +1174,17 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     });
   };
 
-  bot.callbackQuery(/^catalog_pick:([a-f0-9]{12}):(\d)$/, async ctx => {
+  bot.callbackQuery(/^catalog_pick:([a-f0-9]{12}):(\d+)$/, async ctx => {
     const choice = catalogChoices.get(ctx.from.id);
-    const target = choice?.productIds[Number(ctx.match[2])];
+    const target = choice?.choices[Number(ctx.match[2])];
     if (!choice || choice.token !== ctx.match[1] || !target || choice.chatId !== ctx.chat?.id
       || choice.messageId !== ctx.callbackQuery.message?.message_id || choice.expiresAt < Date.now()) {
-      await ctx.answerCallbackQuery({ text: 'Поиск устарел. Повторите команду «товар».' });
+      await ctx.answerCallbackQuery({ text: 'Выбор устарел. Запросите список ещё раз.' });
       return;
     }
     catalogChoices.delete(ctx.from.id);
     await ctx.answerCallbackQuery();
-    const result = await workflow.editCatalogLine(choice.invoiceId, choice.index, choice.version,
-      { productId: target, remember: choice.remember });
+    const result = await workflow.editCatalogLine(choice.invoiceId, choice.index, choice.version, target);
     await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard() }).catch(() => {});
     await showCatalogEdit(ctx, choice.invoiceId, result);
   });
@@ -1326,24 +1329,49 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         await ctx.reply(await workflow.describeSupplierRule(invoiceId, catalogEdit.index, version));
         return;
       }
-      if (catalogEdit.kind === 'product') {
-        const products = await workflow.searchCatalog(catalogEdit.query);
-        if (!products.length) {
-          await ctx.reply('Товар не найден. Попробуйте другое название из каталога iiko.');
-          return;
-        }
+      if (catalogEdit.kind === 'product' || catalogEdit.kind === 'containers') {
         const token = randomBytes(6).toString('hex');
         const keyboard = new InlineKeyboard();
-        products.forEach((product, index) => {
-          const label = product.unit ? `${product.name} (${product.unit})` : product.name;
-          keyboard.text([...label].slice(0, 60).join(''), `catalog_pick:${token}:${index}`).row();
-        });
-        const memory = catalogEdit.remember ? ` Выбранное соответствие будет сохранено для «${domain.data.supplier}».` : '';
-        const message = await ctx.reply(`Выберите товар для строки №${catalogEdit.index + 1} накладной #${invoiceId}.${memory}`, { reply_markup: keyboard });
+        const row = catalogEdit.index + 1;
+        let prompt;
+        let choices;
+        if (catalogEdit.kind === 'containers') {
+          const item = domain.data.items[catalogEdit.index];
+          const product = await workflow.catalogProduct(item.iiko_product_id);
+          if (!product?.unit) {
+            await ctx.reply(`Выберите товар с единицей iiko командой «товар ${row}: название».`);
+            return;
+          }
+          const unit = product.unit;
+          prompt = `№${row} · ${product.name} · учёт в ${unit}.`;
+          if (!product.containers?.length) {
+            await ctx.reply(`${prompt} Дополнительной тары в iiko нет.`);
+            return;
+          }
+          prompt += ' Выберите тару для пересчёта с сохранением суммы.';
+          choices = product.containers.map((c, index) => {
+            keyboard.text(`${[...c.name].slice(0, 40).join('')} · ${c.count} ${unit}`, `catalog_pick:${token}:${index}`).row();
+            return { containerId: c.id, count: c.count, unit, remember: false as const };
+          });
+        } else {
+          const products = await workflow.searchCatalog(catalogEdit.query);
+          if (!products.length) {
+            await ctx.reply('Товар не найден. Попробуйте другое название из каталога iiko.');
+            return;
+          }
+          choices = products.map((product, index) => {
+            const label = product.unit ? `${product.name} (${product.unit})` : product.name;
+            keyboard.text([...label].slice(0, 60).join(''), `catalog_pick:${token}:${index}`).row();
+            return { productId: product.id, remember: catalogEdit.remember };
+          });
+          const memory = catalogEdit.remember ? ` Выбранное соответствие будет сохранено для «${domain.data.supplier}».` : '';
+          prompt = `Выберите товар для строки №${row} накладной #${invoiceId}.${memory}`;
+        }
+        const message = await ctx.reply(prompt, { reply_markup: keyboard });
         const now = Date.now();
         for (const [user, choice] of catalogChoices) if (choice.expiresAt < now) catalogChoices.delete(user);
         catalogChoices.set(ctx.from.id, { token, chatId: ctx.chat.id, messageId: message.message_id, invoiceId, version,
-          index: catalogEdit.index, productIds: products.map(product => product.id), remember: catalogEdit.remember, expiresAt: now + 5 * 60_000 });
+          index: catalogEdit.index, choices, expiresAt: now + 5 * 60_000 });
         return;
       }
       const result = await workflow.editCatalogLine(invoiceId, catalogEdit.index, version, catalogEdit.kind === 'forget'

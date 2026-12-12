@@ -38,6 +38,69 @@ class MockRecognizer implements InvoiceRecognizer {
   }
 }
 
+test('one mixed photo yields two drafts, reuses approved sizes and container, checks prices and stale tara', async t => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-mixed-test-'));
+  t.after(() => { db.close(); fs.rmSync(photosDir, { recursive: true, force: true }); });
+  const supplier = 'ИП Оздоев (Пчелка)';
+  const containers = [{ id: 'case', name: 'ящ-6 шт', count: 5.4 }, { id: 'small', name: 'упаковка-900 гр', count: 0.9 }];
+  const products = [
+    { id: 'kefir', name: '|Т| Кефир', unit: 'л', containers },
+    { id: 'glove', name: '|Т| Перчатки черные', unit: 'шт' },
+    { id: 'foil', name: '|Т| Фольга', unit: 'шт' }
+  ];
+  const iiko = new InMemoryIikoTransport({ products });
+  Object.assign(iiko, { getSuppliers: async () => [{ name: supplier }, { name: 'Другой' }] });
+  const source: InvoiceData = {
+    date: '01.12.2026', supplier, warehouse: 'kitchen', total_written: 2532,
+    items: [
+      { name: 'Кефир', qty: 2, price: 96, sum: 192, unit: 'шт', warehouse: 'kitchen' },
+      { name: 'Перчатки M', qty: 2, price: 220, sum: 440, unit: 'уп' },
+      { name: 'Перчатки L', qty: 2, price: 220, sum: 440, unit: 'уп' },
+      { name: 'Фольга', qty: 2, price: 730, sum: 1460, unit: 'шт', warehouse: 'household' }
+    ]
+  };
+  const workflow = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer(source), photosDir });
+  const photo = () => workflow.processPhotoInvoice({ photoBuffer: Buffer.from(source.date) });
+  const first = await photo();
+  assert.deepEqual(first.data.items.slice(1, 3).map(i => [i.iiko_product_id, i.unit, i.qty, i.warehouse]),
+    [['glove', 'шт', 2, 'household'], ['glove', 'шт', 2, 'household']]);
+  const edit = await workflow.editCatalogLine(first.invoiceId, 0, first.version!,
+    { containerId: 'small', count: 0.9, unit: 'л', remember: false });
+  assert.equal(edit.success, true, edit.message);
+  const sent = await workflow.confirmAndSync(first.invoiceId, repo.getInvoiceVersion(first.invoiceId)!);
+  assert.equal(sent.success, true, sent.message);
+  assert.deepEqual(iiko.drafts.map(d => [d.data.warehouse, d.lines.reduce((a,l) => a + l.sum, 0)]),
+    [['kitchen', 192], ['household', 2340]]);
+  assert.equal(iiko.drafts[0].lines[0].qty, 1.8);
+  source.date = '03.12.2026';
+  Object.assign(source.items[0], { price: 0, sum: 0, ocr_uncertain_fields: ['price','sum'] });
+  const second = await photo();
+  const bottle = second.data.items[0];
+  assert.deepEqual([bottle.package_conversion?.containerId, bottle.qty, bottle.unit, bottle.sum, bottle.supplier_price?.filled],
+    ['small', 1.8, 'л', 192, true]);
+  assert.match(second.cardText, /проверьте подставленную цену/);
+  Object.assign(source.items[0], { qty: 6, price: 96, sum: 192, ocr_uncertain_fields: [] });
+  const ambiguous = await photo();
+  assert.equal(ambiguous.data.items[0].qty, 2);
+  assert.equal(ambiguous.data.items[0].supplier_price?.calculatedQty, true);
+  assert.deepEqual(ambiguous.data.items[0].ocr_uncertain_fields, ['qty']);
+  Object.assign(source.items[0], { qty: 2, price: 101, sum: 202, ocr_uncertain_fields: [] });
+  source.date = '04.12.2026';
+  const changed = await photo();
+  assert.equal(changed.data.items[0].sum, 202);
+  assert.equal(changed.data.items[0].supplier_price?.price, 96);
+  containers[1].count = 1;
+  assert.equal((await workflow.confirmAndSync(changed.invoiceId, changed.version)).success, false);
+  assert.equal(iiko.drafts.length, 2);
+  assert.equal((await photo()).data.items[0].package_conversion, undefined);
+  source.supplier = 'Другой';
+  const other = await photo();
+  assert.equal(other.data.items[1].iiko_product_id, undefined);
+  assert.equal(other.data.items[0].supplier_price, undefined);
+});
+
 test('only approved photo corrections are offered to Gemini for the next invoice', async t => {
   const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-recognition-test-'));
   t.after(() => fs.rmSync(photosDir, { recursive: true, force: true }));

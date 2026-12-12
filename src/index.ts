@@ -75,10 +75,16 @@ async function main() {
     const runReferenceWarmup = async () => {
       if (referenceWarmupStopped) return;
       try {
-        const { suppliers, catalogProducts, referencesUpdatedAt, refreshFailed } = await workflow.editorReferences(80, {
+        let snapshot = await workflow.editorReferences(80, {
           forceRefresh: false,
           waitForRefresh: true
         });
+        // A pre-container SQLite snapshot can still be fresh for several hours after an upgrade.
+        if (!referenceWarmupStopped && snapshot.referencesUpdatedAt && snapshot.catalogProducts.length
+          && snapshot.catalogProducts.every(p => p.containers === undefined)) {
+          snapshot = await workflow.editorReferences(80, { forceRefresh: true, waitForRefresh: true });
+        }
+        const { suppliers, catalogProducts, referencesUpdatedAt, refreshFailed } = snapshot;
         if (referenceWarmupStopped) return;
         console.log(`[iiko] Справочники — поставщиков: ${suppliers.length}, товаров: ${catalogProducts.length}`);
         if (suppliers.length === 0 || catalogProducts.length === 0 || refreshFailed) {

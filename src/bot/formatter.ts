@@ -133,15 +133,27 @@ export function formatInvoiceMessage(
     lines.push(`<b>Номенклатура iiko</b>\n${catalogSummary.join('\n')}\n`);
   }
 
+  const prices = data.items.flatMap((item, index) => {
+    const price = item.supplier_price;
+    if (!price || price.productId !== item.iiko_product_id || price.supplier !== data.supplier) return [];
+    if (price.calculatedQty) return [`№${index + 1} · проверьте количество по сумме и цене, цена совпала с поставкой от ${escapeHtml(price.date)}`];
+    const now = item.package_conversion ? lineSum(item) / item.package_conversion.sourceQty : item.price;
+    if (!price.filled && (item.package_conversion?.sourceUnit || item.unit) !== price.unit) return [];
+    if (!price.filled && Math.abs(now - price.price) < 0.005) return [];
+    return [`№${index + 1} · ${price.filled ? '⚠️ проверьте подставленную цену' : 'ранее'} ${tableAmount.format(price.price)} ₽/${escapeHtml(price.unit)} (${escapeHtml(price.date)})`];
+  });
+  if (prices.length) lines.push(`<b>Цены поставщика</b>\n${prices.slice(0, 6).join('\n')}\n`);
   const packageRows = data.items.flatMap((item, index) => {
     const p = currentPackageConversion(item, data.supplier);
     if (!p) return [];
-    return [`№${index + 1} — ${tableQuantity.format(p.sourceQty)} ${escapeHtml(p.sourceUnit)} × ${tableQuantity.format(p.unitsPerPackage)} ${p.targetUnit} = ${tableQuantity.format(item.qty)} ${p.targetUnit}`];
+    const source = p.containerId ? `тара iiko «${escapeHtml(p.containerName || '')}» · ` : '';
+    return [`№${index + 1} — ${source}${tableQuantity.format(p.sourceQty)} ${escapeHtml(p.sourceUnit)} × ${tableQuantity.format(p.unitsPerPackage)} ${p.targetUnit} = ${tableQuantity.format(item.qty)} ${p.targetUnit}`];
   });
   if (packageRows.length) {
     const shown = packageRows.slice(0, 5);
     if (packageRows.length > 5) shown.push(`Ещё пересчитано: ${packageRows.length - 5}`);
-    lines.push(`<b>Фасовка поставщика</b>\n${shown.join('\n')}\n`);
+    const title = data.items.some(item => item.package_conversion?.containerId) ? 'Тара и фасовка' : 'Фасовка поставщика';
+    lines.push(`<b>${title}</b>\n${shown.join('\n')}\n`);
   }
   const suggestedPacks = data.items.flatMap((item, index) => {
     const pack = currentPackageSuggestion(item, data.supplier);

@@ -48,7 +48,9 @@ export function removePreviousSupplierRules(data: InvoiceData, previousSupplier:
     const product = item.iiko_mapping_scope === 'supplier'
       ? { iiko_product_id: undefined, iiko_product_name: undefined, iikoMapping: undefined, iiko_mapping_scope: undefined }
       : {};
-    return { ...item, ...source, ...product };
+    const price = item.supplier_price?.filled ? { price: 0, sum: 0 } : {};
+    return { ...item, ...source, ...product, ...price, supplier_price: undefined,
+      all_glove_sizes: item.iiko_mapping_scope === 'invoice' ? item.all_glove_sizes : undefined };
   }) };
 }
 
@@ -64,7 +66,9 @@ export function normalizeInvoiceData(data: InvoiceData): InvoiceData {
       price,
       sum: roundMoney(qty * price),
       warehouse: item.warehouse || classifyItemWarehouse(item.name, undefined, fallbackWh),
-      unit: item.unit || 'шт',
+      unit: item.unit || undefined,
+      supplier_price: item.supplier_price?.productId === item.iiko_product_id && item.supplier_price?.supplier === data.supplier
+        ? item.supplier_price : undefined,
       package_conversion: currentPackageConversion(item, data.supplier),
       package_suggestion: currentPackageSuggestion(item, data.supplier)
     };
@@ -85,10 +89,11 @@ export function haveItemsChanged(a: InvoiceItem[], b: InvoiceItem[]): boolean {
       itemA.qty !== itemB.qty ||
       itemA.price !== itemB.price ||
       (itemA.warehouse || 'kitchen') !== (itemB.warehouse || 'kitchen') ||
-      (itemA.unit || 'шт') !== (itemB.unit || 'шт') ||
+      itemA.unit !== itemB.unit ||
       (itemA.iiko_product_name || '') !== (itemB.iiko_product_name || '') ||
       (itemA.iiko_product_id || '') !== (itemB.iiko_product_id || '') ||
       itemA.iiko_mapping_scope !== itemB.iiko_mapping_scope ||
+      Boolean(itemA.all_glove_sizes) !== Boolean(itemB.all_glove_sizes) ||
       JSON.stringify(itemA.package_conversion ?? null) !== JSON.stringify(itemB.package_conversion ?? null)
     ) {
       return true;

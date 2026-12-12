@@ -5,6 +5,7 @@ import { getDatabase } from './database.js';
 import {
   InvoiceData,
   InvoiceDataSchema,
+  InvoiceItemSchema,
   InvoiceItem,
   InvoiceRecord,
   InvoiceItemRecord,
@@ -51,7 +52,7 @@ export type SupplierItemKey = { supplier: string; item: string; sourceUnit: stri
 export interface SupplierItemRule extends SupplierItemKey {
   productId: string;
   unitsPerPackage?: number;
-  targetUnit?: 'кг' | 'г' | 'л' | 'мл';
+  targetUnit?: 'кг' | 'г' | 'л' | 'мл' | 'шт' | 'порц';
 }
 
 export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean };
@@ -228,6 +229,10 @@ export class InvoicesRepository {
         warehouse: (it.warehouse as WarehouseType) || classifyItemWarehouse(it.name, undefined, invoice.warehouse || 'kitchen'),
         iiko_product_name: it.iiko_product_name || undefined,
         iiko_product_id: it.iiko_product_id || undefined,
+        ...(rawItems[index]?.all_glove_sizes === true ? { all_glove_sizes: true } : {}),
+        ...(rawItems[index]?.supplier_price ? {
+          supplier_price: InvoiceItemSchema.shape.supplier_price.parse(rawItems[index].supplier_price)
+        } : {}),
         ...(rawItems[index]?.iiko_mapping_scope === 'invoice' || rawItems[index]?.iiko_mapping_scope === 'supplier' ? {
           iiko_mapping_scope: rawItems[index].iiko_mapping_scope
         } : {}),
@@ -464,7 +469,7 @@ export class InvoicesRepository {
         item.qty,
         item.price,
         lineSum(item),
-        item.unit || 'шт',
+        item.unit || null,
         item.warehouse || classifyItemWarehouse(item.name, undefined, data.warehouse || 'kitchen'),
         item.iiko_product_name || null,
         item.iiko_product_id || null
@@ -810,9 +815,9 @@ export class InvoicesRepository {
       SELECT ii.price, ii.unit, i.date, i.supplier
       FROM invoice_items ii
       JOIN invoices i ON ii.invoice_id = i.id
-      WHERE ii.normalized_name = ? AND i.restaurant_id = ? AND i.status != 'rejected'
+      WHERE ii.normalized_name = ? AND i.restaurant_id = ? AND i.supplier = ? AND i.status != 'rejected'
         AND (? IS NULL OR i.id != ?)
-      ORDER BY i.id DESC LIMIT 1
+      ORDER BY (i.status = 'synced') DESC, i.id DESC LIMIT 1
     `);
 
     for (const item of data.items) {
@@ -823,6 +828,7 @@ export class InvoicesRepository {
       const prev = findPriceStmt.get(
         normName,
         restaurantId,
+        data.supplier,
         excludeInvoiceId ?? null,
         excludeInvoiceId ?? null
       ) as

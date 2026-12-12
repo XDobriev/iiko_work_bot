@@ -1,10 +1,26 @@
 import { config } from '../config.js';
 import {
-  CatalogProduct, checkUnitMismatch, convertMetricAmount, findUniqueIikoName,
+  CatalogContainer, CatalogProduct, checkUnitMismatch, convertMetricAmount, findUniqueIikoName,
   getUnitCategory, metricUnitFactor, normalizeIikoName, tokenizeName
 } from './matcher.js';
 import { IikoDraft, IikoDraftResult, IikoGetProductsOptions, IikoTransport } from './transport.js';
 import { invoiceDateInMoscow, normalizeInvoiceDate } from '../workflow/invoice-date.js';
+
+type ProductTemplate = {
+  id: string;
+  unitName?: string;
+  containers?: Array<CatalogContainer & { deleted?: boolean; isMainUnit?: boolean }>;
+};
+
+function activeContainers(rows: ProductTemplate['containers']): CatalogContainer[] {
+  const result = new Map<string, CatalogContainer>();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || row.deleted || row.isMainUnit || typeof row.id !== 'string' || !row.id.trim()
+      || typeof row.name !== 'string' || !row.name.trim() || !Number.isFinite(row.count) || row.count <= 0) continue;
+    result.set(row.id, { id: row.id, name: row.name.trim(), count: row.count });
+  }
+  return [...result.values()];
+}
 
 export interface IikoConnectionSettings {
   url: string;
@@ -380,6 +396,7 @@ export class IikoClient implements IikoTransport {
         .filter(p => !p.isDeleted && (!p.type || p.type === 'GOODS'))
         .map(p => {
           const copy: CatalogProduct = { id: p.id, name: p.name, unit: p.unit, type: p.type, isDeleted: p.isDeleted };
+          if (Array.isArray(p.containers)) copy.containers = activeContainers(p.containers);
           if (!forceRefresh && !copy.unit && fallbackUnits.has(copy.id)) {
             copy.unit = fallbackUnits.get(copy.id);
           }
@@ -390,20 +407,23 @@ export class IikoClient implements IikoTransport {
       let unitEnrichmentFailed = false;
       const missingUnits = products.filter(p => p.type === 'GOODS' && !p.unit);
       if (missingUnits.length > 0) {
-        const unitById = new Map<string, string>();
+        const byId = new Map(missingUnits.map(p => [p.id, p]));
         try {
           const chunkSize = 500;
           for (let i = 0; i < missingUnits.length; i += chunkSize) {
             const ids = missingUnits.slice(i, i + chunkSize).map(p => p.id);
-            const templates = await this.request<Array<{ id?: string; unitName?: string }>>('/api/documents/product/ids', {
+            const templates = await this.request<ProductTemplate[]>('/api/documents/product/ids', {
               method: 'POST',
               body: ids
             });
             if (Array.isArray(templates)) {
               for (const tpl of templates) {
-                if (tpl?.id && typeof tpl.unitName === 'string' && tpl.unitName.trim()) {
-                  unitById.set(tpl.id, tpl.unitName.trim());
-                }
+                const product = byId.get(tpl?.id);
+                if (!product) continue;
+                const main = Array.isArray(tpl.containers) ? tpl.containers.find(row => row?.isMainUnit && !row.deleted) : undefined;
+                const unit = tpl.unitName?.trim() || main?.name?.trim();
+                if (unit) product.unit = unit;
+                if (Array.isArray(tpl.containers)) product.containers = activeContainers(tpl.containers);
               }
             }
           }
@@ -411,9 +431,11 @@ export class IikoClient implements IikoTransport {
           unitEnrichmentFailed = true;
           console.warn('[iiko] Не удалось загрузить единицы измерения товаров:', IikoClient.userMessage(err));
         }
-        for (const product of products) {
-          const unit = unitById.get(product.id) ?? (unitEnrichmentFailed ? fallbackUnits.get(product.id) : undefined);
-          if (unit) product.unit = unit;
+        for (const product of missingUnits) {
+          if (!product.unit) {
+            unitEnrichmentFailed = true;
+            product.unit = fallbackUnits.get(product.id);
+          }
         }
       }
 
@@ -576,7 +598,7 @@ export class IikoClient implements IikoTransport {
       const conceptionId = await this.getDefaultConceptionId(false);
       const storeId = await this.getDefaultStoreId(false);
 
-      const templates = await this.request<Array<{ id: string; unitName?: string }>>('/api/documents/product/ids', {
+      const templates = await this.request<ProductTemplate[]>('/api/documents/product/ids', {
         method: 'POST',
         body: lines.map(l => l.productId)
       });
@@ -595,6 +617,11 @@ export class IikoClient implements IikoTransport {
         const template = templateById.get(line.productId);
         let { qty, price } = line;
         if (line.source) {
+          const pack = line.source.container;
+          if (pack && (template?.unitName?.trim() !== line.source.unit ||
+            !activeContainers(template?.containers).some(c => c.id === pack.id && c.count === pack.count))) {
+            return { success: false, message: `Тара или единица «${line.name}» изменилась в iiko. Обновите справочник и выберите тару заново.` };
+          }
           const unit = template?.unitName?.trim() || line.source.catalogUnit;
           const category = getUnitCategory(line.source.unit);
           if (!unit && (category === 'weight' || category === 'volume')) {

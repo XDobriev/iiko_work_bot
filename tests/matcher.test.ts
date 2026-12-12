@@ -275,7 +275,12 @@ test('IikoClient getProducts keeps only GOODS and enriches unitName via product/
     }
     if (url.pathname === '/api/documents/product/ids') {
       return Response.json([
-        { id: 'goods-cuc', unitName: 'кг' },
+        { id: 'goods-cuc', unitName: 'кг', containers: [
+          { id: 'kg', name: 'кг', isMainUnit: true, count: 1 },
+          { id: 'box', name: 'Ящик ', count: 2.5, deleted: false },
+          { id: 'old', name: 'Старая тара', count: 2, deleted: true },
+          { id: 'zero', name: 'Ошибочная тара', count: 0 }
+        ] },
         { id: 'goods-oil', unitName: 'л' }
       ]);
     }
@@ -288,6 +293,7 @@ test('IikoClient getProducts keeps only GOODS and enriches unitName via product/
     { id: 'goods-oil', unit: 'л' }
   ]);
   const idsCall = calls.find(c => c.path === '/api/documents/product/ids');
+  assert.deepEqual(products[0].containers, [{ id: 'box', name: 'Ящик', count: 2.5 }]);
   assert.deepEqual(idsCall?.body, ['goods-cuc', 'goods-oil']);
 });
 

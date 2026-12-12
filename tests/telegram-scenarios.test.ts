@@ -40,6 +40,39 @@ function gate() {
   return { promise, release };
 }
 
+test('Telegram offers active containers and rechecks the chosen conversion', async () => {
+  const { bot, repo, iiko } = setup();
+  const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
+  const chat = { ...privateChat, id: from.id };
+  const product = { id: 'cream', name: 'Сметана', unit: 'кг', containers: [{ id: 'bucket', name: 'Ведро', count: 2.5 }] };
+  iiko.setProducts([product]);
+  const { invoiceId } = repo.saveInvoice({
+    date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 760,
+    items: [{ name: 'Сметана', qty: 2, price: 380, sum: 760, unit: 'бан', iiko_product_id: product.id, iiko_product_name: product.name }]
+  }, { userId: from.id, chatId: chat.id, cardMessageId: 50 });
+  const messages: any[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    if (method === 'sendMessage') messages.push(payload);
+    return { ok: true, result: { message_id: 50 + messages.length } } as any;
+  });
+  const original = { message_id: 50, date: 0, from: botInfo, chat, text: `Накладная #${invoiceId}` };
+  const choose = async (update: number, count: number) => {
+    await bot.handleUpdate({ update_id: update, message: { date: 0, message_id: 200 + update, from, chat, text: 'тара 1', reply_to_message: original } });
+    const option = messages.at(-1).reply_markup.inline_keyboard[0][0];
+    assert.match(option.text, /Ведро.*кг/);
+    product.containers[0].count = count;
+    await bot.handleUpdate({ update_id: update + 1, callback_query: { id: String(update), from, chat_instance: 'test',
+      data: option.callback_data, message: { ...original, message_id: 50 + messages.length } } });
+  };
+  await choose(1, 3);
+  assert.equal(repo.getInvoiceData(invoiceId)?.items[0].unit, 'бан');
+  product.containers[0].count = 2.5;
+  await choose(3, 2.5);
+  const row = repo.getInvoiceData(invoiceId)!.items[0];
+  assert.deepEqual([row.qty, row.unit, row.price, row.sum, row.package_conversion?.containerId], [5, 'кг', 152, 760, 'bucket']);
+  assert.equal(iiko.drafts.length, 0);
+});
+
 test('Telegram selects a catalog item, remembers a supplier package and forgets the factor independently', async t => {
   const { bot, repo, workflow, iiko } = setup();
   const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };

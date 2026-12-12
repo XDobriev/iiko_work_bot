@@ -9,7 +9,7 @@ export interface IikoDraftLine {
   price: number;
   sum: number;
   /** Original invoice values, which the HTTP adapter checks against the current iiko template. */
-  source?: { qty: number; price: number; unit?: string; catalogUnit?: string };
+  source?: { qty: number; price: number; unit?: string; catalogUnit?: string; container?: { id: string; count: number } };
 }
 
 /**

@@ -15,7 +15,9 @@ export const PackageConversionSchema = z.object({
   sourceQty: z.number().int().positive(),
   sourceUnit: z.string(),
   unitsPerPackage: z.number().finite().positive(),
-  targetUnit: z.enum(['кг', 'г', 'л', 'мл']),
+  targetUnit: z.enum(['кг', 'г', 'л', 'мл', 'шт', 'порц']),
+  containerId: z.string().min(1).optional(),
+  containerName: z.string().optional(),
   manual: z.boolean().optional()
 }).optional().catch(undefined);
 
@@ -43,6 +45,11 @@ export const InvoiceItemSchema = z.object({
   }, z.enum(['kitchen', 'household']).optional()),
   iiko_product_name: z.string().optional(),
   iiko_product_id: z.string().optional(),
+  all_glove_sizes: z.boolean().optional(),
+  supplier_price: z.object({
+    supplier: z.string(), productId: z.string(), date: z.string(), unit: z.string(),
+    price: z.number().positive().finite(), filled: z.boolean(), calculatedQty: z.boolean().optional()
+  }).optional().catch(undefined),
   iiko_mapping_scope: z.enum(['invoice', 'supplier']).optional().catch(undefined),
   iikoMapping: z.string().optional(),
   package_conversion: PackageConversionSchema,
