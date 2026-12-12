@@ -691,7 +691,7 @@ test('IikoClient caps waiting for requests and explains an iiko timeout', async 
     data: tomatoes(), lines: [{ name: 'Томаты', qty: 1, price: 100, sum: 100, productId: 'p1' }]
   });
   assert.ok(requestSignal instanceof AbortSignal);
-  assert.match(res.message || '', /iiko не ответил вовремя/);
+  assert.match(res.message || '', /iiko не ответил вовремя.*вход в iiko/);
 });
 
 test('split sync: a failed household save reports partial success without promising a retry', async (t) => {
@@ -821,6 +821,8 @@ test('IikoClient retries safe GET/login requests on transient network timeout wi
   assert.equal(draftRes.success, false);
   assert.equal(draftRes.requiresReview, true);
   assert.equal(counts['POST /api/documents/create'], 1, 'document creation must never be retried automatically');
+  assert.match(draftRes.message || '', /создание черновика, UND_ERR_CONNECT_TIMEOUT/);
+  assert.doesNotMatch(draftRes.message || '', /\/api\/|secret|iiko\.test/);
 });
 
 test('IikoInvoiceSync hides raw fetch failed in catalog-unavailable error message', async () => {
@@ -976,6 +978,7 @@ test('IikoClient never retries POST /api/documents/save or permanent DNS errors 
   assert.equal(draftRes.success, false);
   assert.equal(draftRes.requiresReview, true);
   assert.equal(counts['POST /api/documents/save/d1'], 1, 'save must never be retried automatically');
+  assert.match(draftRes.message || '', /сохранение строк, UND_ERR_CONNECT_TIMEOUT/);
 });
 
 test('IikoInvoiceSync persists products and suppliers in SQLite, survives restarts offline, and keeps cache on failed refresh', async t => {

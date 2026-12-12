@@ -169,9 +169,10 @@ test('renderSyncOutcome asks staff to verify an uncertain draft before any retry
 
 test('renderSyncOutcome: unmatched lines and iiko errors keep buttons for a retry', () => {
   assert.equal(renderSyncOutcome('CARD', { success: false, unmatched: ['x'], message: 'm' }).keepButtons, true);
-  const err = renderSyncOutcome('CARD', { success: false, message: '<500>' });
+  const err = renderSyncOutcome('CARD', { success: false, message: '<500>', durationMs: 29156 });
   assert.equal(err.keepButtons, true);
   assert.match(err.reply || '', /&lt;500&gt;/);
+  assert.match(err.reply || '', /Время попытки 29,2 с/);
 });
 
 // --- Caption overrides -------------------------------------------------------

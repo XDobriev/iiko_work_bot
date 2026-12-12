@@ -62,11 +62,14 @@ const TRANSIENT_NET_CODES = new Set([
   'EPIPE'
 ]);
 
-function isTransientNetworkError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  if (err.name === 'TimeoutError') return false;
+function networkCode(err: Error): string | undefined {
   const cause = err.cause as { code?: string; errors?: Array<{ code?: string }> } | undefined;
-  const code = cause?.code ?? cause?.errors?.find(e => typeof e?.code === 'string')?.code;
+  return cause?.code ?? cause?.errors?.find(e => typeof e?.code === 'string')?.code;
+}
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error) || err.name === 'TimeoutError') return false;
+  const code = networkCode(err);
   if (typeof code === 'string') return TRANSIENT_NET_CODES.has(code);
   return err instanceof TypeError && /fetch failed/i.test(err.message);
 }
@@ -80,6 +83,17 @@ class IikoResponseError extends Error {
     super(message);
   }
 }
+
+function networkStage(path: string): string {
+  if (path === '/api/auth/login') return 'вход в iiko';
+  if (path === '/api/documents/product/ids') return 'проверка товаров и тары';
+  if (path === '/api/documents/create') return 'создание черновика';
+  if (path.startsWith('/api/documents/save/')) return 'сохранение строк';
+  if (path.startsWith('/api/documents/update_status/')) return 'изменение статуса';
+  return 'загрузка справочников';
+}
+
+const failedStages = new WeakMap<Error, string>();
 
 // iikoWeb answers 500 on Node's default "Accept-Language: *", so a concrete locale is required.
 const BASE_HEADERS: Record<string, string> = {
@@ -155,6 +169,7 @@ export class IikoClient implements IikoTransport {
           await sleep(NETWORK_RETRY_DELAY_MS * attempt);
           continue;
         }
+        if (err instanceof Error) failedStages.set(err, networkStage(path));
         throw err;
       }
     }
@@ -201,8 +216,14 @@ export class IikoClient implements IikoTransport {
 
   /** Turns a request error into text for the user: no API paths, document ids or raw network errors. */
   static userMessage(err: any): string {
-    if (err?.name === 'TimeoutError') return 'iiko не ответил вовремя';
-    if (/^fetch failed/i.test(String(err?.message))) return 'Нет связи с iiko';
+    const timeout = err?.name === 'TimeoutError';
+    if (timeout || /^fetch failed/i.test(String(err?.message))) {
+      const message = timeout ? 'iiko не ответил вовремя' : 'Нет связи с iiko';
+      const stage = failedStages.get(err);
+      const code = err instanceof Error ? networkCode(err) : undefined;
+      const reason = code && (TRANSIENT_NET_CODES.has(code) || code === 'ENOTFOUND') ? `, ${code}` : '';
+      return stage ? `${message} (${stage}${reason})` : message;
+    }
     const text = String(err?.message || 'Ошибка отправки в iiko').trim();
     return text.replace(/^iiko \/\S+?(?=:| \()/, 'iiko').replace(/\.+$/, '');
   }

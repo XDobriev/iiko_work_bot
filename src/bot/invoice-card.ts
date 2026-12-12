@@ -223,10 +223,10 @@ export interface SyncOutcomeView {
 
 /** How a sync result is shown in the chat. */
 export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResult): SyncOutcomeView {
+  const timing = result.durationMs == null || result.isMock ? ''
+    : `\n${result.success ? 'Отправка в iiko заняла' : 'Время попытки'} ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
   if (result.success) {
     const modeNotice = result.isMock ? ' <i>(демо-режим)</i>' : '';
-    const timing = result.durationMs == null || result.isMock ? ''
-      : `\nОтправка в iiko заняла ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
     const warnings = result.unitWarnings || [];
     const hidden = warnings.length - MAX_UNIT_WARNINGS_SHOWN;
     const unitNotice = warnings.length
@@ -278,7 +278,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
       keepButtons: false,
       reviewButton: result.requiresReview,
       cardText: withStatus(fullCardText, `\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>${householdStatus}</i>\n\n<i>${nextStep}</i>`),
-      reply: result.message ? `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message)}` : undefined
+      reply: result.message ? `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message)}${timing}` : undefined
     };
   }
 
@@ -304,7 +304,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
   return {
     react: '⚠️',
     keepButtons: true,
-    reply: `⚠️ <b>Ошибка iiko:</b> ${escapeHtml(result.message || 'Неизвестная ошибка')}`
+    reply: `⚠️ <b>Ошибка iiko:</b> ${escapeHtml(result.message || 'Неизвестная ошибка')}${timing}`
   };
 }
 

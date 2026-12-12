@@ -2036,11 +2036,11 @@
         });
         const result = await response.json();
         reload = Boolean(result.success || result.alreadySynced || result.requiresReview || result.partial || result.stale);
+        const duration = result.durationMs == null ? '' : ` · ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
         if (result.success || result.alreadySynced) {
-          const duration = result.durationMs == null ? '' : ` · ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
           showToast(result.isMock ? 'Черновик создан в демо-режиме' : `${result.isSplit ? 'Черновики' : 'Черновик'} в iiko ${result.documentNumber || 'создан'}${duration}`, '✅');
         } else {
-          showToast(result.message || 'Не удалось создать черновик', '⚠️');
+          showToast((result.message || 'Не удалось создать черновик') + duration, '⚠️');
         }
       } catch {
         showToast('Не удалось получить ответ. Проверьте статус накладной.', '⚠️');
