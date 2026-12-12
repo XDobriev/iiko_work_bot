@@ -736,7 +736,12 @@ test('iiko retries handshake timeouts before handing a single socket to HTTP', (
   let delivered = 0;
   const connect = iikoConnector((target, callback) => {
     assert.equal(target, options);
-    if (++attempts < 4) return callback(Object.assign(new Error(), { code: 'UND_ERR_CONNECT_TIMEOUT' }), null);
+    attempts++;
+    callback(Object.assign(new Error(), { code: 'UND_ERR_CONNECT_TIMEOUT' }), null);
+  }, (target, callback) => {
+    assert.equal(target, options);
+    assert.equal(attempts, 3);
+    attempts++;
     callback(null, socket);
   });
   connect(options, (err, result) => {
@@ -754,10 +759,11 @@ test('iiko caps connection attempts and stops on certificate or DNS errors', () 
     let attempts = 0;
     let reported = 0;
     const failure = Object.assign(new Error(), { code });
-    const connect = iikoConnector((_target, callback) => {
+    const dial: import('undici').buildConnector.connector = (_target, callback) => {
       attempts++;
       callback(failure, null);
-    });
+    };
+    const connect = iikoConnector(dial, dial);
     connect({ hostname: 'iiko.test', protocol: 'https:', port: '443' }, (err, socket) => {
       assert.equal(err, failure);
       assert.equal(socket, null);
