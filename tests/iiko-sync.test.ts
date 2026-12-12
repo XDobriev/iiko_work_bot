@@ -976,6 +976,8 @@ test('IikoInvoiceSync persists products and suppliers in SQLite, survives restar
   const failedRefresh = await restartedSync.getReferences({ forceRefresh: true });
   assert.equal(failedRefresh.products.length, 1);
   assert.equal(failedRefresh.suppliers.length, 1);
+  assert.match(failedRefresh.refreshIssue ?? '', /iiko/);
+  assert.equal((await restartedSync.getReferences()).refreshIssue, failedRefresh.refreshIssue);
 });
 
 test('IikoClient getProducts uses differential product/ids enrichment when knownUnits are provided', async t => {

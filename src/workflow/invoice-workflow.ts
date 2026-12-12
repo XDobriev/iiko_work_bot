@@ -68,6 +68,7 @@ export interface EditorReferences {
   referencesUpdatedAt?: string;
   /** True when an awaited refresh encountered an error (previous cached lists may still be returned). */
   refreshFailed?: boolean;
+  refreshIssue?: string;
 }
 
 /** Everything the Mini App editor shows for one invoice. */
@@ -613,7 +614,7 @@ export class InvoiceWorkflow {
     knownItemsLimit = 80,
     options?: { forceRefresh?: boolean; waitForRefresh?: boolean }
   ): Promise<EditorReferences> {
-    const { products: catalogProducts, suppliers, updatedAt, refreshFailed } = await this.iikoSync.getReferences(options);
+    const { products: catalogProducts, suppliers, updatedAt, refreshFailed, refreshIssue } = await this.iikoSync.getReferences(options);
     return {
       approvedGloves: approvedGloves.filter(r => findUniqueIikoName(suppliers, r.supplier) && findUniqueIikoName(catalogProducts, r.product)?.unit === r.unit),
       catalogProducts,
@@ -622,6 +623,7 @@ export class InvoiceWorkflow {
       mappings: this.repo.getAllProductMappings(),
       householdRoots: HOUSEHOLD_KEYWORD_ROOTS,
       ...(updatedAt ? { referencesUpdatedAt: updatedAt } : {}),
+      ...(refreshIssue ? { refreshIssue } : {}),
       ...(refreshFailed ? { refreshFailed: true } : {})
     };
   }

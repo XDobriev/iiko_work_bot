@@ -79,6 +79,7 @@ export interface IikoReferenceSnapshot {
   updatedAt?: string;
   fromCache: boolean;
   refreshFailed?: boolean;
+  refreshIssue?: string;
 }
 
 export interface IikoInvoiceSyncOptions {
@@ -111,6 +112,7 @@ export class IikoInvoiceSync {
   private chain: Promise<unknown> = Promise.resolve();
   private refRefreshPromise: Promise<IikoReferenceSnapshot> | null = null;
   private forceRefreshPromise: Promise<IikoReferenceSnapshot> | null = null;
+  private lastReferenceIssue?: string;
   private readonly usesPersistentCache: boolean;
 
   constructor(
@@ -209,6 +211,7 @@ export class IikoInvoiceSync {
     let products = prevProducts?.data ?? [];
     let productsUpdatedAt = prevProducts?.updatedAt;
     let refreshFailed = false;
+    let issue: string | undefined;
     let productsUnreachable = false;
     const shouldFetchProducts = refreshProducts && (
       forceRefresh ||
@@ -237,11 +240,19 @@ export class IikoInvoiceSync {
           if (requestFullUnits && !incomplete) {
             this.repo.saveIikoReferenceCache('products_units_full_at', 'ok', effectiveTs);
           }
-          if (incomplete) refreshFailed = true;
+          if (incomplete) {
+            refreshFailed = true;
+            issue = 'iiko вернул неполные данные о единицах';
+          }
         }
       } catch (err) {
         refreshFailed = true;
         productsUnreachable = true;
+        const code = (err as { cause?: { code?: string } })?.cause?.code;
+        issue = err instanceof Error && /авторизаци/i.test(err.message) ? 'iiko отклонил вход'
+          : err instanceof Error && err.name === 'TimeoutError' ? 'iiko не ответил вовремя'
+          : code && /^(ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT)$/.test(code)
+            ? `Нет связи с iiko (${code})` : 'Не удалось получить товары из iiko';
         console.warn('[iiko] Каталог товаров недоступен:', referenceError(err));
       }
     }
@@ -270,11 +281,13 @@ export class IikoInvoiceSync {
       } catch (err) {
         refreshFailed = true;
         console.warn('[iiko] Справочник поставщиков недоступен:', referenceError(err));
+        issue ??= 'Не удалось обновить поставщиков';
       }
     }
 
     const updatedAt = [productsUpdatedAt, suppliersUpdatedAt].filter(Boolean).sort()[0];
-    return { products, suppliers, updatedAt, fromCache: false, refreshFailed };
+    this.lastReferenceIssue = issue;
+    return { products, suppliers, updatedAt, fromCache: false, refreshFailed, ...(issue ? { refreshIssue: issue } : {}) };
   }
 
   private refreshReferences(forceRefresh: boolean): Promise<IikoReferenceSnapshot> {
@@ -325,6 +338,7 @@ export class IikoInvoiceSync {
         products: cachedProducts?.data ?? [],
         suppliers: cachedSuppliers?.data ?? [],
         updatedAt,
+        ...(this.lastReferenceIssue ? { refreshIssue: this.lastReferenceIssue } : {}),
         fromCache: true
       };
     }

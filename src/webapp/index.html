@@ -2226,6 +2226,7 @@
       renderReview();
       const catalogStatus = document.getElementById('catalog-status');
       const retry = document.getElementById('retry-references');
+      let refreshIssue = '';
       catalogStatus.textContent = 'Загружаем каталог товаров iiko…';
       catalogStatus.hidden = false;
       retry.hidden = true;
@@ -2234,6 +2235,7 @@
         const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products');
         if (!res.ok) throw new Error('Справочники недоступны');
         const refs = await res.json();
+        refreshIssue = refs.refreshIssue || (refs.refreshFailed ? 'Не все справочники iiko обновились' : '');
         gloveRules = refs.approvedGloves || [];
         const nextSuppliers = refs.suppliers || [];
         if (nextSuppliers.length || !supplierNames.length) {
@@ -2274,13 +2276,19 @@
         }
       } catch (err) {
         console.warn('Ошибка загрузки справочников iiko:', err);
+        refreshIssue = 'Обновление каталога не завершилось';
       } finally {
         referencesLoading = false;
         reviewedItems.clear();
         renderReview();
         renderSupplierStatus();
-        catalogStatus.hidden = catalogProducts.length > 0;
-        catalogStatus.textContent = 'Каталог товаров iiko недоступен. Названия в накладной можно исправить вручную.';
+        const withTare = catalogProducts.filter(p => p.containers?.length).length;
+        const missing = catalogProducts.every(p => p.containers === undefined);
+        catalogStatus.hidden = !!catalogProducts.length && !refreshIssue && !missing && !forceRefresh;
+        catalogStatus.textContent = !catalogProducts.length
+          ? 'Каталог товаров iiko недоступен. Названия в накладной можно исправить вручную.'
+          : [refreshIssue, refreshIssue ? 'Показаны сохранённые данные' : '', missing ? 'Список тары ещё не загружен'
+            : `Товаров с тарой в iiko — ${withTare} из ${catalogProducts.length}`].filter(Boolean).join('. ');
         retry.hidden = isReadOnly;
       }
     }
