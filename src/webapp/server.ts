@@ -183,7 +183,6 @@ export function createWebAppRequestHandler(
     const invoiceConfirmation = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/confirm$/);
     const sentDocuments = (req.method === 'GET' || req.method === 'POST') && pathname.match(/^\/api\/invoice\/(\d+)\/iiko$/);
     const allowedIds = options?.allowedUserIds ?? config.telegram.allowedUserIds;
-    let operatorId: number | undefined;
 
     // 1. Health check
     if (pathname === '/health') {
@@ -225,13 +224,11 @@ export function createWebAppRequestHandler(
           return;
         }
 
-        operatorId = authResult.user?.id;
-        if (allowedIds.length > 0) {
-          if (!operatorId || !allowedIds.includes(operatorId)) {
-            res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ success: false, message: 'Доступ ограничен: пользователь не входит в список разрешенных' }));
-            return;
-          }
+        const operatorId = authResult.user?.id;
+        if (!operatorId || !allowedIds.includes(operatorId)) {
+          res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ success: false, message: 'Доступ ограничен: пользователь не входит в список разрешенных' }));
+          return;
         }
       }
     }
@@ -241,11 +238,6 @@ export function createWebAppRequestHandler(
       const domain = workflow.getInvoiceCard(invoiceId)?.domain;
       if (!domain) {
         sendJson(res, 404, { success: false, message: 'Накладная не найдена' });
-        return;
-      }
-      if (!operatorId || (!allowedIds.length && operatorId !== domain.invoice.telegram_user_id
-        && operatorId !== domain.invoice.telegram_chat_id)) {
-        sendJson(res, 403, { success: false, message: 'Подтвердите накладную из своего Telegram-чата с ботом' });
         return;
       }
 
@@ -306,11 +298,6 @@ export function createWebAppRequestHandler(
       const domain = workflow.getInvoiceCard(invoiceId)?.domain;
       if (!domain) {
         sendJson(res, 404, { success: false, message: 'Накладная не найдена' });
-        return;
-      }
-      if (!operatorId || (!allowedIds.length && operatorId !== domain.invoice.telegram_user_id
-        && operatorId !== domain.invoice.telegram_chat_id)) {
-        sendJson(res, 403, { success: false, message: 'Откройте накладную из своего Telegram-чата с ботом' });
         return;
       }
       if (req.method === 'GET') {

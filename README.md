@@ -191,6 +191,8 @@ npm run evaluate:ocr -- --validation ./data/ocr-dataset/validation.jsonl --predi
 
 ## 🤖 Команды бота в Telegram
 
+Бот и Mini App отвечают только пользователям из `ALLOWED_USER_IDS`. Пока список пуст, доступа нет ни у кого: на любое сообщение бот отвечает отказом и показывает ID отправителя. Свой ID можно узнать командой `/id`, она работает всегда.
+
 | Команда | Описание |
 | :--- | :--- |
 | `/start` | Приветствие и инструкция по работе |
@@ -250,6 +252,10 @@ npm run test:pipeline
 * **Постоянный диск** монтируется в `/data`. В переменных окружения укажите `DATABASE_PATH=/data/invoices.db`, иначе база и архив фото сотрутся при следующем деплое.
 * **Секреты** (`TELEGRAM_TOKEN`, `GEMINI_API_KEY`, `IIKO_LOGIN`, `IIKO_PASSWORD`, `ALLOWED_USER_IDS`) задаются в панели Amvera, не в репозитории.
 * **Mini App:** `WEBAPP_URL` — публичный HTTPS-адрес приложения на Amvera.
+
+### Проверки перед слиянием
+
+GitHub Actions ([ci.yml](.github/workflows/ci.yml)) на каждый push и pull request выполняет `npm ci`, `npm run build` и `npm test` на Node 22. Секреты не нужны: тесты работают на заглушках и отдельной SQLite.
 
 ### Резервная копия базы
 

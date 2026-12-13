@@ -27,7 +27,7 @@ test('only an authorized complete review of the current invoice version can crea
     params.set('hash', createHmac('sha256', secret).update(`auth_date=${params.get('auth_date')}\nuser=${params.get('user')}`).digest('hex'));
     return `tma ${params}`;
   };
-  const request = webAppFetch(createWebAppRequestHandler(workflow, { botToken, allowedUserIds: [] }));
+  const request = webAppFetch(createWebAppRequestHandler(workflow, { botToken, allowedUserIds: [123] }));
   const endpoint = `/api/invoice/${invoiceId}/confirm`;
   const version = workflow.editorInvoice(invoiceId)!.version;
   const send = (authorization: string | null, reviewedItems: number[], reviewedVersion = version) => request(endpoint, {

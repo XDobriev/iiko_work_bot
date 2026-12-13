@@ -60,7 +60,7 @@ test('/backup is refused to users other than the first allowed id', async (t) =>
   assert.match(calls.find(c => c.method === 'sendMessage')?.payload.text ?? '', /только администратор/);
 });
 
-test('/backup is refused when the bot is open to everyone', async (t) => {
+test('/backup is refused while no users are allowed', async (t) => {
   const saved = config.telegram.allowedUserIds;
   config.telegram.allowedUserIds = [];
   t.after(() => { config.telegram.allowedUserIds = saved; });

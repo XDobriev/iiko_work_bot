@@ -54,7 +54,7 @@ test('the Mini App checks a sent invoice and rewrites its draft', async () => {
 
 test('iiko documents are not served or changed without Telegram authorization', async () => {
   const { workflow, invoiceId } = await sent();
-  const request = webAppFetch(createWebAppRequestHandler(workflow, { botToken: 'q', requireAuth: false, allowedUserIds: [] }));
+  const request = webAppFetch(createWebAppRequestHandler(workflow, { botToken: 'q', requireAuth: false, allowedUserIds: [123] }));
   assert.equal((await request(`/api/invoice/${invoiceId}/iiko`)).status, 401);
   assert.equal((await request(`/api/invoice/${invoiceId}/iiko`, { method: 'POST', body: '{}' })).status, 401);
   const stranger = { Authorization: `tma ${initData('q', 999)}` };

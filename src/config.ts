@@ -155,5 +155,5 @@ export const config: Config = {
   }
 };
 
-/** First user in ALLOWED_USER_IDS receives database backups. Null when the bot is open to everyone. */
+/** First user in ALLOWED_USER_IDS receives database backups. Null while nobody is allowed. */
 export const backupAdminId = (): number | null => config.telegram.allowedUserIds[0] ?? null;

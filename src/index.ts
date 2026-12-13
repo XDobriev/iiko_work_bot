@@ -109,6 +109,13 @@ async function main() {
     void runReferenceWarmup();
   }
 
+  if (!config.telegram.allowedUserIds.length) {
+    console.warn('⛔ ALLOWED_USER_IDS пуст: бот отвечает только на /id, API Mini App закрыт.');
+  }
+  if (config.webapp.enabled && !config.webapp.requireAuth) {
+    console.warn('⚠️ WEBAPP_REQUIRE_AUTH=false: часть API Mini App открыта без авторизации Telegram. Только для локальной отладки.');
+  }
+
   // 6. Start Telegram Mini App Server (if enabled)
   let webappInstance: WebAppServerInstance | null = null;
   if (config.webapp.enabled) {

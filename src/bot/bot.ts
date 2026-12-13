@@ -905,15 +905,20 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         `🆔 <b>Ваш Telegram ID:</b> <code>${ctx.from?.id}</code>\n\n` +
         `Скопируйте его и добавьте в файл <code>.env</code>:\n` +
         `<code>ALLOWED_USER_IDS=${ctx.from?.id}</code>\n\n` +
-        `После этого бот станет на 100% приватным и будет отвечать только вам.`,
+        `Бот отвечает только пользователям из этого списка.`,
         { parse_mode: 'HTML' }
       );
       return;
     }
 
+    // Closed by default: an empty ALLOWED_USER_IDS means nobody, not everybody
     const allowed = config.telegram.allowedUserIds;
-    if (allowed.length > 0 && ctx.from && !allowed.includes(ctx.from.id)) {
-      await ctx.reply(`⛔ <b>Доступ ограничен.</b> Этот бот работает в приватном режиме ресторана «Бейни».\n\nВаш ID: <code>${ctx.from.id}</code>`, { parse_mode: 'HTML' });
+    if (!ctx.from) return;
+    if (!allowed.includes(ctx.from.id)) {
+      const reason = allowed.length
+        ? '⛔ <b>Доступ ограничен.</b> Этот бот работает в приватном режиме ресторана «Бейни».'
+        : '⛔ <b>Доступ не настроен.</b> Добавьте свой ID в <code>ALLOWED_USER_IDS</code> и перезапустите бота.';
+      await ctx.reply(`${reason}\n\nВаш ID: <code>${ctx.from.id}</code>`, { parse_mode: 'HTML' });
       return;
     }
     await next();
@@ -921,14 +926,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
 
   // /start command
   bot.command('start', async (ctx) => {
-    const privacyNotice = config.telegram.allowedUserIds.length === 0
-      ? '\n\n⚠️ <i>Доступ открыт. Используйте /id для настройки списка сотрудников.</i>' : '';
-
     await ctx.reply(
       '<b>Накладные ресторана «Бейни»</b>\n\n' +
       'Отправьте фото накладной или продиктуйте её голосом.\n' +
       'Проверьте карточку и нажмите <b>«Создать в iiko»</b>. Бот создаст черновик для проведения в iikoWeb.\n\n' +
-      'В разделе «В работе» можно вернуться к незавершённым накладным.' + privacyNotice,
+      'В разделе «В работе» можно вернуться к незавершённым накладным.',
       { parse_mode: 'HTML', reply_markup: new InlineKeyboard()
         .text('Новая накладная', 'new_invoice').text('В работе', 'work_open') }
     );
