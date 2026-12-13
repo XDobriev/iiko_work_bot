@@ -613,6 +613,7 @@
     .catalog-unit input { width: 110px; }
     .catalog-unit button { color: #e6bf87; cursor: pointer; }
     .catalog-unit small { flex-basis: 100%; font-size: 12px; color: #e6bf87; }
+    .catalog-unit .container-info { line-height: 1.5; overflow-wrap: anywhere; color: var(--text-color); }
 
     .price-input-wrapper {
       position: relative;
@@ -778,6 +779,22 @@
     }
 
     .btn-submit-iiko { width: 100%; }
+    #invoice-review { max-width: none; }
+    .review-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    #review-status { margin: 0; }
+    #review-all {
+      flex-shrink: 0;
+      min-height: 44px;
+      padding: 8px 14px;
+      border: 1px solid #d4a373;
+      border-radius: 12px;
+      background: transparent;
+      color: #e6bf87;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #review-all:disabled { opacity: 0.55; cursor: default; }
     .btn-submit-iiko:disabled { opacity: 0.55; cursor: default; }
     .item-reviewed:not([hidden]) {
       display: flex;
@@ -922,7 +939,10 @@
       </div>
       <div id="written-check-container"></div>
       <div id="invoice-review" class="photo-total" hidden>
-        <p id="review-status" class="form-label" role="status"></p>
+        <div class="review-actions">
+          <p id="review-status" class="form-label" role="status"></p>
+          <button type="button" id="review-all" onclick="reviewAll()" disabled>Всё сверено</button>
+        </div>
         <button type="button" class="btn-submit-iiko" id="send-iiko" onclick="sendReviewedInvoice()" disabled>Создать черновик в iiko</button>
       </div>
     </div>
@@ -1492,9 +1512,11 @@
         html += `<small>${label} · ${escapeHtml(prior.date)} · ${roundMoney(prior.price)} ₽/${escapeHtml(prior.unit)}</small>`;
       }
       if (containers.length) {
-        const options = containers.map((c, i) => `<option value="${i}" ${source?.containerId === c.id ? 'selected' : ''}>${escapeHtml(c.name)} · ${c.count.toLocaleString('ru-RU', { maximumFractionDigits: 10 })} ${base}</option>`).join('');
+        const labels = containers.map(c => `${escapeHtml(c.name)} · ${c.count.toLocaleString('ru-RU', { maximumFractionDigits: 10 })} ${base}`);
+        const options = labels.map((label, i) => `<option value="${i}" ${source?.containerId === containers[i].id ? 'selected' : ''}>${label}</option>`).join('');
         html += `<select aria-label="Тара iiko для позиции ${index + 1}" onchange="chooseContainer(${index}, this.value)">
           <option value="">${source?.containerId ? 'Вернуть исходное количество' : 'Тара iiko'}</option>${options}</select>`;
+        if (!source) html += `<small class="container-info">${labels.join('<br>')}</small>`;
       }
       if (source) html += `<small>${escapeHtml(source.containerName || 'Фасовка поставщика')} · ${sourceQty} ${escapeHtml(sourceUnit)} × ${source.unitsPerPackage} ${base} = ${item.qty} ${base}</small>`;
       if (item.unit && item.unit !== unit && !isReadOnly) {
@@ -2039,7 +2061,16 @@
       document.getElementById('review-status').textContent = isSending ? 'Отправляем в iiko…'
         : isDirty ? 'Сохраните правки и отметьте сверенные позиции.'
         : `Сверено ${reviewedItems.size} из ${invoiceData.items.length}`;
-      document.getElementById('send-iiko').disabled = !ready || reviewedItems.size !== invoiceData.items.length;
+      const allReviewed = reviewedItems.size === invoiceData.items.length;
+      document.getElementById('review-all').disabled = !ready || allReviewed;
+      document.getElementById('send-iiko').disabled = !ready || !allReviewed;
+    }
+
+    function reviewAll() {
+      if (document.getElementById('invoice-review').hidden || document.getElementById('review-all').disabled) return;
+      invoiceData.items.forEach((_, index) => reviewedItems.add(index));
+      renderReview();
+      haptic('selection');
     }
 
     function setItemReviewed(index, checked) {

@@ -122,8 +122,8 @@ export class InvoiceWorkflow {
     this.repo = deps.repo || new InvoicesRepository();
     this.recognizer = deps.recognizer || new GeminiInvoiceRecognizer();
     this.photosDir = deps.photosDir || path.resolve(path.dirname(config.db.path), 'photos');
-    this.presenter = deps.presenter || new TelegramPresentationAdapter();
     this.iikoSync = new IikoInvoiceSync(deps.iiko || defaultIikoTransport(), this.repo);
+    this.presenter = deps.presenter || new TelegramPresentationAdapter(() => this.iikoSync.productsForDisplay());
 
     this.mutationEngine = new InvoiceMutationEngine({
       repo: this.repo,

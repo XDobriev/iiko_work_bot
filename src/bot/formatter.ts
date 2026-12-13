@@ -1,6 +1,7 @@
 import { InvoiceData, InvoiceItem, HistoricalComparison } from '../types/index.js';
 import { DailyStats } from '../db/invoices.repo.js';
 import { isLocalStandInId } from '../iiko/stand-in-ids.js';
+import type { CatalogProduct } from '../iiko/matcher.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
 import { currentPackageConversion, currentPackageSuggestion, hasAmountConflict, lineSum } from '../workflow/invoice-rules.js';
 
@@ -84,7 +85,8 @@ function formatTableRow(index: number, item: InvoiceItem, itemSum: number): stri
 export function formatInvoiceMessage(
   invoiceId: number,
   data: InvoiceData,
-  comparison: HistoricalComparison
+  comparison: HistoricalComparison,
+  products: readonly CatalogProduct[] = []
 ): string {
   const kitchenItems: Array<{ item: InvoiceItem; index: number }> = [];
   const householdItems: Array<{ item: InvoiceItem; index: number }> = [];
@@ -134,6 +136,26 @@ export function formatInvoiceMessage(
     const unmatchedCount = data.items.length - catalogRows.length;
     if (unmatchedCount) catalogSummary.push(`⚠️ Позиций без привязки: ${unmatchedCount}`);
     lines.push(`<b>Номенклатура iiko</b>\n${catalogSummary.join('\n')}\n`);
+  }
+
+  if (products.length) {
+    const catalog = new Map(products.map(product => [product.id, product]));
+    const options = data.items.flatMap((item, index) => {
+      const id = item.iiko_product_id;
+      if (!id || isLocalStandInId(id) || currentPackageConversion(item, data.supplier)) return [];
+      const product = catalog.get(id);
+      if (!product?.unit || product.isDeleted || !product.containers?.length) return [];
+      const unit = escapeHtml(product.unit);
+      const labels = product.containers.slice(0, 3).map(c =>
+        `${escapeHtml(c.name)} · ${tableQuantity.format(c.count)} ${unit}`);
+      if (product.containers.length > 3) labels.push(`ещё ${product.containers.length - 3}`);
+      return [`№${index + 1} — ${labels.join(' / ')}`];
+    });
+    if (options.length) {
+      const shown = options.slice(0, 5);
+      if (options.length > 5) shown.push(`Ещё позиций с тарой в Mini App — ${options.length - 5}`);
+      lines.push(`<b>Тара iiko на выбор</b>\n${shown.join('\n')}\n<i>Для выбора отправьте «тара» и номер строки.</i>\n`);
+    }
   }
 
   const prices = data.items.flatMap((item, index) => {

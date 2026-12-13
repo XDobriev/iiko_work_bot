@@ -64,11 +64,17 @@ test('one mixed photo yields two drafts, reuses approved sizes and container, ch
   const workflow = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer(source), photosDir });
   const photo = () => workflow.processPhotoInvoice({ photoBuffer: Buffer.from(source.date) });
   const first = await photo();
+  assert.match(first.cardText, /Тара iiko.*№1.*ящ-6 шт · 5,4 л.*упаковка-900 гр · 0,9 л/s);
+  assert.equal(first.data.items[0].qty, 2);
+  assert.equal(first.data.items[0].package_conversion, undefined);
   assert.deepEqual(first.data.items.slice(1, 3).map(i => [i.iiko_product_id, i.unit, i.qty, i.warehouse]),
     [['glove', 'шт', 2, 'household'], ['glove', 'шт', 2, 'household']]);
   const edit = await workflow.editCatalogLine(first.invoiceId, 0, first.version!,
     { containerId: 'small', count: 0.9, unit: 'л', remember: false });
   assert.equal(edit.success, true, edit.message);
+  const card = workflow.getInvoiceCard(first.invoiceId)!.cardText;
+  assert.match(card, /тара iiko «упаковка-900 гр» · 2 шт × 0,9 л = 1,8 л/);
+  assert.doesNotMatch(card, /ящ-6 шт/);
   const sent = await workflow.confirmAndSync(first.invoiceId, repo.getInvoiceVersion(first.invoiceId)!);
   assert.equal(sent.success, true, sent.message);
   assert.deepEqual(iiko.drafts.map(d => [d.data.warehouse, d.lines.reduce((a,l) => a + l.sum, 0)]),
@@ -99,6 +105,28 @@ test('one mixed photo yields two drafts, reuses approved sizes and container, ch
   const other = await photo();
   assert.equal(other.data.items[1].iiko_product_id, undefined);
   assert.equal(other.data.items[0].supplier_price, undefined);
+});
+
+test('cached container hints follow the exact product on the Telegram card without changing the invoice', t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new IikoClient() });
+  const product = { id: 'cream', name: 'Сметана', unit: 'кг',
+    containers: [{ id: 'bucket', name: 'Ведро <А> & Б', count: 2.5 }] };
+  repo.saveIikoReferenceCache('products', [product, { ...product, id: 'other', containers: [] }]);
+  const { invoiceId } = repo.saveInvoice({ date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen',
+    total_written: 760, items: [{ name: 'Сметана', iiko_product_id: product.id, iiko_product_name: product.name,
+      qty: 2, price: 380, sum: 760, unit: 'шт' }] });
+  const before = repo.getInvoiceData(invoiceId)!;
+  const card = workflow.getInvoiceCard(invoiceId)!;
+  assert.match(card.cardText, /Тара iiko.*№1 — Ведро &lt;А&gt; &amp; Б · 2,5 кг/s);
+  assert.deepEqual(repo.getInvoiceData(invoiceId), before);
+  const saved = workflow.saveFromEditor(invoiceId, { version: repo.getInvoiceVersion(invoiceId)!,
+    data: { ...before, items: [{ ...before.items[0], iiko_product_id: 'other' }] } });
+  assert.equal(saved.success, true);
+  assert.doesNotMatch(saved.cardText!, /Ведро/);
+  assert.doesNotMatch(workflow.getInvoiceCard(invoiceId)!.cardText, /Ведро/);
 });
 
 test('only approved photo corrections are offered to Gemini for the next invoice', async t => {

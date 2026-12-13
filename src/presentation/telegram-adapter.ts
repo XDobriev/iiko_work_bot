@@ -1,5 +1,6 @@
 import { InvoiceData, HistoricalComparison } from '../types/index.js';
 import { formatInvoiceMessage } from '../bot/formatter.js';
+import type { CatalogProduct } from '../iiko/matcher.js';
 import { formatEditableInvoice } from '../workflow/edit-commands.js';
 
 export interface InvoicePresentationAdapter {
@@ -17,8 +18,11 @@ const DEFAULT_COMPARISON: HistoricalComparison = {
 };
 
 export class TelegramPresentationAdapter implements InvoicePresentationAdapter {
+  constructor(private readonly productsForDisplay?: () => readonly CatalogProduct[]) {}
+
   formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string {
-    return formatInvoiceMessage(invoiceId, data, comparison || DEFAULT_COMPARISON);
+    const products = data.items.some(item => item.iiko_product_id) ? this.productsForDisplay?.() : undefined;
+    return formatInvoiceMessage(invoiceId, data, comparison || DEFAULT_COMPARISON, products);
   }
 
   formatVoiceCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string {

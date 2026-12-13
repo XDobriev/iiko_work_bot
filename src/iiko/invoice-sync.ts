@@ -116,6 +116,7 @@ export class IikoInvoiceSync {
   private forceRefreshPromise: Promise<IikoReferenceSnapshot> | null = null;
   private lastReferenceIssue?: string;
   private readonly usesPersistentCache: boolean;
+  private lastProducts: CatalogProduct[] = [];
 
   constructor(
     private transport: IikoTransport,
@@ -130,10 +131,16 @@ export class IikoInvoiceSync {
   }
 
   clearCache(): void {
+    this.lastProducts = [];
     this.transport.clearProductsCache?.();
     if (this.usesPersistentCache) {
       this.repo.clearIikoReferenceCache();
     }
+  }
+
+  /** Card rendering must never start a network refresh or change invoice data. */
+  productsForDisplay(): readonly CatalogProduct[] {
+    return this.usesPersistentCache ? this.readCachedList<CatalogProduct>('products')?.data ?? [] : this.lastProducts;
   }
 
   private readCachedList<T>(kind: string): { data: T[]; updatedAt: string } | null {
@@ -362,7 +369,8 @@ export class IikoInvoiceSync {
       return refreshed.products;
     }
     try {
-      return (await this.transport.getProducts(options)).map(compactProduct);
+      this.lastProducts = (await this.transport.getProducts(options)).filter(p => !p.isDeleted).map(compactProduct);
+      return this.lastProducts;
     } catch (err) {
       console.warn('[iiko] Каталог товаров недоступен:', referenceError(err));
       return [];
