@@ -196,6 +196,15 @@ export function getDatabase(customPath?: string): DatabaseSync {
       UNIQUE (chat_id, message_id)
     );
 
+    -- iikoWeb ids of the drafts created for an invoice, needed to read and rewrite them later
+    CREATE TABLE IF NOT EXISTS iiko_documents (
+      invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+      warehouse TEXT NOT NULL,
+      document_id TEXT NOT NULL,
+      number TEXT NOT NULL,
+      PRIMARY KEY (invoice_id, warehouse)
+    );
+
     CREATE TABLE IF NOT EXISTS iiko_send_queue (
       invoice_id INTEGER PRIMARY KEY REFERENCES invoices(id) ON DELETE CASCADE,
       version TEXT NOT NULL,

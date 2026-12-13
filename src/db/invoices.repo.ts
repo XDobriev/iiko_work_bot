@@ -63,6 +63,13 @@ export interface SupplierItemRule extends SupplierItemKey {
 export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean };
 export type ConfirmedSupplierPhoto = { id: number; date: string; source: string; approved: string };
 
+/** A draft the bot created in iiko for one warehouse of an invoice. */
+export interface IikoDocumentRef {
+  warehouse: WarehouseType;
+  number: string;
+  documentId: string;
+}
+
 /** A confirmed invoice waiting for iiko to become reachable. Times are epoch milliseconds. */
 export interface SendQueueEntry {
   invoiceId: number;
@@ -537,26 +544,69 @@ export class InvoicesRepository {
 
   /** Check other cards and acquire the write reservation under the same SQLite lock. */
   reserveUniqueInvoice({ invoice, data }: InvoiceDomainRecord): { token?: string | null; duplicateId?: number } {
+    return this.inTransaction<{ token?: string | null; duplicateId?: number }>(() => {
+      const duplicateId = this.findDuplicateDelivery(invoice.id, data, invoice.restaurant_id);
+      if (duplicateId) return { duplicateId };
+      return { token: this.reserveForIiko(invoice.id, invoice.raw_json) };
+    });
+  }
+
+  /** Another card that already reached iiko with the same supplier, date and supplier number. */
+  findDuplicateDelivery(invoiceId: number, data: InvoiceData, restaurantId?: string): number | undefined {
     const number = data.supplier_invoice_number?.trim();
     const date = normalizeInvoiceDate(data.date);
     const supplier = normalizeIikoName(data.supplier);
+    if (!number || !date || !supplier || supplier === 'не указан') return undefined;
+    const dates = invoiceDateVariants(date);
+    const others = this.db.prepare(`
+      SELECT id, supplier, raw_json FROM invoices
+      WHERE restaurant_id = ? AND id <> ? AND date IN (${dates.map(() => '?').join(',')})
+        AND (status IN ('synced', 'needs_review') OR iiko_kitchen_document IS NOT NULL)
+        AND COALESCE(iiko_document_id, '') NOT LIKE '%MOCK-%'
+    `).all(restaurantId ?? 'beyni', invoiceId, ...dates) as Pick<InvoiceRecord, 'id' | 'supplier' | 'raw_json'>[];
+    return others.find(other => {
+      if (normalizeIikoName(other.supplier || '') !== supplier) return false;
+      const previous = readRawInvoice(other.raw_json)?.supplier_invoice_number;
+      return typeof previous === 'string' && previous.trim() === number;
+    })?.id;
+  }
+
+  /** Stores the edited data of a sent invoice after iiko accepted it. */
+  replaceSyncedData(id: number, expectedRawJson: string | null | undefined, data: InvoiceData, mappings: ProductMappingInput[] = []): boolean {
     return this.inTransaction(() => {
-      if (number && date && supplier && supplier !== 'не указан') {
-        const dates = invoiceDateVariants(date);
-        const others = this.db.prepare(`
-          SELECT id, supplier, raw_json FROM invoices
-          WHERE restaurant_id = ? AND id <> ? AND date IN (${dates.map(() => '?').join(',')})
-            AND (status IN ('synced', 'needs_review') OR iiko_kitchen_document IS NOT NULL)
-            AND COALESCE(iiko_document_id, '') NOT LIKE '%MOCK-%'
-        `).all(invoice.restaurant_id ?? 'beyni', invoice.id, ...dates) as Pick<InvoiceRecord, 'id' | 'supplier' | 'raw_json'>[];
-        for (const other of others) {
-          if (normalizeIikoName(other.supplier || '') !== supplier) continue;
-          const previous = readRawInvoice(other.raw_json)?.supplier_invoice_number;
-          if (typeof previous === 'string' && previous.trim() === number) return { duplicateId: other.id };
-        }
-      }
-      return { token: this.reserveForIiko(invoice.id, invoice.raw_json) };
+      const row = this.db.prepare('SELECT status, raw_json FROM invoices WHERE id = ?')
+        .get(id) as { status: InvoiceStatus; raw_json: string | null } | undefined;
+      if (row?.status !== 'synced' || (row.raw_json ?? null) !== (expectedRawJson ?? null)) return false;
+      if (!this.writeInvoiceData(id, data)) return false;
+      for (const m of mappings) this.saveProductMapping(m.rawName, m.iikoProductName, m.iikoProductId);
+      return true;
     });
+  }
+
+  saveIikoDocument(invoiceId: number, ref: IikoDocumentRef): void {
+    this.db.prepare('INSERT OR REPLACE INTO iiko_documents (invoice_id, warehouse, document_id, number) VALUES (?, ?, ?, ?)')
+      .run(invoiceId, ref.warehouse, ref.documentId, ref.number);
+  }
+
+  getIikoDocuments(invoiceId: number): IikoDocumentRef[] {
+    const rows = this.db.prepare(`
+      SELECT warehouse, number, document_id AS documentId FROM iiko_documents WHERE invoice_id = ? ORDER BY warehouse
+    `).all(invoiceId);
+    return rows.map(row => ({ ...(row as unknown as IikoDocumentRef) }));
+  }
+
+  forgetIikoDocuments(invoiceId: number): void {
+    this.db.prepare('DELETE FROM iiko_documents WHERE invoice_id = ?').run(invoiceId);
+  }
+
+  getSentInvoices(chatId: number, limit: number, offset: number) {
+    const rows = this.db.prepare(`
+      SELECT id, date, supplier, total_calculated, iiko_document_id FROM invoices
+      WHERE telegram_chat_id = ? AND status = 'synced'
+      ORDER BY id DESC
+      LIMIT ? OFFSET ?
+    `).all(chatId, limit, offset);
+    return rows.map(row => ({ ...(row as unknown as Pick<InvoiceRecord, 'id' | 'date' | 'supplier' | 'total_calculated' | 'iiko_document_id'>) }));
   }
 
   /** Reserves the invoice before an external write, including across a process restart. */
@@ -684,14 +734,14 @@ export class InvoicesRepository {
     return this.getInvoice(row.id);
   }
 
-  getRecentInvoicesWithData(limit = 10): Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus }> {
+  getRecentInvoicesWithData(limit = 10): Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus; document?: string }> {
     const rows = this.db.prepare(`
-      SELECT id, date, supplier, total_calculated as total, status
+      SELECT id, date, supplier, total_calculated as total, status, iiko_document_id as document
       FROM invoices
       ORDER BY id DESC
       LIMIT ?
-    `).all(limit) as Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus }>;
-    return rows;
+    `).all(limit) as Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus; document: string | null }>;
+    return rows.map(({ document, ...row }) => ({ ...row, ...(row.status === 'synced' && document ? { document } : {}) }));
   }
 
   updateLocalPhotoPath(id: number, photoPath: string): boolean {

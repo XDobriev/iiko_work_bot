@@ -180,6 +180,7 @@ async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, page?: n
   if (index > 0) keyboard.text('← Назад', `work_page:${index - 1}`);
   keyboard.text('Обновить', `work_page:${index}`);
   if (invoices.length > WORK_PAGE_SIZE) keyboard.text('Дальше →', `work_page:${index + 1}`);
+  keyboard.row().text('Отправленные', 'sent_page:0');
 
   const lines = ['<b>Накладные в работе</b>'];
   if (queuedCount > 0) lines.push(`Файлов в очереди на распознавание — ${queuedCount}.`);
@@ -195,6 +196,38 @@ async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, page?: n
   }
   try {
     await ctx.editMessageText(text, options);
+  } catch (err) {
+    if (!(err instanceof GrammyError && err.description.includes('message is not modified'))) throw err;
+  }
+}
+
+async function showSentInvoices(ctx: Context, workflow: InvoiceWorkflow, page?: number): Promise<void> {
+  if (!ctx.chat) return;
+  const index = page ?? 0;
+  const invoices = workflow.reports.getSentInvoices(ctx.chat.id, WORK_PAGE_SIZE + 1, index * WORK_PAGE_SIZE);
+  const shown = invoices.slice(0, WORK_PAGE_SIZE);
+  const keyboard = new InlineKeyboard();
+  const lines = ['<b>Отправленные в iiko</b>'];
+  for (const [position, invoice] of shown.entries()) {
+    const supplier = invoice.supplier?.replace(/\s+/g, ' ').trim() || 'Поставщик не указан';
+    lines.push(`<b>#${invoice.id}</b> · ${escapeHtml(invoice.date || '')} · ${escapeHtml([...supplier].slice(0, 36).join(''))}\n`
+      + `${invoice.total_calculated.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽ · iiko ${escapeHtml(invoice.iiko_document_id || '—')}`);
+    if (position && position % 4 === 0) keyboard.row();
+    keyboard.text(`#${invoice.id}`, `work_invoice:${invoice.id}`);
+  }
+  if (!shown.length) lines.push(index ? 'На этой странице больше нет накладных.' : 'Отправленных накладных пока нет.');
+  else lines.push('Откройте накладную, чтобы сверить или изменить черновик.');
+  if (index > 0 || invoices.length > WORK_PAGE_SIZE) keyboard.row();
+  if (index > 0) keyboard.text('← Назад', `sent_page:${index - 1}`);
+  if (invoices.length > WORK_PAGE_SIZE) keyboard.text('Дальше →', `sent_page:${index + 1}`);
+
+  const options = { parse_mode: 'HTML' as const, reply_markup: keyboard };
+  if (page === undefined) {
+    await ctx.reply(lines.join('\n\n'), options);
+    return;
+  }
+  try {
+    await ctx.editMessageText(lines.join('\n\n'), options);
   } catch (err) {
     if (!(err instanceof GrammyError && err.description.includes('message is not modified'))) throw err;
   }
@@ -915,6 +948,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     await startNewInvoice(ctx);
   });
   bot.command('work', ctx => showInvoiceWork(ctx, workflow));
+  bot.command('sent', ctx => showSentInvoices(ctx, workflow));
+  bot.callbackQuery(/^sent_page:(\d{1,8})$/, async ctx => {
+    await ctx.answerCallbackQuery();
+    await showSentInvoices(ctx, workflow, Number(ctx.match[1]));
+  });
   bot.callbackQuery('work_open', async ctx => {
     await ctx.answerCallbackQuery();
     await showInvoiceWork(ctx, workflow);
@@ -966,6 +1004,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     await ctx.reply(
       'ℹ️ <b>Справка по возможностям:</b>\n\n' +
       '• <b>В работе:</b> /work покажет очередь и карточки, которые ждут действий в этом чате.\n' +
+      '• <b>Отправленные:</b> /sent покажет накладные в iiko. Черновик можно сверить и изменить в Mini App.\n' +
       '• <b>Фото накладных:</b> отправляйте по одной или пачкой — каждая накладная обрабатывается отдельно.\n' +
       '• <b>Голосовые сообщения:</b> можно надиктовать голосом («Бойня, 10 кг говядины по 600 рублей на кухню»).\n' +
       '• <b>Начать новую накладную:</b> /new завершает текущую правку в этом чате.\n' +

@@ -154,6 +154,7 @@ export interface WebAppServerOptions {
   onInvoiceUpdated?: (invoiceId: number, cardText: string, hasPhoto: boolean) => Promise<void> | void;
   onIikoResult?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['confirmAndSync']>>) => Promise<void> | void;
   downloadInvoicePhoto?: (fileId: string) => Promise<Buffer>;
+  onIikoUpdated?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['updateSentInvoice']>>) => Promise<void> | void;
   botToken?: string;
   requireAuth?: boolean;
   allowedUserIds?: number[];
@@ -180,6 +181,7 @@ export function createWebAppRequestHandler(
     const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = parsedUrl.pathname;
     const invoiceConfirmation = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/confirm$/);
+    const sentDocuments = (req.method === 'GET' || req.method === 'POST') && pathname.match(/^\/api\/invoice\/(\d+)\/iiko$/);
     const allowedIds = options?.allowedUserIds ?? config.telegram.allowedUserIds;
     let operatorId: number | undefined;
 
@@ -209,7 +211,7 @@ export function createWebAppRequestHandler(
       const requireAuth = options?.requireAuth ?? false;
       const initData = extractTelegramInitData(req, parsedUrl);
 
-      if (requireAuth || initData || invoiceConfirmation) {
+      if (requireAuth || initData || invoiceConfirmation || sentDocuments) {
         if (!initData) {
           res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ success: false, message: 'Необходима авторизация Telegram WebApp (отсутствует initData)' }));
@@ -295,6 +297,46 @@ export function createWebAppRequestHandler(
         console.warn('[WebApp] Не удалось показать результат отправки в Telegram:', err);
       }
       sendJson(res, result.success || result.alreadySynced ? 200 : result.queued ? 202 : 409, result);
+      return;
+    }
+
+    // Sent invoices: read the documents from iiko (GET) or rewrite the drafts (POST)
+    if (sentDocuments) {
+      const invoiceId = Number(sentDocuments[1]);
+      const domain = workflow.getInvoiceCard(invoiceId)?.domain;
+      if (!domain) {
+        sendJson(res, 404, { success: false, message: 'Накладная не найдена' });
+        return;
+      }
+      if (!operatorId || (!allowedIds.length && operatorId !== domain.invoice.telegram_user_id
+        && operatorId !== domain.invoice.telegram_chat_id)) {
+        sendJson(res, 403, { success: false, message: 'Откройте накладную из своего Telegram-чата с ботом' });
+        return;
+      }
+      if (req.method === 'GET') {
+        const check = await workflow.checkSentInvoice(invoiceId);
+        sendJson(res, check.success ? 200 : 409, check);
+        return;
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(await readRequestBody(req));
+      } catch (err) {
+        if (!(err instanceof RequestBodyTooLarge) && !(err instanceof SyntaxError)) throw err;
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400,
+          { success: false, message: 'Не удалось прочитать данные накладной' });
+        return;
+      }
+      const result = await workflow.updateSentInvoice(invoiceId, payload);
+      if (result.success) {
+        try {
+          await options?.onIikoUpdated?.(invoiceId, result);
+        } catch (err) {
+          console.warn('[WebApp] Не удалось сообщить об изменении в Telegram:', err);
+        }
+      }
+      sendJson(res, result.success ? 200 : 409, result);
       return;
     }
 

@@ -17,10 +17,11 @@ import {
 } from '../types/index.js';
 import { InvoiceMutationEngine } from './mutation-engine.js';
 import { SendQueue } from './send-queue.js';
+import { SentCheckResult, SentInvoices, SentUpdateResult } from '../iiko/sent-invoices.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
 import { HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
-import { currentPackageConversion, lineSum, roundMoney } from './invoice-rules.js';
+import { currentPackageConversion, lineSum, normalizeInvoiceData, roundMoney } from './invoice-rules.js';
 import { normalizeInvoiceDate } from './invoice-date.js';
 import { applySupplierPrice, approvedGloves, collectSupplierObservations, isSizedGlove, learnedSupplierRule } from './supplier-learning.js';
 import {
@@ -28,7 +29,7 @@ import {
   TelegramPresentationAdapter
 } from '../presentation/telegram-adapter.js';
 
-export type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult, SyncInvoiceResult };
+export type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult, SyncInvoiceResult, SentCheckResult, SentUpdateResult };
 
 export interface InvoiceWorkflowDeps {
   repo?: InvoicesRepository;
@@ -104,7 +105,7 @@ export type EditorSaveResult =
 /** Read-only reporting the bot shows (/stats, /export, model usage). */
 export type InvoiceReports = Pick<
   InvoicesRepository,
-  'getDailyStats' | 'getRecentInvoices' | 'getInvoiceWorkList' | 'exportCsv' | 'getModelStats'
+  'getDailyStats' | 'getRecentInvoices' | 'getInvoiceWorkList' | 'getSentInvoices' | 'exportCsv' | 'getModelStats'
 >;
 
 /**
@@ -120,6 +121,7 @@ export class InvoiceWorkflow {
   private recognizer: InvoiceRecognizer;
   private iikoSync: IikoInvoiceSync;
   readonly sendQueue: SendQueue;
+  private sentInvoices: SentInvoices;
   private mutationEngine: InvoiceMutationEngine;
   private presenter: InvoicePresentationAdapter;
   private photosDir: string;
@@ -128,7 +130,9 @@ export class InvoiceWorkflow {
     this.repo = deps.repo || new InvoicesRepository();
     this.recognizer = deps.recognizer || new GeminiInvoiceRecognizer();
     this.photosDir = deps.photosDir || path.resolve(path.dirname(config.db.path), 'photos');
-    this.iikoSync = new IikoInvoiceSync(deps.iiko || defaultIikoTransport(), this.repo);
+    const iiko = deps.iiko || defaultIikoTransport();
+    this.iikoSync = new IikoInvoiceSync(iiko, this.repo);
+    this.sentInvoices = new SentInvoices(this.repo, iiko, this.iikoSync);
     this.sendQueue = new SendQueue(
       this.repo,
       (id, version) => this.iikoSync.sync(id, version),
@@ -601,19 +605,9 @@ export class InvoiceWorkflow {
    * mappings are sent, every line's chosen iiko product is remembered.
    */
   saveFromEditor(invoiceId: number, payload: unknown): EditorSaveResult {
-    const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
-    const parsed = InvoiceDataSchema.safeParse(body.data ?? body);
-    if (!parsed.success) {
-      return { success: false, message: 'Ошибка валидации полей накладной', errors: parsed.error.format() };
-    }
-
-    const mappings: ProductMappingInput[] = Array.isArray(body.mappings)
-      ? body.mappings
-          .filter((m: any) => m && m.rawName && m.iikoProductName)
-          .map((m: any) => ({ rawName: String(m.rawName), iikoProductName: String(m.iikoProductName), iikoProductId: m.iikoProductId ? String(m.iikoProductId) : undefined }))
-      : parsed.data.items
-          .filter(it => it.name && it.iiko_product_name && !it.iiko_mapping_scope)
-          .map(it => ({ rawName: it.name, iikoProductName: it.iiko_product_name!, iikoProductId: it.iiko_product_id }));
+    const read = this.readEditorPayload(payload);
+    if ('errors' in read) return { success: false, message: 'Ошибка валидации полей накладной', errors: read.errors };
+    const { body, parsed, mappings } = read;
 
     // Version check and write run synchronously (no await in between), so nothing can slip in.
     const current = this.repo.getInvoice(invoiceId);
@@ -641,6 +635,41 @@ export class InvoiceWorkflow {
       data: householdOnly && res.data ? this.householdEditorData(res.data) : res.data,
       version: 'version' in res && typeof res.version === 'string' ? res.version : this.repo.getInvoiceVersion(invoiceId) || ''
     };
+  }
+
+  /** Parses what the Mini App sends: `{ data, mappings? }` or bare InvoiceData. */
+  private readEditorPayload(payload: unknown) {
+    const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+    const parsed = InvoiceDataSchema.safeParse(body.data ?? body);
+    if (!parsed.success) return { errors: parsed.error.format() };
+    const mappings: ProductMappingInput[] = Array.isArray(body.mappings)
+      ? body.mappings
+          .filter((m: any) => m && m.rawName && m.iikoProductName)
+          .map((m: any) => ({ rawName: String(m.rawName), iikoProductName: String(m.iikoProductName), iikoProductId: m.iikoProductId ? String(m.iikoProductId) : undefined }))
+      : parsed.data.items
+          .filter(it => it.name && it.iiko_product_name && !it.iiko_mapping_scope)
+          .map(it => ({ rawName: it.name, iikoProductName: it.iiko_product_name!, iikoProductId: it.iiko_product_id }));
+    return { body, parsed, mappings };
+  }
+
+  // --- Sent invoices -----------------------------------------------------------
+
+  checkSentInvoice(invoiceId: number): Promise<SentCheckResult> {
+    return this.sentInvoices.check(invoiceId);
+  }
+
+  /** Rewrites the drafts of a sent invoice with `{ version, iikoVersion, data, mappings? }`. */
+  async updateSentInvoice(invoiceId: number, payload: unknown): Promise<SentUpdateResult> {
+    const read = this.readEditorPayload(payload);
+    if ('errors' in read) return { success: false, message: 'Ошибка валидации полей накладной' };
+    const { body, parsed, mappings } = read;
+    const current = this.repo.getInvoice(invoiceId);
+    if (!current) return { success: false, message: 'Накладная не найдена в базе' };
+    if (typeof body.version !== 'string' || typeof body.iikoVersion !== 'string') {
+      return { success: false, stale: true, message: 'Сначала проверьте документ в iiko.' };
+    }
+    return this.sentInvoices.update(invoiceId, normalizeInvoiceData(parsed.data, current.data),
+      { version: body.version, iikoVersion: body.iikoVersion }, mappings);
   }
 
   async editorReferences(

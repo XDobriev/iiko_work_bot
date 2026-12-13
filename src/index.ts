@@ -1,7 +1,7 @@
 import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
-import { downloadTelegramFile, showMiniAppIikoResult, showSendQueueEvent } from './bot/invoice-card.js';
+import { downloadTelegramFile, showMiniAppIikoResult, showSendQueueEvent, showSentUpdate } from './bot/invoice-card.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -119,6 +119,7 @@ async function main() {
         allowedUserIds: config.telegram.allowedUserIds,
         downloadInvoicePhoto: fileId => downloadTelegramFile(bot.api, fileId, 'фото'),
         onIikoResult: (invoiceId, result) => showMiniAppIikoResult(bot, workflow, invoiceId, result),
+        onIikoUpdated: (invoiceId, result) => showSentUpdate(bot, workflow, invoiceId, result),
         onInvoiceUpdated: async (invoiceId) => {
           await updateTelegramInvoiceCard(bot, workflow, invoiceId);
         }
@@ -158,6 +159,7 @@ async function main() {
       try {
         await bot.api.setMyCommands([
           { command: 'work', description: 'Накладные в работе' },
+          { command: 'sent', description: 'Отправленные в iiko' },
           { command: 'new', description: 'Начать новую накладную' },
           { command: 'webapp', description: '📱 Сенсорный редактор (Mini App)' },
           { command: 'today', description: '📊 Сводка за сегодня' },

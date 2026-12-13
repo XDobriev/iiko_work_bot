@@ -1,7 +1,7 @@
 import { Api, Bot, InlineKeyboard } from 'grammy';
 import { config } from '../config.js';
 import { invoiceVersion } from '../db/invoices.repo.js';
-import type { InvoiceWorkflow, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
+import type { InvoiceWorkflow, SentUpdateResult, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
 import type { SendQueueEvent } from '../workflow/send-queue.js';
 import { escapeHtml, clampTelegramHtml } from './formatter.js';
 
@@ -192,6 +192,21 @@ export async function updateTelegramInvoiceCard(
     console.warn(`[Bot] Не удалось обновить сообщение ${messageId} в чате ${chatId}:`, err);
     return false;
   }
+}
+
+/** Tells the chat that drafts of a sent invoice were rewritten from the Mini App. */
+export async function showSentUpdate(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, invoiceId: number, result: SentUpdateResult
+): Promise<void> {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (!invoice?.telegram_chat_id) return;
+  const total = (result.total ?? 0).toLocaleString('ru-RU', { maximumFractionDigits: 2 });
+  await bot.api.sendMessage(invoice.telegram_chat_id,
+    `✏️ <b>Накладная #${invoiceId} изменена в iiko.</b>\nЧерновик: <code>${escapeHtml((result.numbers || []).join(', '))}</code>\nПозиций: ${result.lineCount ?? 0} на ${total} ₽`, {
+      parse_mode: 'HTML',
+      ...(invoice.card_message_id
+        ? { reply_parameters: { message_id: invoice.card_message_id, allow_sending_without_reply: true } } : {})
+    });
 }
 
 /** Tells the chat what the send queue did: the card is updated and a new message raises a notification. */

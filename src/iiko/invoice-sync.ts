@@ -136,6 +136,40 @@ export class IikoInvoiceSync {
     return this.inFlight.has(invoiceId);
   }
 
+  /** Runs other work on an invoice under the same lock and queue as a send; undefined when it is busy. */
+  async exclusive<T>(invoiceId: number, work: () => Promise<T>): Promise<T | undefined> {
+    if (this.inFlight.has(invoiceId)) return undefined;
+    this.inFlight.add(invoiceId);
+    try {
+      return await this.serialized(() => {
+        this.hydrateClientFromCache();
+        return work();
+      });
+    } finally {
+      this.inFlight.delete(invoiceId);
+    }
+  }
+
+  /** The drafts a send of this data would create. Safe to call inside `exclusive`: it never queues. */
+  async planDrafts(data: InvoiceData): Promise<{ drafts: SyncPlan['drafts'] } | { message: string }> {
+    const cached = this.usesPersistentCache ? this.readCachedList<CatalogProduct>('products') : null;
+    const products = cached?.data.length ? cached.data : (await this.transport.getProducts()).map(compactProduct);
+    const planned = this.plan(data, products, false);
+    return 'blocked' in planned
+      ? { message: planned.blocked.message || 'Проверьте позиции накладной.' }
+      : { drafts: planned.drafts };
+  }
+
+  /** Remembers the id of a created draft so it can be read and edited later. */
+  private rememberDocument(invoiceId: number, warehouse: WarehouseType, result: IikoDraftResult): void {
+    if (!result.documentId || !result.documentNumber) return;
+    try {
+      this.repo.saveIikoDocument(invoiceId, { warehouse, documentId: result.documentId, number: result.documentNumber });
+    } catch (err) {
+      console.warn('[iiko] Не удалось запомнить документ накладной:', err);
+    }
+  }
+
   clearCache(): void {
     this.lastProducts = [];
     this.transport.clearProductsCache?.();
@@ -555,6 +589,7 @@ export class IikoInvoiceSync {
       if (!res.success) {
         return this.firstDraftFailed(invoiceId, attemptToken, res, warnings);
       }
+      this.rememberDocument(invoiceId, drafts[0].warehouse, res);
       this.repo.updateInvoiceStatus(invoiceId, 'synced', res.documentNumber);
       return {
         success: true,
@@ -575,6 +610,7 @@ export class IikoInvoiceSync {
           ...kitchen, message: `Ошибка отправки накладной «Кухня» в iiko: ${kitchen.message || 'Неизвестная ошибка'}`
         }, warnings);
       }
+      this.rememberDocument(invoiceId, 'kitchen', kitchen);
       kitchenNumber = kitchen.documentNumber || kitchen.documentId || '—';
       if (!this.repo.recordIikoKitchenDraft(invoiceId, attemptToken, kitchenNumber)) {
         return { success: false, message: 'Статус отправки изменился. Откройте актуальную карточку и проверьте черновик кухни.' };
@@ -608,6 +644,7 @@ export class IikoInvoiceSync {
       };
     }
 
+    this.rememberDocument(invoiceId, 'household', household);
     const householdNumber = household.documentNumber || household.documentId;
     const label = formatSplitDocumentLabel(kitchenNumber, householdNumber);
     this.repo.updateInvoiceStatus(invoiceId, 'synced', label);
