@@ -10,7 +10,7 @@ import {
   convertMetricAmount,
   metricUnitFactor
 } from './matcher.js';
-import { IikoClient, IikoStaticMeta, IikoSupplier } from './client.js';
+import { IikoClient, IikoStaticMeta, IikoSupplier, isRetryableIikoError } from './client.js';
 import { IikoDraft, IikoDraftLine, IikoDraftResult, IikoTransport } from './transport.js';
 import { isLocalStandInId } from './stand-in-ids.js';
 
@@ -46,6 +46,10 @@ export interface SyncInvoiceResult {
   isSplit?: boolean;
   /** Kitchen succeeded and the household draft still needs to finish. */
   partial?: boolean;
+  /** Nothing was written for the unsent part and a later attempt may succeed. */
+  retryable?: boolean;
+  /** Set by the workflow: the invoice now waits in the send queue. */
+  queued?: boolean;
   unmatched?: string[];
   unitWarnings?: string[];
   message?: string;
@@ -82,6 +86,8 @@ export interface IikoReferenceSnapshot {
   fromCache: boolean;
   refreshFailed?: boolean;
   refreshIssue?: string;
+  /** The product catalog could not be read, but a later attempt may succeed. */
+  retryable?: boolean;
 }
 
 export interface IikoInvoiceSyncOptions {
@@ -222,6 +228,7 @@ export class IikoInvoiceSync {
     let refreshFailed = false;
     let issue: string | undefined;
     let productsUnreachable = false;
+    let productsRetryable = false;
     const shouldFetchProducts = refreshProducts && (
       forceRefresh ||
       !this.usesPersistentCache ||
@@ -257,6 +264,7 @@ export class IikoInvoiceSync {
       } catch (err) {
         refreshFailed = true;
         productsUnreachable = true;
+        productsRetryable = isRetryableIikoError(err);
         const code = (err as { cause?: { code?: string } })?.cause?.code;
         issue = err instanceof Error && /авторизаци/i.test(err.message) ? 'iiko отклонил вход'
           : err instanceof Error && err.name === 'TimeoutError' ? 'iiko не ответил вовремя'
@@ -296,7 +304,10 @@ export class IikoInvoiceSync {
 
     const updatedAt = [productsUpdatedAt, suppliersUpdatedAt].filter(Boolean).sort()[0];
     this.lastReferenceIssue = issue;
-    return { products, suppliers, updatedAt, fromCache: false, refreshFailed, ...(issue ? { refreshIssue: issue } : {}) };
+    return {
+      products, suppliers, updatedAt, fromCache: false, refreshFailed,
+      ...(issue ? { refreshIssue: issue } : {}), ...(productsRetryable ? { retryable: true } : {})
+    };
   }
 
   private refreshReferences(forceRefresh: boolean): Promise<IikoReferenceSnapshot> {
@@ -504,12 +515,14 @@ export class IikoInvoiceSync {
       } catch (err: unknown) {
         return {
           success: false,
+          ...(isRetryableIikoError(err) ? { retryable: true } : {}),
           message: `Номенклатура iiko недоступна (${IikoClient.userMessage(err)}). Накладная не отправлена, повторите позже.`
         };
       }
     }
     let planned = this.plan(domain.data, products, Boolean(savedKitchen));
     // If an item didn't match against an older SQLite snapshot, refresh products differentially (already inside serialized()).
+    let refreshRetryable = false;
     if ('blocked' in planned && planned.blocked.unmatched?.length && productsFromPersistentCache && cachedProductsAgeMs >= SYNC_STALE_RETRY_MS) {
       const refreshed = await this.refreshReferencesLocked({
         forceRefresh: true,
@@ -517,11 +530,12 @@ export class IikoInvoiceSync {
         refreshSuppliers: false,
         allowDifferentialUnits: true
       });
+      refreshRetryable = Boolean(refreshed.retryable);
       if (refreshed.products.length > 0) {
         planned = this.plan(domain.data, refreshed.products, Boolean(savedKitchen));
       }
     }
-    if ('blocked' in planned) return planned.blocked;
+    if ('blocked' in planned) return refreshRetryable ? { ...planned.blocked, retryable: true } : planned.blocked;
     // Schedule a background SWR refresh after sync finishes if the cached catalog was stale.
     if (productsFromPersistentCache && cachedProductsAgeMs >= PERSISTENT_FRESH_TTL_MS) {
       void this.refreshReferences(false).catch(() => {});
@@ -584,6 +598,7 @@ export class IikoInvoiceSync {
         success: false,
         partial: true,
         requiresReview: household.requiresReview,
+        ...(household.retryable && !household.requiresReview ? { retryable: true } : {}),
         reviewToken: household.requiresReview ? attemptToken : undefined,
         documentNumber: kitchenNumber,
         documentNumbers: { kitchen: kitchenNumber, household: household.documentNumber },
@@ -630,6 +645,7 @@ export class IikoInvoiceSync {
     return {
       success: false,
       requiresReview: draft.requiresReview,
+      ...(draft.retryable && !draft.requiresReview ? { retryable: true } : {}),
       reviewToken: draft.requiresReview ? attemptToken : undefined,
       documentNumber: draft.documentNumber,
       unitWarnings,

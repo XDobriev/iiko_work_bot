@@ -29,6 +29,8 @@ export interface IikoDraftResult {
   requiresReview?: boolean;
   unitWarnings?: string[];
   message?: string;
+  /** Nothing was written to iiko and a later attempt may succeed. */
+  retryable?: boolean;
 }
 
 export interface IikoGetProductsOptions {
@@ -51,8 +53,9 @@ export interface InMemoryIikoTransportOptions {
   products?: CatalogProduct[];
   /** Demo mode: running without iiko credentials, drafts are only recorded locally. */
   demo?: boolean;
-  /** Return a message to make that draft fail (e.g. to simulate a household failure). */
-  failDraft?: (draft: IikoDraft, index: number) => string | undefined;
+  /** Return a message or a failure to make that draft fail (e.g. to simulate a household failure). */
+  failDraft?: (draft: IikoDraft, index: number) =>
+    string | { message: string; retryable?: boolean; requiresReview?: boolean } | undefined;
   /** Awaited before each draft is recorded — lets tests hold a sync in flight. */
   beforeDraft?: (draft: IikoDraft) => Promise<void> | void;
 }
@@ -78,7 +81,7 @@ export class InMemoryIikoTransport implements IikoTransport {
     const index = this.drafts.length;
     await this.options.beforeDraft?.(draft);
     const failure = this.options.failDraft?.(draft, index);
-    if (failure) return { success: false, message: failure };
+    if (failure) return { success: false, ...(typeof failure === 'string' ? { message: failure } : failure) };
 
     this.drafts.push(draft);
     const prefix = this.options.demo ? 'MOCK' : 'DOC';

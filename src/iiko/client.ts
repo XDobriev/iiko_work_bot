@@ -84,6 +84,12 @@ class IikoResponseError extends Error {
   }
 }
 
+/** A read or login failure that a later attempt can fix. Never apply once a document create has started. */
+export function isRetryableIikoError(err: unknown): boolean {
+  if (err instanceof IikoResponseError) return !err.rejected;
+  return isTransientNetworkError(err) || (err instanceof Error && err.name === 'TimeoutError');
+}
+
 function networkStage(path: string): string {
   if (path === '/api/auth/login') return 'вход в iiko';
   if (path === '/api/documents/product/ids') return 'проверка товаров и тары';
@@ -194,7 +200,8 @@ export class IikoClient implements IikoTransport {
 
       const bodyText = await res.text();
       if (!res.ok) {
-        throw new Error(`Ошибка авторизации iiko (${res.status}): ${bodyText.slice(0, 300)}`);
+        const rejected = res.status >= 400 && res.status < 500 && res.status !== 408;
+        throw new IikoResponseError(`Ошибка авторизации iiko (${res.status}): ${bodyText.slice(0, 300)}`, rejected);
       }
 
       const cookies = res.headers
@@ -764,7 +771,8 @@ export class IikoClient implements IikoTransport {
           message: `${message}. iiko мог создать черновик. Проверьте раздел «Документы» в iikoWeb перед повторной отправкой.`
         };
       }
-      return { success: false, message };
+      const retryable = !createStarted && isRetryableIikoError(err);
+      return { success: false, message, ...(retryable ? { retryable } : {}) };
     }
   }
 }
