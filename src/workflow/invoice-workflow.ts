@@ -16,6 +16,7 @@ import {
   InvoiceStatus
 } from '../types/index.js';
 import { InvoiceMutationEngine } from './mutation-engine.js';
+import { SendQueue } from './send-queue.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
 import { HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
@@ -36,6 +37,8 @@ export interface InvoiceWorkflowDeps {
   iiko?: IikoTransport;
   presenter?: InvoicePresentationAdapter;
   photosDir?: string;
+  /** Clock of the send queue, epoch milliseconds. */
+  now?: () => number;
 }
 
 export interface ProcessInvoiceResult {
@@ -86,6 +89,8 @@ export interface EditorInvoice {
   hasPhoto: boolean;
   /** Send back on save: a save based on an outdated version is refused. */
   version: string;
+  /** Confirmed and waiting for iiko to become reachable. */
+  queued?: true;
 }
 
 export interface EditorView extends EditorInvoice, EditorReferences {
@@ -114,6 +119,7 @@ export class InvoiceWorkflow {
   private repo: InvoicesRepository;
   private recognizer: InvoiceRecognizer;
   private iikoSync: IikoInvoiceSync;
+  readonly sendQueue: SendQueue;
   private mutationEngine: InvoiceMutationEngine;
   private presenter: InvoicePresentationAdapter;
   private photosDir: string;
@@ -123,6 +129,12 @@ export class InvoiceWorkflow {
     this.recognizer = deps.recognizer || new GeminiInvoiceRecognizer();
     this.photosDir = deps.photosDir || path.resolve(path.dirname(config.db.path), 'photos');
     this.iikoSync = new IikoInvoiceSync(deps.iiko || defaultIikoTransport(), this.repo);
+    this.sendQueue = new SendQueue(
+      this.repo,
+      (id, version) => this.iikoSync.sync(id, version),
+      id => this.iikoSync.isInFlight(id),
+      deps.now
+    );
     this.presenter = deps.presenter || new TelegramPresentationAdapter(() => this.iikoSync.productsForDisplay());
 
     this.mutationEngine = new InvoiceMutationEngine({
@@ -672,7 +684,8 @@ export class InvoiceWorkflow {
       recentInvoices: this.repo.getRecentInvoicesWithData(15),
       householdRoots: HOUSEHOLD_KEYWORD_ROOTS,
       hasPhoto: this.hasPhoto(domain),
-      version: invoiceVersion(domain.invoice.raw_json)
+      version: invoiceVersion(domain.invoice.raw_json),
+      ...(this.sendQueue.has(id) ? { queued: true as const } : {})
     };
   }
 
@@ -704,8 +717,18 @@ export class InvoiceWorkflow {
 
   // --- iiko ------------------------------------------------------------------
 
-  confirmAndSync(invoiceId: number, version?: string): Promise<SyncInvoiceResult> {
-    return this.iikoSync.sync(invoiceId, version);
+  async confirmAndSync(invoiceId: number, version?: string): Promise<SyncInvoiceResult> {
+    const result = await this.iikoSync.sync(invoiceId, version);
+    if (result.inProgress) return result;
+    if (!result.retryable) {
+      // A press on an outdated card says nothing about the queued version.
+      if (!result.stale) this.repo.removeQueuedSend(invoiceId);
+      return result;
+    }
+    const domain = this.repo.getInvoice(invoiceId);
+    if (!domain) return result;
+    this.sendQueue.add(invoiceId, invoiceVersion(domain.invoice.raw_json));
+    return { ...result, queued: true };
   }
 
   allowIikoRetry(invoiceId: number, token: string): boolean {
