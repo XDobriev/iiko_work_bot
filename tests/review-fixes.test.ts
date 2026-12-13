@@ -29,16 +29,14 @@ test('createInvoiceKeyboard: no empty rows when url is empty and canUndo is fals
     assert.ok(rows[i].length > 0, `Row ${i} must not be empty array []`);
   }
 
-  // Row 1: confirm, reject (2 buttons)
-  // Row 2: edit, toggle_wh, view_photo (3 buttons)
-  // No row 3 because url is empty and canUndo is false
-  assert.strictEqual(rows.length, 2, 'Should only have 2 rows when url is empty and canUndo=false');
+  // confirm / edit, toggle_wh, view_photo / reject; no undo row
+  assert.strictEqual(rows.length, 3, 'Should only have 3 rows when url is empty and canUndo=false');
 });
 
-test('createInvoiceKeyboard: adds row 3 when canUndo is true or url is present', () => {
+test('createInvoiceKeyboard: adds the undo row and keeps chat editing next to the editor button', () => {
   const kbWithUndo = createInvoiceKeyboard(102, true, '', true);
-  assert.strictEqual(kbWithUndo.inline_keyboard.length, 3);
-  const lastRow = kbWithUndo.inline_keyboard[2];
+  assert.strictEqual(kbWithUndo.inline_keyboard.length, 4);
+  const lastRow = kbWithUndo.inline_keyboard[3];
   assert.ok(lastRow.some(btn => btn.text.includes('Отменить')));
 
   const kbWithUrl = createInvoiceKeyboard(103, true, 'https://example.com', false);

@@ -4,7 +4,8 @@ import type { CatalogProduct } from '../iiko/matcher.js';
 import { formatEditableInvoice } from '../workflow/edit-commands.js';
 
 export interface InvoicePresentationAdapter {
-  formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string;
+  /** `sent`: the invoice is already in iiko, so there is nothing left to warn about. */
+  formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison, options?: { sent?: boolean }): string;
   formatVoiceCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string;
   formatEditable(data: InvoiceData): string;
 }
@@ -20,9 +21,9 @@ const DEFAULT_COMPARISON: HistoricalComparison = {
 export class TelegramPresentationAdapter implements InvoicePresentationAdapter {
   constructor(private readonly productsForDisplay?: () => readonly CatalogProduct[]) {}
 
-  formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string {
+  formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison, options?: { sent?: boolean }): string {
     const products = data.items.some(item => item.iiko_product_id) ? this.productsForDisplay?.() : undefined;
-    return formatInvoiceMessage(invoiceId, data, comparison || DEFAULT_COMPARISON, products);
+    return formatInvoiceMessage(invoiceId, data, comparison || DEFAULT_COMPARISON, products, options);
   }
 
   formatVoiceCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string {

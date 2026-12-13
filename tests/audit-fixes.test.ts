@@ -481,7 +481,7 @@ test('P2.3: formatInvoiceMessage compacts huge invoices with 80 items within 409
   const formattedCard = formatInvoiceMessage(999, hugeInvoice, comparison);
 
   assert.ok(formattedCard.length <= 4096, `Expected length <= 4096, got ${formattedCard.length}`);
-  assert.ok(formattedCard.includes('ОБЩИЙ ИТОГ:'));
+  assert.match(formattedCard, /и ещё \d+ поз\./);
   assert.ok(formattedCard.includes('Накладная #999'));
 });
 

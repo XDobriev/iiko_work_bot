@@ -133,17 +133,15 @@ test('formatInvoiceMessage groups mixed invoices into Kitchen and Household bloc
   const card = formatInvoiceMessage(105, data, comparison);
 
   // Checks header indicates mixed warehouse
-  assert.match(card, /Склад:.*Кухня.*Хоз склад/i);
+  assert.match(card, /Склад Кухня \+ 🏠 Хоз склад/);
 
   // Checks both blocks are present with subtotals
-  assert.match(card, /🍽 Склад Кухня \(продукты\):/);
-  assert.match(card, /Подытог Кухня:\s*7000/);
+  assert.match(card, /<b>Склад Кухня<\/b> · 7\s000 ₽/);
 
-  assert.match(card, /🏠 Хоз склад \(хозтовары\):/);
-  assert.match(card, /Подытог Хоз склад:\s*1200/);
+  assert.match(card, /<b>Хоз склад<\/b> · 1\s200 ₽/);
 
   // Checks overall total
-  assert.match(card, /ОБЩИЙ ИТОГ:\s*8200/);
+  assert.match(card, /<b>8\s200 ₽<\/b>/);
 });
 
 test('classifyItemWarehouse honors explicit warehouse overrides', () => {

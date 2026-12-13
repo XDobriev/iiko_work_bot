@@ -47,10 +47,7 @@ export function createInvoiceKeyboard(
   chatId?: number
 ): InlineKeyboard {
   const confirmData = version ? `confirm:${invoiceId}:${version}` : `confirm:${invoiceId}`;
-  const kb = new InlineKeyboard()
-    .text('✅ Сверено · Создать в iiko', confirmData)
-    .text('❌ Отклонить', `reject:${invoiceId}`)
-    .row();
+  const kb = new InlineKeyboard().text('✅ Сверено · Создать в iiko', confirmData).row();
 
   const link = webAppLink(invoiceId, webAppUrl);
   const hasEditor = addEditorButton(kb, invoiceId, 'Сверить и исправить', link, chatId);
@@ -63,12 +60,11 @@ export function createInvoiceKeyboard(
     kb.text('🖼 Фото', `view_photo:${invoiceId}`);
   }
 
-  // Row 3: quick actions (voice/text assistant & undo)
-  if (hasEditor || canUndo) {
-    const row3 = kb.row();
-    if (hasEditor) row3.text('✏️ Правка в чате', `edit:${invoiceId}`);
-    if (canUndo) row3.text('↩️ Отменить правку', `undo:${invoiceId}`);
-  }
+  // Rejecting stays away from the send button, so it is not tapped by mistake.
+  kb.row();
+  if (hasEditor) kb.text('✏️ Правка в чате', `edit:${invoiceId}`);
+  kb.text('❌ Отклонить', `reject:${invoiceId}`);
+  if (canUndo) kb.row().text('↩️ Отменить правку', `undo:${invoiceId}`);
 
   return kb;
 }

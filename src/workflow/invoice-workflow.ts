@@ -803,7 +803,7 @@ export class InvoiceWorkflow {
     return {
       domain,
       comparison,
-      cardText: this.presenter.formatCard(invoiceId, domain.data, comparison),
+      cardText: this.presenter.formatCard(invoiceId, domain.data, comparison, { sent: domain.invoice.status === 'synced' }),
       editableText: this.presenter.formatEditable(domain.data),
       hasPhoto: this.hasPhoto(domain)
     };

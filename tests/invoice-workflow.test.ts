@@ -64,7 +64,7 @@ test('one mixed photo yields two drafts, reuses approved sizes and container, ch
   const workflow = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer(source), photosDir });
   const photo = () => workflow.processPhotoInvoice({ photoBuffer: Buffer.from(source.date) });
   const first = await photo();
-  assert.match(first.cardText, /Тара iiko.*№1.*ящ-6 шт · 5,4 л.*упаковка-900 гр · 0,9 л/s);
+  assert.match(first.cardText, /№1: в iiko учёт в л.*Тара: ящ-6 шт · 5,4 л.*упаковка-900 гр · 0,9 л/s);
   assert.equal(first.data.items[0].qty, 2);
   assert.equal(first.data.items[0].package_conversion, undefined);
   assert.deepEqual(first.data.items.slice(1, 3).map(i => [i.iiko_product_id, i.unit, i.qty, i.warehouse]),
@@ -120,7 +120,7 @@ test('cached container hints follow the exact product on the Telegram card witho
       qty: 2, price: 380, sum: 760, unit: 'шт' }] });
   const before = repo.getInvoiceData(invoiceId)!;
   const card = workflow.getInvoiceCard(invoiceId)!;
-  assert.match(card.cardText, /Тара iiko.*№1 — Ведро &lt;А&gt; &amp; Б · 2,5 кг/s);
+  assert.match(card.cardText, /№1: в iiko учёт в кг.*Тара: Ведро &lt;А&gt; &amp; Б · 2,5 кг/s);
   assert.deepEqual(repo.getInvoiceData(invoiceId), before);
   const saved = workflow.saveFromEditor(invoiceId, { version: repo.getInvoiceVersion(invoiceId)!,
     data: { ...before, items: [{ ...before.items[0], iiko_product_id: 'other' }] } });
@@ -202,8 +202,8 @@ test('printed chicken breast line keeps its source text and displays the actual 
   assert.equal(result.data.items[0].name, name);
   assert.equal(result.data.items[0].unit, 'шт');
   assert.equal(result.data.items[0].iiko_product_id, 'chicken-fillet');
-  assert.match(result.cardText, /Номенклатура iiko<\/b>\n№1 — \|Т\| Куриное филе/);
-  assert.match(workflow.getInvoiceCard(result.invoiceId)?.cardText || '', /№1 — \|Т\| Куриное филе/);
+  assert.match(result.cardText, /↳ iiko: Куриное филе/);
+  assert.match(workflow.getInvoiceCard(result.invoiceId)?.cardText || '', /↳ iiko: Куриное филе/);
 
   const analysis = await workflow.matchItem(name, 'шт');
   assert.equal(analysis.match?.unitMismatch, true);

@@ -37,7 +37,7 @@ test('createInvoiceKeyboard strictly enforces HTTPS for Telegram web_app button'
 
   // 3. Empty url falls back cleanly
   const kbEmpty = createInvoiceKeyboard(42, true, '', false);
-  assert.strictEqual(kbEmpty.inline_keyboard.length, 2);
+  assert.strictEqual(kbEmpty.inline_keyboard.length, 3);
 });
 
 test('createEditKeyboard embeds Mini App button when HTTPS is configured', () => {
