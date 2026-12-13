@@ -912,3 +912,67 @@ test('Playwright: a queued invoice says so and offers to send now', async t => {
   assert.equal(await page.locator('#send-iiko').textContent(), 'Создать черновик в iiko');
   assert.equal(workflow.sendQueue.has(invoiceId), false);
 });
+
+async function openSentInvoice(t: import('node:test').TestContext, botToken: string) {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'p1', name: 'Томаты', unit: 'кг' }, { id: 'p2', name: 'Лук', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({ date: '02.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Томаты', qty: 2, unit: 'кг', price: 100, sum: 200 }, { name: 'Лук', qty: 1, unit: 'кг', price: 50, sum: 50 }] },
+    { userId: 123, chatId: 123 });
+  await workflow.confirmAndSync(invoiceId);
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  return { repo, iiko, page, invoiceId, url: `${webAppOrigin}/?invoiceId=${invoiceId}` };
+}
+
+test('Playwright: a sent invoice is compared with iiko and its draft is rewritten from the editor', async t => {
+  const { repo, iiko, page, invoiceId, url } = await openSentInvoice(t, 'playwright-sent');
+  const document = [...iiko.documents.values()][0];
+  document.lines[0] = { ...document.lines[0], qty: 5, sum: 500 };
+  const questions: string[] = [];
+  page.on('dialog', dialog => { questions.push(dialog.message()); void dialog.accept(); });
+
+  await page.goto(url);
+  await page.locator('#iiko-differences li').first().waitFor();
+  assert.match(await page.locator('#iiko-differences').innerText(), /Томаты.*в iiko 5/);
+  assert.equal(await page.locator('#item-card-0 .stepper-input').isDisabled(), true);
+
+  await page.getByRole('button', { name: 'Изменить накладную' }).click();
+  assert.equal(await page.locator('#fallback-bottom-bar').isVisible(), false);
+  await page.locator('#item-card-0 .stepper-input').fill('3');
+  await page.locator('#item-card-1 .btn-del').click();
+  assert.equal(repo.getInvoiceData(invoiceId)!.items.length, 2);
+  await page.getByRole('button', { name: 'Обновить черновик в iiko' }).click();
+  await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor();
+
+  assert.match(questions[0], /Заменить черновик.*1 поз.*300/s);
+  assert.match(questions[0], /отличается/);
+  assert.equal(iiko.documents.size, 1);
+  assert.deepEqual([...iiko.documents.values()][0].lines.map(line => line.qty), [3]);
+  assert.deepEqual(repo.getInvoiceData(invoiceId)!.items.map(item => item.qty), [3]);
+  assert.equal(await page.locator('#items-list .item-card').count(), 1);
+  assert.equal(await page.locator('#item-card-0 .stepper-input').isDisabled(), true);
+  assert.equal(await page.locator('#iiko-apply-panel').isVisible(), false);
+});
+
+test('Playwright: cancelling an edit restores the invoice and a posted document is view only', async t => {
+  const { repo, iiko, page, invoiceId, url } = await openSentInvoice(t, 'playwright-posted');
+  await page.goto(url);
+  await page.getByRole('button', { name: 'Изменить накладную' }).click();
+  await page.locator('#item-card-0 .stepper-input').fill('9');
+  page.once('dialog', dialog => void dialog.accept());
+  await page.getByRole('button', { name: 'Отмена' }).click();
+  await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor();
+  assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '2');
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].qty, 2);
+
+  [...iiko.documents.values()][0].status = 'PROCESSED';
+  await page.getByRole('button', { name: 'Проверить в iiko' }).click();
+  await page.locator('#iiko-state', { hasText: 'проведён' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Изменить накладную' }).isVisible(), false);
+});

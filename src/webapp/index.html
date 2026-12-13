@@ -782,7 +782,7 @@
     #invoice-review { max-width: none; }
     .review-actions { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
     #review-status { margin: 0; }
-    #review-all {
+    #review-all, .btn-secondary {
       flex-shrink: 0;
       min-height: 44px;
       padding: 8px 14px;
@@ -794,7 +794,16 @@
       font-weight: 600;
       cursor: pointer;
     }
-    #review-all:disabled { opacity: 0.55; cursor: default; }
+    #review-all:disabled, .btn-secondary:disabled { opacity: 0.55; cursor: default; }
+    .iiko-panel { margin-bottom: 12px; }
+    .iiko-panel .form-label { text-transform: none; letter-spacing: normal; }
+    .iiko-panel ul { margin: 0 0 8px; padding-left: 18px; font-size: 13px; color: #e6bf87; overflow-wrap: anywhere; }
+    .iiko-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    #iiko-error { color: #ff9f8f; }
+    .iiko-actions button { flex: 1 1 140px; padding: 8px 10px; font-size: 13px; }
+    #iiko-apply-panel { max-width: none; }
+    #iiko-cancel { width: 100%; margin-top: 10px; }
+    .bottom-bar.iiko-editing { display: none; }
     .btn-submit-iiko:disabled { opacity: 0.55; cursor: default; }
     .item-reviewed:not([hidden]) {
       display: flex;
@@ -872,6 +881,15 @@
       </div>
       <p id="iiko-document-status" class="form-label" style="text-transform: none; letter-spacing: normal;" hidden></p>
       <p class="ocr-review-note" id="ocr-invoice-note" role="status" hidden></p>
+      <div class="iiko-panel" id="iiko-panel" hidden>
+        <p class="form-label" id="iiko-state" role="status"></p>
+        <ul id="iiko-differences"></ul>
+        <p class="form-label" id="iiko-error" role="alert" hidden></p>
+        <div class="iiko-actions">
+          <button type="button" class="btn-secondary" id="iiko-check" onclick="checkSentInvoice()">Проверить в iiko</button>
+          <button type="button" class="btn-secondary" id="iiko-edit" onclick="startIikoEdit()" hidden>Изменить накладную</button>
+        </div>
+      </div>
 
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
@@ -944,6 +962,10 @@
           <button type="button" id="review-all" onclick="reviewAll()" disabled>Всё сверено</button>
         </div>
         <button type="button" class="btn-submit-iiko" id="send-iiko" onclick="sendReviewedInvoice()" disabled>Создать черновик в iiko</button>
+      </div>
+      <div id="iiko-apply-panel" class="photo-total" hidden>
+        <button type="button" class="btn-submit-iiko" id="iiko-apply" onclick="applyIikoEdit()">Обновить черновик в iiko</button>
+        <button type="button" class="btn-secondary" id="iiko-cancel" onclick="cancelIikoEdit()">Отмена</button>
       </div>
     </div>
     </main>
@@ -1029,6 +1051,9 @@
     let householdOnly = false;
     let isQueued = false;
     let statusArgs = [];
+    let sentCheck = null; // the last successful comparison of a sent invoice with iiko
+    let sentCheckRequest = 0;
+    let iikoEditing = false; // a sent invoice is being changed; nothing is stored until iiko takes it
     const reviewedItems = new Set();
     let invoiceVersion = null; // sent back on save: the server refuses a save over newer changes
 
@@ -1809,7 +1834,7 @@
           <div class="amount-conflict" hidden></div>
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
           ${packageHint ? `<p class="ocr-review-note package-hint">${escapeHtml(packageHint)}</p>` : ''}
-          ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly ? 'hidden' : ''}>
+          ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly || iikoEditing ? 'hidden' : ''}>
             <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
           </label>` : ''}
         `;
@@ -1997,7 +2022,7 @@
       }
 
       // Update Telegram MainButton
-      if (tg?.MainButton && !isReadOnly) {
+      if (tg?.MainButton && !isReadOnly && !iikoEditing) {
         tg.MainButton.setText(`💾 СОХРАНИТЬ В БОТ (${totalVal.toLocaleString('ru-RU')} ₽)`);
         tg.MainButton.show();
       }
@@ -2053,7 +2078,7 @@
 
     function renderReview() {
       const panel = document.getElementById('invoice-review');
-      panel.hidden = !tg?.initData || isReadOnly || !invoiceData.items.length;
+      panel.hidden = !tg?.initData || isReadOnly || iikoEditing || !invoiceData.items.length;
       if (panel.hidden) return;
       const ready = Boolean(invoiceVersion) && !isDirty && !referencesLoading && !isLoading && !isSaving && !isSending;
       document.querySelectorAll('.item-reviewed input').forEach((input, index) => {
@@ -2117,7 +2142,7 @@
     }
 
     async function saveInvoice() {
-      if (isLoading || isSaving || isSending || isReadOnly) return;
+      if (isLoading || isSaving || isSending || isReadOnly || iikoEditing) return;
       if (!invoiceId) {
         showToast('Накладная не выбрана', '⚠️');
         return;
@@ -2133,9 +2158,8 @@
       }
     }
 
-    async function saveInvoiceNow() {
-      let ok = false;
-
+    // Reads the form into invoiceData and returns the mappings to remember.
+    function collectEditorData() {
       syncItemsFromDom();
 
       invoiceData.supplier = document.getElementById('supplier-input').value.trim() || 'Не указан';
@@ -2166,6 +2190,13 @@
           });
         }
       });
+
+      return mappingsToSave;
+    }
+
+    async function saveInvoiceNow() {
+      let ok = false;
+      const mappingsToSave = collectEditorData();
 
       const payload = {
         invoiceId: invoiceId,
@@ -2217,6 +2248,156 @@
       return ok;
     }
 
+    // Sent invoices: compare with iiko, then rewrite the same draft
+    const DOCUMENT_STATES = { draft: 'черновик', posted: 'проведён, только просмотр', deleted: 'удалён в iiko', missing: 'не найден в iiko', other: 'закрыт для правок' };
+    const DOCUMENT_WAREHOUSES = { kitchen: 'Кухня', household: 'Хоз' };
+
+    function askConfirm(question) {
+      return new Promise(resolve => {
+        if (tg?.initData && typeof tg.showConfirm === 'function') {
+          try {
+            tg.showConfirm(question, resolve);
+            return;
+          } catch {}
+        }
+        resolve(window.confirm(question));
+      });
+    }
+
+    function showIikoError(message) {
+      const line = document.getElementById('iiko-error');
+      line.textContent = message || '';
+      line.hidden = !message;
+    }
+
+    function renderIikoControls() {
+      document.getElementById('iiko-check').hidden = iikoEditing;
+      document.getElementById('iiko-edit').hidden = iikoEditing || !sentCheck?.canEdit;
+      document.getElementById('iiko-apply-panel').hidden = !iikoEditing;
+      document.getElementById('iiko-apply').disabled = !sentCheck?.canEdit;
+      document.getElementById('fallback-bottom-bar').classList.toggle('iiko-editing', iikoEditing);
+      if (iikoEditing) tg?.MainButton?.hide();
+    }
+
+    function renderSentCheck(check) {
+      const state = document.getElementById('iiko-state');
+      const list = document.getElementById('iiko-differences');
+      const documents = check.documents || [];
+      const several = documents.length > 1;
+      if (!check.success) {
+        state.textContent = check.message || 'Не удалось проверить документ в iiko.';
+      } else if (!documents.length) {
+        state.textContent = 'Номер документа iiko не сохранён. Проверьте накладную в iikoWeb.';
+      } else {
+        state.textContent = documents.map(doc => {
+          const compared = doc.status === 'missing' || doc.status === 'deleted' ? ''
+            : doc.differences.length ? ', отличается от накладной в боте' : ', совпадает с накладной';
+          const size = doc.lineCount === undefined ? ''
+            : ` · ${doc.lineCount} поз. · ${roundMoney(doc.sum).toLocaleString('ru-RU')} ₽`;
+          return `${several ? DOCUMENT_WAREHOUSES[doc.warehouse] + ' ' : ''}№${doc.number}: ${DOCUMENT_STATES[doc.status]}${compared}${size}`;
+        }).join('; ');
+      }
+      list.replaceChildren(...documents.flatMap(doc => doc.differences.map(difference => {
+        const row = document.createElement('li');
+        row.textContent = several ? `${DOCUMENT_WAREHOUSES[doc.warehouse]}: ${difference}` : difference;
+        return row;
+      })));
+      renderIikoControls();
+    }
+
+    async function checkSentInvoice() {
+      const request = ++sentCheckRequest;
+      const id = invoiceId;
+      const button = document.getElementById('iiko-check');
+      button.disabled = true;
+      sentCheck = null;
+      renderIikoControls();
+      document.getElementById('iiko-state').textContent = 'Сверяем с iiko…';
+      document.getElementById('iiko-differences').replaceChildren();
+      let check;
+      try {
+        const response = await apiFetch(`/api/invoice/${id}/iiko`);
+        check = await response.json();
+      } catch {
+        check = { success: false, message: 'Не удалось проверить документ в iiko. Проверьте соединение.' };
+      }
+      if (request !== sentCheckRequest) return;
+      button.disabled = false;
+      sentCheck = check.success ? check : null;
+      renderSentCheck(check);
+    }
+
+    function resetSentInvoice(status) {
+      sentCheckRequest++;
+      sentCheck = null;
+      iikoEditing = false;
+      document.getElementById('iiko-panel').hidden = status !== 'synced' || !tg?.initData;
+      document.getElementById('iiko-check').disabled = false;
+      showIikoError('');
+      renderIikoControls();
+    }
+
+    function startIikoEdit() {
+      if (!sentCheck?.canEdit || isLoading || isSending) return;
+      iikoEditing = true;
+      showIikoError('');
+      renderItems(...statusArgs);
+      renderIikoControls();
+    }
+
+    async function cancelIikoEdit() {
+      if (!iikoEditing || isLoading || isSending) return;
+      if (isDirty && !await askConfirm('Отменить правки? В iiko ничего не изменится.')) return;
+      iikoEditing = false;
+      clearDirty();
+      await loadInvoiceData(invoiceId);
+    }
+
+    async function applyIikoEdit() {
+      if (!iikoEditing || isLoading || isSending || !sentCheck?.canEdit) return;
+      const id = invoiceId;
+      const mappings = collectEditorData();
+      const numbers = sentCheck.documents.map(doc => `№${doc.number}`).join(', ');
+      const total = roundMoney(invoiceData.items.reduce((sum, item) => sum + (item.sum || item.qty * item.price || 0), 0));
+      const warning = sentCheck.documents.some(doc => doc.differences.length)
+        ? ' Сейчас документ в iiko отличается от накладной в боте, эти отличия пропадут.' : '';
+      // Telegram limits confirmation text to 256 characters.
+      if (!await askConfirm(`Заменить черновик ${numbers} в iiko? ${invoiceData.items.length} поз. на ${total.toLocaleString('ru-RU')} ₽.${warning}`)) return;
+      if (id !== invoiceId || isSending) return;
+
+      isSending = true;
+      const container = document.querySelector('.container');
+      container.inert = true;
+      showIikoError('');
+      document.getElementById('iiko-state').textContent = 'Обновляем черновик в iiko…';
+      let result;
+      try {
+        const response = await apiFetch(`/api/invoice/${id}/iiko`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version: invoiceVersion, iikoVersion: sentCheck.iikoVersion, data: invoiceData, mappings })
+        });
+        result = await response.json();
+      } catch {
+        result = { success: false, message: 'Не удалось получить ответ. Проверьте документ в iiko перед повтором.' };
+      } finally {
+        isSending = false;
+        container.inert = false;
+      }
+
+      if (result.success) {
+        clearDirty();
+        await loadInvoiceData(id);
+        showToast(result.message, '✅');
+        haptic('success');
+        return;
+      }
+      showIikoError(result.message || 'Не удалось изменить накладную.');
+      showToast(result.message || 'Не удалось изменить накладную.', '⚠️');
+      document.getElementById('iiko-panel').scrollIntoView({ block: 'nearest' });
+      await checkSentInvoice();
+    }
+
     // Bind Telegram MainButton if running inside Telegram client
     if (tg?.MainButton) {
       try { tg.MainButton.onClick(saveInvoice); } catch (e) {}
@@ -2263,14 +2444,14 @@
         synced: 'Создана в iiko', rejected: 'Отклонена',
         needs_review: 'Проверьте в iikoWeb', unavailable: 'Недоступна'
       };
-      isReadOnly = Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly);
+      isReadOnly = !iikoEditing && (Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly));
       document.getElementById('status-badge').innerText = labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
       const documentStatus = document.getElementById('iiko-document-status');
       documentStatus.textContent = householdOnly ? `Кухня: ${iikoKitchenDocument}. Здесь показаны только неотправленные позиции хозсклада.`
         : iikoKitchenDocument ? `Кухня: ${iikoKitchenDocument}. Продолжите работу с хозскладом в карточке Telegram.`
           : iikoDocument ? `iiko: ${iikoDocument}` : '';
       documentStatus.hidden = !iikoDocument && !iikoKitchenDocument;
-      document.querySelectorAll('.item-reviewed').forEach(label => { label.hidden = isReadOnly; });
+      document.querySelectorAll('.item-reviewed').forEach(label => { label.hidden = isReadOnly || iikoEditing; });
       document.querySelectorAll('.input-row input, #written-total-input, .warehouse-toggle button, #items-list :is(button,input,select), .btn-add-item, .btn-save-main')
         .forEach(control => { control.disabled = isReadOnly; });
       document.querySelectorAll('.input-row input, #written-total-input, .warehouse-toggle button, .item-wh-badge')
@@ -2427,14 +2608,25 @@
       const visibleInvoices = invoices.some(invoice => invoice.id === invoiceId)
         ? invoices
         : [...invoices, { id: invoiceId, supplier: invoiceData.supplier }];
-      const signature = JSON.stringify([invoiceId, visibleInvoices]);
+      const signature = JSON.stringify([invoiceId, statusArgs[0], visibleInvoices]);
       if (signature === recentSignature) return;
       recentSignature = signature;
       const picker = document.getElementById('invoice-picker');
-      picker.replaceChildren(...visibleInvoices.map(inv => {
-        const detail = Number.isFinite(inv.total) ? ` (${inv.supplier} · ${roundMoney(inv.total).toLocaleString('ru-RU')} ₽)` : '';
-        return new Option(`#${inv.id}${detail}`, String(inv.id), false, inv.id === invoiceId);
+      const groups = new Map([['В работе', []], ['Отправленные', []], ['Отклонённые', []]]);
+      for (const inv of visibleInvoices) {
+        const status = inv.id === invoiceId ? statusArgs[0] : inv.status;
+        const detail = Number.isFinite(inv.total)
+          ? ` (${[inv.supplier, `${roundMoney(inv.total).toLocaleString('ru-RU')} ₽`, inv.document && `iiko ${inv.document}`].filter(Boolean).join(' · ')})` : '';
+        groups.get(status === 'synced' ? 'Отправленные' : status === 'rejected' ? 'Отклонённые' : 'В работе')
+          .push(new Option(`#${inv.id}${detail}`, String(inv.id), false, inv.id === invoiceId));
+      }
+      picker.replaceChildren(...[...groups].filter(([, options]) => options.length).map(([label, options]) => {
+        const group = document.createElement('optgroup');
+        group.label = label;
+        group.append(...options);
+        return group;
       }));
+      picker.value = String(invoiceId);
       picker.style.display = visibleInvoices.length > 1 ? 'inline-block' : 'none';
     }
 
@@ -2487,11 +2679,13 @@
           document.getElementById('date-input').value = invoiceData.date || '';
           document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
           renderSupplierStatus();
-          renderRecentInvoices(json.recentInvoices);
+          resetSentInvoice(json.status);
           void loadInvoicePhoto(invoiceId, Boolean(json.hasPhoto));
           renderWarehouse();
           clearDirty();
           renderItems(json.status, json.iikoDocument, json.iikoKitchenDocument);
+          renderRecentInvoices(json.recentInvoices);
+          if (json.status === 'synced' && tg?.initData) void checkSentInvoice();
         } else {
           const errJson = await res.json().catch(() => ({}));
           if (!invoiceId) renderInvoiceStatus('unavailable');
