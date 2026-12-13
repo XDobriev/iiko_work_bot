@@ -1,15 +1,197 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chromium, Browser } from 'playwright';
+import { createHmac } from 'node:crypto';
+import path from 'node:path';
+import { chromium, Browser, type Page } from 'playwright';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
-import { createWebAppRequestHandler } from '../src/webapp/server.js';
+import { createWebAppRequestHandler, type WebAppServerOptions } from '../src/webapp/server.js';
 import { InvoiceData } from '../src/types/index.js';
 import { webAppFetch } from './helpers/webapp-request.js';
 import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
 const webAppOrigin = 'http://webapp.test';
+
+test('Mini App flags a handwritten amount conflict and can calculate the price from it', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
+    total_written: 3200, items: [{ name: 'Мясо', qty: 5.3, unit: 'кг', price: 600, sum: 3200 }] },
+    { userId: 123, chatId: 123 });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-amount';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  assert.match(await page.locator('#item-card-0').innerText(), /3\s?180/);
+  await page.getByRole('button', { name: 'Цена по сумме' }).click();
+  await page.evaluate(() => (window as any).saveInvoice());
+  const item = repo.getInvoiceData(invoiceId)!.items[0];
+  assert.equal(item.sum, 3200);
+  assert.equal(Math.round(item.price * 100), 60377);
+});
+
+test('Mini App requests permission for a common glove product, keeps both sizes and previews the split', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [
+    { id: 'glove', name: '|Т| Перчатки черные', unit: 'шт' }, { id: 'salt', name: 'Соль', unit: 'кг' }
+  ] });
+  Object.assign(iiko, { getSuppliers: async () => [{ name: 'Ферма' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const source: InvoiceData = { date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 980,
+    items: [{ name: 'Перчатки M', qty: 2, price: 220, sum: 440, unit: 'уп' },
+      { name: 'Перчатки L', qty: 2, price: 220, sum: 440, unit: 'уп' },
+      { name: 'Соль', qty: 1, price: 100, sum: 100, unit: 'кг' }] };
+  const { invoiceId } = repo.saveInvoice(source, { userId: 123, chatId: 123, recognitionSource: source });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-gloves';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#size-offer button').waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('#item-card-0 .unit-select').inputValue(), 'уп');
+  await page.locator('#size-offer button').click();
+  assert.match(await page.locator('#send-iiko').innerText(), /2 черновика/i);
+  await page.evaluate(() => (window as any).saveInvoice());
+  const rows = repo.getInvoiceData(invoiceId)!.items;
+  assert.deepEqual(rows.slice(0, 2).map(i => [i.name, i.unit, i.iiko_product_id, i.all_glove_sizes]),
+    [['Перчатки M', 'шт', 'glove', true], ['Перчатки L', 'шт', 'glove', true]]);
+  assert.equal(repo.findProductMapping('Перчатки M'), null);
+  assert.equal(iiko.drafts.length, 0);
+});
+
+test('Mini App distinguishes the iiko unit, container choice and manual supplier weight', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const products = [
+    { id: 'kefir', name: '|Т| Кефир', unit: 'л', containers: [
+      { id: 'box', name: 'ящ-6 шт', count: 5.4 }, { id: 'bottle', name: 'упаковка-900 гр', count: 0.9 }
+    ] },
+    { id: 'fillet', name: '|Т| Куриное филе', unit: 'кг', containers: [] }
+  ];
+  const iiko = new InMemoryIikoTransport({ products });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 5392,
+    items: products.map((p, i) => ({ name: p.name, iiko_product_id: p.id, iiko_product_name: p.name,
+      qty: i ? 1 : 2, price: i ? 5200 : 96, sum: i ? 5200 : 192, unit: 'шт' }))
+  }, { userId: 123, chatId: 123 });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-unit-test';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const kefir = page.locator('#item-card-0');
+  const packs = kefir.locator('.catalog-unit select');
+  await packs.waitFor({ timeout: 5000 });
+  assert.equal(await packs.locator('option').count(), 3);
+  const info = kefir.locator('.container-info');
+  assert.equal(await info.count(), 1);
+  assert.match(await info.innerText(), /ящ-6 шт · 5,4 л.*упаковка-900 гр · 0,9 л/s);
+  assert.equal(await kefir.locator('.unit-select').inputValue(), 'шт');
+  await packs.selectOption('0');
+  assert.equal(await info.count(), 0);
+  assert.equal(await kefir.locator('.stepper-input').inputValue(), '10.8');
+  await packs.selectOption('1');
+  assert.equal(await kefir.locator('.stepper-input').inputValue(), '1.8');
+  await packs.selectOption('');
+  assert.equal(await info.count(), 1);
+  assert.equal(await kefir.locator('.stepper-input').inputValue(), '2');
+  await packs.selectOption('1');
+  const chicken = page.locator('#item-card-1');
+  assert.equal(await chicken.locator('.catalog-unit select').count(), 0);
+  await chicken.getByLabel('Всего в кг').fill('10');
+  await chicken.getByText('Пересчитать в кг').click();
+  assert.equal(await chicken.locator('.price-input').inputValue(), '520');
+  assert.equal(await chicken.locator('.unit-select').inputValue(), 'кг');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.evaluate(() => (window as any).saveInvoice());
+  const saved = repo.getInvoiceData(invoiceId)!.items;
+  assert.deepEqual(saved.map(i => [i.qty, i.unit, i.sum, i.package_conversion?.containerId]),
+    [[1.8, 'л', 192, 'bottle'], [10, 'кг', 5200, undefined]]);
+  assert.equal(iiko.drafts.length, 0);
+});
+
+test('Playwright: displays the photo and edits while iiko loads, then lists new invoices without replacing a draft', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  let releaseCatalog!: () => void;
+  const catalogGate = new Promise<void>(resolve => { releaseCatalog = resolve; });
+  const workflow = new InvoiceWorkflow({
+    repo,
+    iiko: {
+      async getProducts() {
+        await catalogGate;
+        return [{ id: 'real-onion', name: '|Т| Лук репчатый', unit: 'кг' }];
+      },
+      async getSuppliers() { return [{ name: 'ООО Ферма' }]; },
+      async createDraft() { throw new Error('test must not submit to iiko'); }
+    }
+  });
+  const source: InvoiceData = {
+    date: '08.12.2026', supplier: 'Не указан', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук репчатый', qty: 1, price: 90, sum: 90, unit: 'кг' }]
+  };
+  const first = repo.saveInvoice(source).invoiceId;
+  repo.updateLocalPhotoPath(first, path.resolve('assets', 'beyni_avatar_primary.jpg'));
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow);
+    await page.setViewportSize({ width: 1200, height: 850 });
+    await page.goto(`${webAppOrigin}/?invoiceId=${first}`, { waitUntil: 'domcontentloaded' });
+    const image = page.locator('#invoice-photo');
+    await image.waitFor({ timeout: 5000 });
+    const photo = await image.boundingBox();
+    const form = await page.locator('#supplier-input').boundingBox();
+    assert.ok(photo && form && photo.x < form.x, 'wide layout places the original beside the editor');
+    await page.locator('#photo-zoom-in').click();
+    assert.equal(await image.evaluate(node => node.style.width), '125%');
+    await page.setViewportSize({ width: 390, height: 780 });
+    const photoPanel = await page.locator('#photo-review').boundingBox();
+    const mobileForm = await page.locator('#supplier-input').boundingBox();
+    assert.ok(photoPanel && mobileForm && photoPanel.y < mobileForm.y, 'phone layout keeps the photo above the fields');
+
+    await page.fill('#supplier-input', 'ООО Ферма');
+    await page.fill('#supplier-number-input', '00Б-7/1');
+    await page.fill('.price-input', '123');
+    await page.fill('#written-total-input', '123');
+    assert.match(await page.locator('#iiko-badge-0').innerText(), /Не сверено/);
+    releaseCatalog();
+    await page.locator('#iiko-badge-0.matched').waitFor({ timeout: 5000 });
+    assert.match(await page.locator('#iiko-badge-0').innerText(), /\|Т\| Лук репчатый/);
+    assert.equal(await page.locator('.item-name-input').inputValue(), 'Лук репчатый');
+    assert.equal(await page.locator('#suppliers-list option').first().getAttribute('value'), 'ООО Ферма');
+    assert.equal(await page.locator('.price-input').inputValue(), '123');
+
+    const next = repo.saveInvoice({ ...source, supplier: 'Другая ферма' }).invoiceId;
+    await page.locator('#invoice-picker').waitFor({ timeout: 8000 });
+    assert.equal(await page.locator('#invoice-picker').inputValue(), String(first));
+    assert.equal(await page.locator('#supplier-input').inputValue(), 'ООО Ферма');
+    assert.equal(await page.locator('.price-input').inputValue(), '123');
+    await page.evaluate(() => (window as any).saveInvoice());
+    assert.equal(repo.getInvoiceData(first)?.supplier, 'ООО Ферма');
+    assert.equal(repo.getInvoiceData(first)?.supplier_invoice_number, '00Б-7/1');
+    assert.equal(repo.getInvoiceData(first)?.total_written, 123);
+    assert.equal(repo.getInvoiceData(first)?.items[0].iiko_product_name, '|Т| Лук репчатый');
+    await page.locator('#invoice-picker').selectOption(String(next));
+    await page.waitForFunction(() => (document.getElementById('photo-review') as HTMLElement).hidden);
+    assert.equal(await page.inputValue('#supplier-number-input'), '');
+  } finally {
+    releaseCatalog();
+    await browser.close();
+  }
+});
 
 async function launchBrowser(): Promise<Browser> {
   try {
@@ -23,8 +205,8 @@ async function launchBrowser(): Promise<Browser> {
   }
 }
 
-async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow) {
-  const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow));
+async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow, options?: WebAppServerOptions) {
+  const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow, options));
   const page = await browser.newPage();
   await page.route('**/*', async route => {
     const request = route.request();
@@ -42,6 +224,128 @@ async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow) {
   });
   return page;
 }
+
+async function signInAsTelegramUser(page: Page, botToken: string) {
+  const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id: 123 }) });
+  const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const hash = createHmac('sha256', secret).update(`auth_date=${params.get('auth_date')}\nuser=${params.get('user')}`).digest('hex');
+  params.set('hash', hash);
+  await page.addInitScript(initData => {
+    Object.assign(window, { Telegram: { WebApp: { initData, ready() {}, expand() {} } } });
+  }, params.toString());
+}
+
+test('Playwright: all visible lines must be reviewed again after an edit before creating a draft', async () => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }, { id: 'salt', name: 'Соль', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const source: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    ocr_uncertain_fields: ['supplier'],
+    items: [
+      { name: 'Лук', qty: 2, price: 90, sum: 180, unit: 'кг', ocr_uncertain_fields: ['qty', 'price'] },
+      { name: 'Соль', qty: 1, price: 50, sum: 50, unit: 'кг' }
+    ]
+  };
+  const { invoiceId } = repo.saveInvoice(source, { userId: 123, chatId: 123 });
+  assert.match(workflow.getInvoiceCard(invoiceId)?.cardText || '', /Сверка с фото.*поставщик.*№1 — количество, цена/s);
+  const botToken = 'playwright-confirm-token';
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+    await signInAsTelegramUser(page, botToken);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    const send = page.locator('#send-iiko');
+    const first = page.getByRole('checkbox', { name: 'Позиция 1 сверена' });
+    const second = page.getByRole('checkbox', { name: 'Позиция 2 сверена' });
+    await first.check();
+    assert.equal(await page.locator('#ocr-invoice-note').innerText(), 'Сверка с фото · поставщик');
+    assert.equal(await page.locator('#item-card-0 .ocr-review-note').innerText(), 'Сверка с фото · количество, цена');
+    assert.equal(await page.locator('#item-card-1 .ocr-review-note').count(), 0);
+    assert.equal(await send.isDisabled(), true);
+    const all = page.getByRole('button', { name: 'Всё сверено', exact: true });
+    assert.equal(await all.count(), 1);
+    await all.click();
+    assert.equal(await first.isChecked(), true);
+    assert.equal(await second.isChecked(), true);
+    assert.equal(await all.isDisabled(), true);
+    assert.equal(await page.locator('#review-status').textContent(), 'Сверено 2 из 2');
+    assert.equal(iiko.drafts.length, 0);
+    await second.uncheck();
+    assert.equal(await send.isDisabled(), true);
+    await all.click();
+    assert.equal(await send.isEnabled(), true);
+
+    await page.locator('.price-input').first().fill('95');
+    assert.equal(await all.isDisabled(), true);
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await first.isChecked(), false);
+    await page.evaluate(() => (window as unknown as { saveInvoice: () => Promise<void> }).saveInvoice());
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(iiko.drafts.length, 0);
+    assert.match(await page.locator('#item-card-0 .ocr-review-note').innerText(), /с фото/);
+    await all.click();
+    await send.click();
+    await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Создана в iiko');
+    assert.equal(iiko.drafts.length, 1);
+    assert.equal(iiko.drafts[0].lines[0].sum, 190);
+  } finally {
+    await browser.close();
+    db.close();
+  }
+});
+
+test('Playwright: corrects and sends only the unsent household part from a partially sent invoice', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'salt', name: 'Соль', unit: 'кг' }, { id: 'glove', name: 'Перчатки', unit: 'уп' }],
+    failDraft: draft => draft.data.warehouse === 'household' && draft.lines[0].qty === 4 ? 'Сверьте количество перчаток' : undefined
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const data: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 290,
+    items: [
+      { name: 'Соль', qty: 1, price: 90, sum: 90, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'Перчатки', qty: 4, price: 50, sum: 200, unit: 'уп', warehouse: 'household' }
+    ]
+  };
+  const { invoiceId } = repo.saveInvoice(data, { userId: 123, chatId: 123 });
+  assert.equal((await workflow.confirmAndSync(invoiceId)).partial, true);
+  assert.equal(iiko.drafts.length, 1);
+
+  const botToken = 'playwright-household-token';
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+    await signInAsTelegramUser(page, botToken);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    const quantity = page.locator('.stepper-input');
+    await quantity.waitFor();
+    assert.equal(await page.locator('.item-name-input').inputValue(), 'Перчатки');
+    assert.equal(await page.locator('#supplier-input').isDisabled(), true);
+    assert.equal(await page.locator('#supplier-number-input').isDisabled(), true);
+    assert.equal(await page.locator('#wh-kitchen').isDisabled(), true);
+    assert.equal(await page.locator('.item-wh-badge').isDisabled(), true);
+    assert.equal(await page.locator('#written-total-input').isHidden(), true);
+    await quantity.fill('3');
+    await page.evaluate(() => (window as unknown as { saveInvoice: () => Promise<void> }).saveInvoice());
+    assert.equal(iiko.drafts.length, 1);
+    assert.deepEqual(repo.getInvoiceData(invoiceId)?.items.map(item => item.qty), [1, 3]);
+    await page.getByRole('button', { name: 'Всё сверено', exact: true }).click();
+    assert.equal(await page.locator('#review-status').textContent(), 'Сверено 1 из 1');
+    assert.equal(iiko.drafts.length, 1);
+    await page.getByRole('button', { name: 'Создать черновик хозсклада' }).click();
+    await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Создана в iiko');
+    assert.equal(await page.locator('#review-all').isHidden(), true);
+    assert.deepEqual(iiko.drafts.map(draft => [draft.data.warehouse, draft.lines[0].qty]), [['kitchen', 1], ['household', 3]]);
+  } finally {
+    await browser.close();
+  }
+});
 
 test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, and saves changes', async () => {
   // 1. Setup isolated database and workflow
@@ -63,7 +367,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     warehouse: 'kitchen',
     items: [
       { name: 'Говядина шея', qty: 10, price: 600, sum: 6000, unit: 'кг', warehouse: 'kitchen' },
-      { name: 'Перчатки нитриловые', qty: 2, price: 300, sum: 600, unit: 'уп', warehouse: 'household' }
+      { name: 'Перчатки нитриловые', qty: 2, price: 300, sum: 600, unit: 'кор', warehouse: 'household' }
     ],
     total_written: 6600
   };
@@ -88,6 +392,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
 
     const cardsCount = await page.$$eval('.item-card', cards => cards.length);
     assert.strictEqual(cardsCount, 2, 'Must display exactly 2 item cards');
+    assert.equal(await page.locator('#item-card-1 .unit-select').inputValue(), 'кор');
 
     // Check warehouse badges
     const badge0Text = await page.$eval('#item-wh-btn-0', (el: any) => el.innerText.trim());
@@ -147,6 +452,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     assert.strictEqual(updatedDomain.data.items[0].warehouse, 'household', 'Item 1 warehouse changed to household');
     assert.strictEqual(updatedDomain.data.warehouse, 'household');
     assert.strictEqual(updatedDomain.data.items[1].warehouse, 'household');
+    assert.strictEqual(updatedDomain.data.items[1].unit, 'кор');
   } finally {
     await browser.close();
   }
@@ -160,6 +466,7 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     { id: 'prod-beef-tenderloin', name: 'Говядина вырезка б/к охл', unit: 'кг' },
     { id: 'prod-suluguni', name: 'Сыр Сулугуни весовой', unit: 'кг' },
     { id: 'prod-gauda', name: 'Сыр Гауда 45% брусок', unit: 'кг' },
+    { id: 'prod-tomatoes', name: 'Томаты свежие', unit: 'кг' },
     { id: 'prod-gloves', name: 'Перчатки нитриловые M синие', unit: 'уп' }
   ];
 
@@ -219,7 +526,7 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     await page.waitForSelector('#items-list .item-card');
 
     // 1. Verify item 0 has green matched status (🟢)
-    const badge0 = await page.waitForSelector('#iiko-badge-0');
+    const badge0 = await page.waitForSelector('#iiko-badge-0.matched');
     const badge0Class = await badge0.getAttribute('class');
     const badge0Text = await badge0.innerText();
     assert.match(badge0Class || '', /matched/);
@@ -294,6 +601,12 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     assert.match(updatedBadge2Text, /🟢/);
     assert.match(updatedBadge2Text, /Перчатки нитриловые M/);
 
+    await mappingInput2.fill('Товар вне каталога');
+    assert.match(await page.locator('#iiko-badge-2').getAttribute('class') || '', /needs-selection/);
+    await page.locator('#item-card-2 .chip-suggestion-btn').filter({ hasText: 'Перчатки нитриловые M синие' }).click();
+    await page.locator('#item-card-0 .item-name-input').fill('Томаты свежие');
+    assert.match(await page.locator('#iiko-badge-0').innerText(), /Томаты свежие/);
+
     // 7. Verify unmatched warning in summary card is now gone!
     const unmatchedWarnContent = await page.$eval('#unmatched-warning-container', (el: any) => el.innerHTML.trim());
     assert.strictEqual(unmatchedWarnContent, '', 'Unmatched warning must disappear when all items are mapped');
@@ -312,6 +625,7 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     assert.ok(mappingGloves, 'Checked mapping for "Перчатки нитриловые" must be saved to product_mappings');
     assert.strictEqual(mappingGloves.iikoProductName, 'Перчатки нитриловые M синие');
     assert.strictEqual(mappingGloves.iikoProductId, 'prod-gloves');
+    assert.equal(repo.getInvoiceData(invoiceId)?.items[0].iiko_product_id, 'prod-tomatoes');
 
     // 10. Requirement 4 Unblocked: Now confirmAndSync must succeed!
     const allowedSync = await workflow.confirmAndSync(invoiceId);
@@ -384,4 +698,281 @@ test('Playwright: a double tap on save sends one request', async () => {
   } finally {
     await browser.close();
   }
+});
+
+test('Playwright: a fractional step and immediate deletion are reflected in the saved invoice', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ demo: true }) });
+  const { invoiceId } = repo.saveInvoice({
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [
+      { name: 'Лук', qty: 0.125, price: 80, sum: 10, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'Перчатки', qty: 1, price: 90, sum: 90, unit: 'уп', warehouse: 'household' }
+    ]
+  });
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#item-card-1');
+    await page.locator('#item-card-0 .price-input').fill('8.12');
+    assert.match(await page.locator('#item-sum-0').innerText(), /1,02/);
+    await page.locator('#item-card-0 .price-input').fill('80');
+    await page.locator('#item-card-0 .stepper-btn').last().click();
+    assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '1.125');
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('#item-card-1 .btn-del')!.click();
+      return (window as any).saveInvoice();
+    });
+    assert.deepEqual(repo.getInvoiceData(invoiceId)?.items.map(item => [item.name, item.qty, item.sum]), [['Лук', 1.125, 90]]);
+
+    const priceStaysFocused = await page.evaluate(async () => {
+      document.querySelector<HTMLButtonElement>('.btn-add-item')!.click();
+      const price = document.querySelector<HTMLInputElement>('#item-card-1 .price-input')!;
+      price.focus();
+      await new Promise(resolve => setTimeout(resolve, 80));
+      return document.activeElement === price;
+    });
+    assert.equal(priceStaysFocused, true, 'Adding a row must not steal focus after the user picks a field');
+    await page.locator('#item-card-1 .item-name-input').fill('Картофель');
+    await page.locator('#item-card-1 .price-input').fill('30');
+    await page.evaluate(() => (window as any).saveInvoice());
+    assert.deepEqual(repo.getInvoiceData(invoiceId)?.items.map(item => [item.name, item.sum]), [['Лук', 90], ['Картофель', 30]]);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Playwright: switching invoices protects unsaved edits and cannot save during loading', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ demo: true }) });
+  const invoice: InvoiceData = {
+    date: '08.12.2026', supplier: 'Первая ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, warehouse: 'kitchen' }]
+  };
+  const first = repo.saveInvoice(invoice).invoiceId;
+  const second = repo.saveInvoice({ ...invoice, supplier: 'Вторая ферма' }).invoiceId;
+  const partial = repo.saveInvoice(invoice).invoiceId;
+  const partialToken = repo.reserveForIiko(partial, repo.getInvoice(partial)?.invoice.raw_json);
+  assert.ok(partialToken);
+  assert.equal(repo.recordIikoKitchenDraft(partial, partialToken, '0004'), true);
+  assert.equal(repo.allowIikoRetry(partial, partialToken), true);
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow);
+    await page.goto(`${webAppOrigin}/?invoiceId=${first}`, { waitUntil: 'domcontentloaded' });
+    const picker = page.locator('#invoice-picker');
+    await picker.waitFor({ timeout: 5000 });
+    await page.fill('#supplier-input', 'Правка первой накладной');
+
+    await picker.selectOption(String(second));
+    assert.equal(await picker.inputValue(), String(first));
+    assert.equal(await page.locator('#supplier-input').inputValue(), 'Правка первой накладной');
+
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let postCount = 0;
+    page.on('request', request => { if (request.method() === 'POST') postCount++; });
+    await page.route(`**/api/invoice/${second}?includeReferences=0`, async route => {
+      if (route.request().method() === 'GET') {
+        await gate;
+        await route.fulfill({ status: 503, json: { message: 'Накладная временно недоступна' } });
+      } else {
+        await route.fallback();
+      }
+    });
+
+    page.once('dialog', dialog => dialog.accept());
+    await picker.selectOption(String(second));
+    await page.evaluate(() => (window as any).saveInvoice());
+    release();
+    await page.locator('#toast.show').waitFor();
+    assert.match(await page.locator('#toast-text').innerText(), /временно недоступна/);
+    assert.equal(postCount, 0);
+    assert.equal(await picker.inputValue(), String(first));
+    assert.equal(new URL(page.url()).searchParams.get('invoiceId'), String(first));
+    assert.equal(await page.locator('#supplier-input').inputValue(), 'Правка первой накладной');
+    assert.equal(repo.getInvoiceData(second)?.supplier, 'Вторая ферма');
+
+    await page.unroute(`**/api/invoice/${second}?includeReferences=0`);
+    page.once('dialog', dialog => dialog.accept());
+    await picker.selectOption(String(second));
+    await page.waitForFunction(() => (document.getElementById('supplier-input') as HTMLInputElement).value === 'Вторая ферма');
+    assert.equal(new URL(page.url()).searchParams.get('invoiceId'), String(second));
+    await page.fill('#supplier-input', 'Правка второй накладной');
+    await page.evaluate(() => (window as any).saveInvoice());
+    assert.equal(repo.getInvoiceData(first)?.supplier, 'Первая ферма');
+    assert.equal(repo.getInvoiceData(second)?.supplier, 'Правка второй накладной');
+
+    assert.equal(workflow.rejectInvoice(first).success, true);
+    await picker.selectOption(String(first));
+    await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Отклонена');
+    assert.equal(await page.locator('#supplier-input').inputValue(), 'Первая ферма');
+    assert.equal(await page.locator('#supplier-input').isDisabled(), true);
+    assert.equal(await page.locator('.btn-save-main').isDisabled(), true);
+    await page.evaluate(() => (window as any).saveInvoice());
+    assert.equal(postCount, 1);
+
+    await picker.selectOption(String(partial));
+    await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Частично отправлена');
+    assert.match(await page.locator('#iiko-document-status').innerText(), /0004.*работу с хозскладом в карточке Telegram/i);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Playwright: Mini App clears legacy known-* ids, prefers GOODS over PREPARED, and ranks specific products first', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const iiko = new InMemoryIikoTransport({
+    products: [
+      { id: 'prep-cuc', name: '|ПФ| Огурец', type: 'PREPARED', unit: 'кг' },
+      { id: 'goods-cuc', name: '|Т| Огурец ', type: 'GOODS', unit: 'кг' },
+      { id: 'goods-tom', name: '|Т| Помидор', type: 'GOODS', unit: 'кг' },
+      { id: 'cheese-brynza', name: '|Т| Сыр Брынза', type: 'GOODS', unit: 'кг' },
+      { id: 'cheese-viola', name: '|Т| Сыр Виола', type: 'GOODS', unit: 'кг' },
+      { id: 'goods-parm', name: '|Т| Пармезан', type: 'GOODS', unit: 'кг' }
+    ]
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '29.11.2026',
+    supplier: 'ИП Оздоев (Пчелка)',
+    warehouse: 'kitchen',
+    total_written: 1000,
+    items: [
+      { name: 'помидоры', qty: 2, price: 200, sum: 400, unit: 'кг', warehouse: 'kitchen', iiko_product_name: 'помидоры', iiko_product_id: 'known-24' },
+      { name: 'огурцы', qty: 2, price: 150, sum: 300, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'сыр пармезан', qty: 1, price: 300, sum: 300, unit: 'кг', warehouse: 'kitchen' }
+    ]
+  });
+
+  const browser = await launchBrowser();
+  try {
+    const page = await openLocalPage(browser, workflow);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#iiko-badge-0.matched');
+
+    // Legacy known-24 self-mapping must auto-match to |Т| Помидор, not trigger false unmatched count
+    assert.match(await page.locator('#iiko-badge-0').innerText(), /\|Т\| Помидор/);
+
+    // сыр пармезан must put |Т| Пармезан first in suggestion chips
+    await page.waitForSelector('#item-card-2 .chip-suggestion-btn');
+    const parmChips = await page.locator('#item-card-2 .chip-suggestion-btn').allInnerTexts();
+    assert.match(parmChips[0] || '', /\|Т\| Пармезан/);
+
+    // Select |Т| Огурец and |Т| Пармезан via suggestion chips
+    await page.locator('#item-card-1 .chip-suggestion-btn', { hasText: '|Т| Огурец' }).click();
+    await page.locator('#item-card-2 .chip-suggestion-btn', { hasText: '|Т| Пармезан' }).click();
+    await page.waitForSelector('#iiko-badge-1.matched');
+    await page.waitForSelector('#iiko-badge-2.matched');
+
+    // Summary unmatched warning must disappear once all 3 items are matched
+    assert.equal(await page.locator('#unmatched-warning-container .unmatched-warning-box').count(), 0);
+
+    await page.evaluate(() => (window as any).saveInvoice());
+    await page.waitForFunction(() => document.getElementById('toast')?.classList.contains('show'));
+
+    const saved = repo.getInvoiceData(invoiceId);
+    assert.equal(saved?.items[0].iiko_product_id, 'goods-tom');
+    assert.equal(saved?.items[1].iiko_product_id, 'goods-cuc');
+    assert.equal(saved?.items[2].iiko_product_id, 'goods-parm');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Playwright: a queued invoice says so and offers to send now', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'p1', name: 'Томаты', unit: 'кг' }],
+    failDraft: () => ({ message: 'Нет связи с iiko', retryable: true })
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
+    total_written: 100, items: [{ name: 'Томаты', qty: 1, unit: 'кг', price: 100, sum: 100 }] },
+    { userId: 123, chatId: 123 });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-queue';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  await page.locator('#review-all').click();
+  await page.locator('#send-iiko').click();
+  await page.getByText('В очереди на отправку', { exact: true }).waitFor();
+  assert.equal(await page.locator('#send-iiko').textContent(), 'Отправить сейчас');
+
+  await page.locator('#supplier-input').fill('Другая ферма');
+  await page.evaluate('saveInvoice()');
+  await page.getByText('Черновик', { exact: true }).waitFor();
+  assert.equal(await page.locator('#send-iiko').textContent(), 'Создать черновик в iiko');
+  assert.equal(workflow.sendQueue.has(invoiceId), false);
+});
+
+async function openSentInvoice(t: import('node:test').TestContext, botToken: string) {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'p1', name: 'Томаты', unit: 'кг' }, { id: 'p2', name: 'Лук', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({ date: '02.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Томаты', qty: 2, unit: 'кг', price: 100, sum: 200 }, { name: 'Лук', qty: 1, unit: 'кг', price: 50, sum: 50 }] },
+    { userId: 123, chatId: 123 });
+  await workflow.confirmAndSync(invoiceId);
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  return { repo, iiko, page, invoiceId, url: `${webAppOrigin}/?invoiceId=${invoiceId}` };
+}
+
+test('Playwright: a sent invoice is compared with iiko and its draft is rewritten from the editor', async t => {
+  const { repo, iiko, page, invoiceId, url } = await openSentInvoice(t, 'playwright-sent');
+  const document = [...iiko.documents.values()][0];
+  document.lines[0] = { ...document.lines[0], qty: 5, sum: 500 };
+  const questions: string[] = [];
+  page.on('dialog', dialog => { questions.push(dialog.message()); void dialog.accept(); });
+
+  await page.goto(url);
+  await page.locator('#iiko-differences li').first().waitFor();
+  assert.match(await page.locator('#iiko-differences').innerText(), /Томаты.*в iiko 5/);
+  assert.equal(await page.locator('#item-card-0 .stepper-input').isDisabled(), true);
+
+  await page.getByRole('button', { name: 'Изменить накладную' }).click();
+  assert.equal(await page.locator('#fallback-bottom-bar').isVisible(), false);
+  await page.locator('#item-card-0 .stepper-input').fill('3');
+  await page.locator('#item-card-1 .btn-del').click();
+  assert.equal(repo.getInvoiceData(invoiceId)!.items.length, 2);
+  await page.getByRole('button', { name: 'Обновить черновик в iiko' }).click();
+  await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor();
+
+  assert.match(questions[0], /Заменить черновик.*1 поз.*300/s);
+  assert.match(questions[0], /отличается/);
+  assert.equal(iiko.documents.size, 1);
+  assert.deepEqual([...iiko.documents.values()][0].lines.map(line => line.qty), [3]);
+  assert.deepEqual(repo.getInvoiceData(invoiceId)!.items.map(item => item.qty), [3]);
+  assert.equal(await page.locator('#items-list .item-card').count(), 1);
+  assert.equal(await page.locator('#item-card-0 .stepper-input').isDisabled(), true);
+  assert.equal(await page.locator('#iiko-apply-panel').isVisible(), false);
+});
+
+test('Playwright: cancelling an edit restores the invoice and a posted document is view only', async t => {
+  const { repo, iiko, page, invoiceId, url } = await openSentInvoice(t, 'playwright-posted');
+  await page.goto(url);
+  await page.getByRole('button', { name: 'Изменить накладную' }).click();
+  await page.locator('#item-card-0 .stepper-input').fill('9');
+  page.once('dialog', dialog => void dialog.accept());
+  await page.getByRole('button', { name: 'Отмена' }).click();
+  await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor();
+  assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '2');
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].qty, 2);
+
+  [...iiko.documents.values()][0].status = 'PROCESSED';
+  await page.getByRole('button', { name: 'Проверить в iiko' }).click();
+  await page.locator('#iiko-state', { hasText: 'проведён' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Изменить накладную' }).isVisible(), false);
 });

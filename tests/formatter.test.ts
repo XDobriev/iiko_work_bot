@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { escapeHtml, formatInvoiceMessage, formatDailyStats } from '../src/bot/formatter.js';
-import { InvoiceData, HistoricalComparison } from '../types/index.js';
+import { InvoiceData, HistoricalComparison } from '../src/types/index.js';
 
 test('escapeHtml properly escapes HTML special characters', () => {
   assert.strictEqual(escapeHtml('Tom & Jerry <script>alert("xss")</script> > 5'), 'Tom &amp; Jerry &lt;script&gt;alert("xss")&lt;/script&gt; &gt; 5');
@@ -53,16 +53,30 @@ test('formatInvoiceMessage formats header, table, and duplicate alert', () => {
   assert.match(msg, /Склад Кухня/);
 
   // Duplicate warning
-  assert.match(msg, /ВНИМАНИЕ: Возможный дубликат!/);
-  assert.match(msg, /ранее ID #42/);
+  assert.match(msg, /Возможный дубль накладной #42/);
 
-  // Table
-  assert.match(msg, /<pre>#  Наименование/);
-  assert.match(msg, /ИТОГО:\s*6600/);
+  // Total and lines
+  assert.match(msg, /<b>6\s600 ₽<\/b>/);
+  assert.match(msg, /Говядина мякоть — 10 кг × 600 = <b>6\s000 ₽<\/b>/);
 
-  // Price comparison
-  assert.match(msg, /Сверка с предыдущими ценами:/);
-  assert.match(msg, /🔺 <b>Говядина мякоть<\/b>: <b>600 ₽\/кг<\/b> \(\+50 ₽ \/ \+9\.1% к 01\.11\.2026\)/);
+  // Price change sits under its line
+  assert.match(msg, /Говядина мякоть[^\n]*\n\s+↳ 🔺 \+50 ₽ \(\+9,1%\) к 01\.11\.2026/);
+});
+
+test('Telegram card preserves fractional quantities and kopecks in split totals', () => {
+  const msg = formatInvoiceMessage(5, {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [
+      { name: 'Лук', qty: 0.125, price: 99.95, sum: 12.49, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'Перчатки', qty: 1, price: 20.25, sum: 20.25, unit: 'уп', warehouse: 'household' }
+    ]
+  }, {
+    isDuplicate: false, priceComparisons: [], totalPriceDelta: 0, mathDiscrepancy: false, discrepancyDiff: 0
+  });
+  assert.match(msg, /0,125 кг × 99,95 = <b>12,49 ₽/);
+  assert.match(msg, /Склад Кухня<\/b> · 12,49 ₽/);
+  assert.match(msg, /Хоз склад<\/b> · 20,25 ₽/);
+  assert.match(msg, /<b>32,74 ₽<\/b>/);
 });
 
 test('formatInvoiceMessage formats large invoices cleanly and detects math discrepancy', () => {
@@ -89,10 +103,8 @@ test('formatInvoiceMessage formats large invoices cleanly and detects math discr
 
   const msg = formatInvoiceMessage(102, data, comparison);
   assert.match(msg, /Хоз склад/);
-  assert.match(msg, /<pre>#  Наименование/);
-  assert.match(msg, /ИТОГО:\s*1840/);
-  assert.match(msg, /⚠️ <b>Расхождение в сумме!<\/b>/);
-  assert.match(msg, /разница: 340 ₽/);
+  assert.match(msg, /<b>1\s840 ₽<\/b>/);
+  assert.match(msg, /На чеке 1\s500 ₽, по строкам 1\s840 ₽ \(разница 340 ₽\)/);
 });
 
 test('formatDailyStats handles empty and filled reports', () => {
@@ -140,7 +152,21 @@ test('formatDailyStats handles empty and filled reports', () => {
   assert.match(withManySuppliers, /Молочный комбинат/);
 });
 
-test('formatInvoiceMessage wraps multiple price comparisons in expandable blockquote', () => {
+test('Telegram daily reports keep totals visible with a long supplier list', () => {
+  const suppliers = Array.from({ length: 130 }, (_, index) => ({
+    supplier: `Поставщик с длинным названием & филиал ${index}`, count: 1, total: 25.5
+  }));
+  const report = formatDailyStats({
+    date: '08.12.2026', totalInvoices: 130, totalSpend: 3315, kitchenSpend: 3315,
+    householdSpend: 0, supplierCount: suppliers.length, suppliers
+  });
+  assert.ok(report.length <= 4096);
+  assert.match(report, /Общая сумма закупок/);
+  assert.match(report, /Ещё поставщиков: \d+/);
+  assert.match(report, /<\/blockquote>/);
+});
+
+test('formatInvoiceMessage puts each price change under its own line', () => {
   const data: InvoiceData = {
     date: '16.11.2026',
     supplier: 'Овощной рай',
@@ -184,7 +210,6 @@ test('formatInvoiceMessage wraps multiple price comparisons in expandable blockq
   };
 
   const msg = formatInvoiceMessage(105, data, comp);
-  assert.match(msg, /<blockquote expandable>/);
-  assert.match(msg, /🔺 <b>Помидоры<\/b>/);
-  assert.match(msg, /🔺 <b>Огурцы<\/b>/);
+  assert.match(msg, /Помидоры[^\n]*\n\s+↳ 🔺 \+50 ₽ \(\+25%\)/);
+  assert.match(msg, /Огурцы[^\n]*\n\s+↳ 🔺 \+30 ₽ \(\+20%\)/);
 });

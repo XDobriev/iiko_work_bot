@@ -132,7 +132,9 @@ test('bot callback dispatcher answers busy callback without errors', async () =>
     username: 'test_bot',
     can_join_groups: true,
     can_read_all_group_messages: true,
-    supports_inline_queries: false
+    supports_inline_queries: false,
+    can_connect_to_business: false, has_main_web_app: false, has_topics_enabled: false,
+    allows_users_to_create_topics: false, can_manage_bots: false, supports_join_request_queries: false
   };
 
   const allowedId = config.telegram.allowedUserIds[0] || 123;
@@ -189,7 +191,9 @@ test('bot callback dispatcher debounces rapid duplicate callback clicks', async 
     username: 'test_bot',
     can_join_groups: true,
     can_read_all_group_messages: true,
-    supports_inline_queries: false
+    supports_inline_queries: false,
+    can_connect_to_business: false, has_main_web_app: false, has_topics_enabled: false,
+    allows_users_to_create_topics: false, can_manage_bots: false, supports_join_request_queries: false
   };
 
   const allowedId = config.telegram.allowedUserIds[0] || 123;
@@ -216,7 +220,7 @@ test('bot callback dispatcher debounces rapid duplicate callback clicks', async 
         chat: { id: -1001, type: 'group', title: 'Group' }
       },
       chat_instance: 'instance-1',
-      data: `confirm:${invoiceId}`
+      data: `confirm:${invoiceId}:${workflow.getInvoiceVersion(invoiceId)}`
     }
   };
 
@@ -269,7 +273,7 @@ test('when the card cannot be edited, the sync result is sent as a new message w
       from: { id: allowedId, is_bot: false, first_name: 'Tester' },
       message: { message_id: 50, date: 1700000000, chat: { id: allowedId, type: 'private', first_name: 'T' } },
       chat_instance: 'instance-10',
-      data: `confirm:${invoiceId}`
+      data: `confirm:${invoiceId}:${workflow.getInvoiceVersion(invoiceId)}`
     }
   } as any);
 
@@ -310,7 +314,7 @@ test('if even the result message is rejected, a short message with the document 
       from: { id: allowedId, is_bot: false, first_name: 'Tester' },
       message: { message_id: 51, date: 1700000000, chat: { id: allowedId, type: 'private', first_name: 'T' } },
       chat_instance: 'instance-11',
-      data: `confirm:${invoiceId}`
+      data: `confirm:${invoiceId}:${workflow.getInvoiceVersion(invoiceId)}`
     }
   } as any);
 
@@ -350,7 +354,7 @@ test('fallback message for a partial result is a warning, not a success', async 
     callback_query: {
       id: 'cb-12', from: { id: allowedId, is_bot: false, first_name: 'T' },
       message: { message_id: 52, date: 1700000000, chat: { id: allowedId, type: 'private', first_name: 'T' } },
-      chat_instance: 'i-12', data: `confirm:${invoiceId}`
+      chat_instance: 'i-12', data: `confirm:${invoiceId}:${workflow.getInvoiceVersion(invoiceId)}`
     }
   } as any);
   const fallback = sent.find(t => /частично создана/.test(t));

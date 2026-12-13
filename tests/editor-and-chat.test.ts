@@ -6,7 +6,7 @@ import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 import { HeadlessPresentationAdapter } from '../src/presentation/telegram-adapter.js';
 import { parseCaptionOverrides } from '../src/workflow/edit-commands.js';
-import { renderSyncOutcome } from '../src/bot/invoice-card.js';
+import { editAppliedText, editPromptText, renderSyncOutcome } from '../src/bot/invoice-card.js';
 import { InvoiceData } from '../src/types/index.js';
 import type { InvoiceRecognizer } from '../src/gemini/recognizer.js';
 
@@ -97,7 +97,7 @@ test('editorView bundles invoice, references, matcher analysis and household roo
 
 // --- Edit target -------------------------------------------------------------
 
-test('resolveEditTarget prefers the edit session, then the replied card by message id', () => {
+test('resolveEditTarget prefers the replied card and limits the edit session to its own chat', () => {
   const { repo, workflow } = setup();
   const a = repo.saveInvoice(invoice).invoiceId;
   const b = repo.saveInvoice(invoice).invoiceId;
@@ -112,18 +112,37 @@ test('resolveEditTarget prefers the edit session, then the replied card by messa
   // Unknown id in text is ignored
   assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 1, text: 'Накладная #424242' } }), null);
 
-  // Active session wins
+  // A direct reply targets the card, even when another session is open.
   workflow.saveEditSession(1, { invoiceId: a, cardMessageId: 5, chatId: -100 });
-  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 777 } }), a);
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 777 } }), b);
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100 }), a);
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -200 }), null);
 });
 
 // --- Sync outcome in chat ----------------------------------------------------
+
+test('Telegram editing keeps long invoice templates out of copyable text', () => {
+  const longInvoice = Array.from({ length: 160 }, (_, index) =>
+    `${index + 1}. Позиция с длинным названием: 1 кг * 20`).join('\n');
+  for (const text of [editPromptText(7, longInvoice), editAppliedText(7, 'Готово', longInvoice)]) {
+    assert.ok(text.length <= 4096);
+    assert.match(text, /Полный список позиций доступен в Mini App/);
+    assert.doesNotMatch(text, /<pre><code>/);
+  }
+  assert.match(editPromptText(7, '1. Лук: 1 кг * 20'), /<pre><code>1\. Лук/);
+});
 
 test('renderSyncOutcome: success replaces the card and drops buttons', () => {
   const view = renderSyncOutcome('CARD', { success: true, documentNumber: '0001', isMock: true });
   assert.equal(view.keepButtons, false);
   assert.match(view.cardText || '', /^CARD\n\n✅ <b>Создано в iiko!<\/b>\nНомер накладной: <code>0001<\/code> <i>\(демо-режим\)<\/i>/);
   assert.equal(view.reply, undefined);
+});
+
+test('renderSyncOutcome displays elapsed time for both warehouses together', () => {
+  const view = renderSyncOutcome('CARD', { success: true, durationMs: 12560,
+    documentNumbers: { kitchen: '0001', household: '0002' } });
+  assert.match(view.cardText || '', /0001.*0002.*12,6 с/s);
 });
 
 test('renderSyncOutcome: partial split shows the kitchen document and does not offer a retry', () => {
@@ -135,11 +154,25 @@ test('renderSyncOutcome: partial split shows the kitchen document and does not o
   assert.match(view.reply || '', /хоз упал/);
 });
 
+test('renderSyncOutcome asks staff to verify an uncertain draft before any retry', () => {
+  const firstDraft = renderSyncOutcome('CARD', { success: false, requiresReview: true, documentNumber: '0009' });
+  assert.equal(firstDraft.keepButtons, false);
+  assert.equal(firstDraft.reviewButton, true);
+  assert.match(firstDraft.cardText || '', /Проверьте черновик.*0009/s);
+
+  const partial = renderSyncOutcome('CARD', {
+    success: false, partial: true, requiresReview: true, documentNumbers: { kitchen: 'K-1' }
+  });
+  assert.equal(partial.reviewButton, true);
+  assert.match(partial.cardText || '', /Результат не подтверждён.*Сначала проверьте/s);
+});
+
 test('renderSyncOutcome: unmatched lines and iiko errors keep buttons for a retry', () => {
   assert.equal(renderSyncOutcome('CARD', { success: false, unmatched: ['x'], message: 'm' }).keepButtons, true);
-  const err = renderSyncOutcome('CARD', { success: false, message: '<500>' });
+  const err = renderSyncOutcome('CARD', { success: false, message: '<500>', durationMs: 29156 });
   assert.equal(err.keepButtons, true);
   assert.match(err.reply || '', /&lt;500&gt;/);
+  assert.match(err.reply || '', /Время попытки 29,2 с/);
 });
 
 // --- Caption overrides -------------------------------------------------------

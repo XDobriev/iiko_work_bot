@@ -47,6 +47,26 @@ test('normalizeInvoiceData recalculates line sums and invoiceTotal sums them', (
   assert.equal(total, 350);
 });
 
+test('Telegram commands with an explicit line total preserve that total after saving', () => {
+  const { repo, engine } = setupEngine();
+  const { invoiceId } = repo.saveInvoice({
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 90, sum: 90 }]
+  });
+  assert.equal(engine.applyText(invoiceId, '1: 3 = 100').success, true);
+  assert.equal(engine.applyText(invoiceId, '+ Картофель 7 = 23.45').success, true);
+  assert.deepEqual(repo.getInvoiceData(invoiceId)?.items.map(item => item.sum), [100, 23.45]);
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.total_calculated, 123.45);
+});
+
+test('normalized totals round half a kopeck up', () => {
+  const data = normalizeInvoiceData({
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 0.29, price: 3.5, sum: 0 }]
+  });
+  assert.equal(data.items[0].sum, 1.02);
+});
+
 test('InvoiceMutationEngine blocks mutations when sync is in progress', () => {
   const { repo, engine } = setupEngine(true);
 
@@ -150,6 +170,7 @@ test('InvoiceMutationEngine.toggleWarehouse switches warehouse and supports undo
     date: '16.11.2026',
     supplier: 'База',
     warehouse: 'kitchen',
+    total_written: null,
     items: [{ name: 'Мука', qty: 10, price: 50, sum: 500, warehouse: 'kitchen' }]
   };
   const { invoiceId } = repo.saveInvoice(initialData);
@@ -171,6 +192,7 @@ test('normalizeInvoiceData clamps negative values and classifies by keyword root
     date: '16.11.2026',
     supplier: 'Тест',
     warehouse: 'kitchen',
+    total_written: null,
     items: [
       { name: 'Перчатки латексные', qty: -5, price: -100, sum: 0 },
       { name: 'Помидоры', qty: NaN as any, price: 50, sum: 0 }
@@ -196,6 +218,7 @@ test('InvoiceMutationEngine.applyVoice rejects no-op voice edits without pushing
     date: '16.11.2026',
     supplier: 'База',
     warehouse: 'kitchen',
+    total_written: null,
     items: [{ name: 'Картофель', qty: 10, price: 30, sum: 300 }]
   };
   const { invoiceId } = repo.saveInvoice(initialData);

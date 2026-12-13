@@ -9,7 +9,7 @@ export function webAppFetch(handler: ReturnType<typeof createWebAppRequestHandle
   return async (path: string, init?: {
     method?: string;
     headers?: HeadersInit;
-    body?: Buffer | string | null;
+    body?: Buffer | string | Buffer[] | null;
   }): Promise<Response> => {
     const url = new URL(path, 'http://webapp.test');
     const request = new IncomingMessage(new Socket());
@@ -17,7 +17,11 @@ export function webAppFetch(handler: ReturnType<typeof createWebAppRequestHandle
     request.url = `${url.pathname}${url.search}`;
     request.headers = Object.fromEntries(new Headers(init?.headers));
     request.headers.host ??= url.host;
-    if (init?.body) request.push(init.body);
+    if (Array.isArray(init?.body)) {
+      for (const chunk of init.body) request.push(chunk);
+    } else if (init?.body) {
+      request.push(init.body);
+    }
     request.push(null);
 
     const chunks: Buffer[] = [];

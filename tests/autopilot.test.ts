@@ -469,3 +469,61 @@ test('detectReasoningCapability rejects false-positive thoughtSignature without 
     true
   );
 });
+
+test('rankModels prefers newer non-lite stable models over older preview reasoning and lite models for OCR', () => {
+  const benchmarked: BenchmarkedModel[] = [
+    {
+      name: 'gemini-3-flash-preview',
+      displayName: 'Gemini 3 Flash Preview',
+      ok: true,
+      latencyMs: 741,
+      hasReasoning: true,
+      isAudioSpecialized: false,
+      generation: 3.0,
+      tier: 'reasoning'
+    },
+    {
+      name: 'gemini-3.6-flash',
+      displayName: 'Gemini 3.6 Flash',
+      ok: true,
+      latencyMs: 688,
+      hasReasoning: false,
+      isAudioSpecialized: false,
+      generation: 3.6,
+      tier: 'fast-vision'
+    },
+    {
+      name: 'gemini-3.5-flash',
+      displayName: 'Gemini 3.5 Flash',
+      ok: true,
+      latencyMs: 754,
+      hasReasoning: false,
+      isAudioSpecialized: false,
+      generation: 3.5,
+      tier: 'fast-vision'
+    },
+    {
+      name: 'gemini-3.5-flash-lite',
+      displayName: 'Gemini 3.5 Flash Lite',
+      ok: true,
+      latencyMs: 415,
+      hasReasoning: false,
+      isAudioSpecialized: false,
+      generation: 3.5,
+      tier: 'fast-vision'
+    }
+  ];
+
+  const plan = rankModels(benchmarked);
+  assert.deepStrictEqual(plan.photoModels, [
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3-flash-preview'
+  ]);
+  assert.deepStrictEqual(plan.complexModels, [
+    'gemini-3.6-flash',
+    'gemini-3.5-flash',
+    'gemini-3.5-flash-lite'
+  ]);
+});

@@ -9,11 +9,9 @@ import { InvoiceQueue } from '../src/bot/invoice-queue.js';
 import { getDatabase } from '../src/db/database.js';
 
 test('GeminiInvoiceRecognizer includes userHint in prompt', () => {
-  const recognizer = new GeminiInvoiceRecognizer('dummy-key', ['dummy-model']);
-  // Use private method via any for isolated unit check
-  const prompt = (recognizer as any).buildSystemPrompt({
+  const prompt = GeminiInvoiceRecognizer.buildRecognitionPrompt({
     userHint: 'Хоз склад, обрати внимание на мыло'
-  } as RecognizerOptions, false);
+  });
 
   assert.ok(prompt.includes('Хоз склад, обрати внимание на мыло'));
   assert.ok(prompt.includes('Комментарий/подсказка пользователя к этой накладной'));
@@ -65,6 +63,14 @@ test('processPhotoInvoice passes caption as userHint and applies explicit wareho
   assert.strictEqual(result.data.supplier, 'ИП Смирнов', 'Supplier must be overridden to ИП Смирнов');
   assert.strictEqual(result.data.items[0].warehouse, 'household');
   assert.strictEqual(result.data.items[1].warehouse, 'household');
+  const stored = memDb.prepare('SELECT recognition_source FROM invoices WHERE id = ?')
+    .get(result.invoiceId) as { recognition_source: string };
+  const baseline = JSON.parse(stored.recognition_source);
+  assert.strictEqual(baseline.supplier, 'Оригинальный поставщик');
+  assert.strictEqual(baseline.warehouse, 'kitchen');
+  assert.strictEqual(baseline.date, '15.05.2026');
+  assert.strictEqual(baseline.total_written, 800);
+  assert.strictEqual(baseline.items[0].sum, 300);
 });
 
 test('InvoiceQueue propagates caption to processPhotoInvoice', async () => {

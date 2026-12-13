@@ -1,6 +1,8 @@
 import { Api, Bot, InlineKeyboard } from 'grammy';
 import { config } from '../config.js';
-import type { InvoiceWorkflow, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
+import { invoiceVersion } from '../db/invoices.repo.js';
+import type { InvoiceWorkflow, SentUpdateResult, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
+import type { SendQueueEvent } from '../workflow/send-queue.js';
 import { escapeHtml, clampTelegramHtml } from './formatter.js';
 
 const TELEGRAM_TEXT_LIMIT = 4096;
@@ -12,34 +14,45 @@ function withStatus(fullCardText: string, status: string): string {
   return clampTelegramHtml(fullCardText, Math.max(500, room)) + status;
 }
 
+export function queuedCardText(fullCardText: string, kitchen?: string): string {
+  const done = kitchen ? `\n• 🍽 Склад Кухня: <code>${escapeHtml(kitchen)}</code> уже создан, в очереди хозсклад.` : '';
+  return withStatus(fullCardText,
+    `\n\n🕓 <b>В очереди на отправку</b>\nСвязи с iiko нет. Бот повторит сам в течение 2 часов и напишет результат.${done}`);
+}
+
 /**
  * The invoice card as it lives in a Telegram chat: its keyboards, the texts shown
  * around it (edit prompt, edit result, sync outcome) and keeping the stored card
  * message up to date. Pure text/keyboard builders are exported for unit tests.
  */
 
+export function privateWebAppUrl(chatId?: number): string {
+  return config.webapp.enabled && chatId !== undefined && chatId > 0 ? config.webapp.url : '';
+}
+
 function webAppLink(invoiceId: number, webAppUrl?: string): string | null {
   const rawUrl = webAppUrl !== undefined ? webAppUrl : config.webapp.url;
-  if (!rawUrl || !rawUrl.startsWith('https://')) return null;
-  return rawUrl.includes('?') ? `${rawUrl}&invoiceId=${invoiceId}` : `${rawUrl}?invoiceId=${invoiceId}`;
+  const url = URL.parse(rawUrl);
+  if (url?.protocol !== 'https:' || url.username || url.password) return null;
+  url.searchParams.set('invoiceId', String(invoiceId));
+  return url.href;
 }
 
 export function createInvoiceKeyboard(
   invoiceId: number,
   hasPhoto = true,
   webAppUrl?: string,
-  canUndo = false
+  canUndo = false,
+  version?: string,
+  chatId?: number
 ): InlineKeyboard {
-  const kb = new InlineKeyboard()
-    .text('✅ Создать в iiko', `confirm:${invoiceId}`)
-    .text('❌ Отклонить', `reject:${invoiceId}`)
-    .row();
+  const confirmData = version ? `confirm:${invoiceId}:${version}` : `confirm:${invoiceId}`;
+  const kb = new InlineKeyboard().text('✅ Сверено · Создать в iiko', confirmData).row();
 
   const link = webAppLink(invoiceId, webAppUrl);
-  if (link) {
-    kb.webApp('📱 Редактор (Mini App)', link);
-  } else {
-    kb.text('🎙 Наговорить / Написать правку', `edit:${invoiceId}`);
+  const hasEditor = addEditorButton(kb, invoiceId, 'Сверить и исправить', link, chatId);
+  if (!hasEditor) {
+    kb.text('✏️ Правка в чате', `edit:${invoiceId}`);
   }
 
   kb.text('🔄 Склад', `toggle_wh:${invoiceId}`);
@@ -47,51 +60,129 @@ export function createInvoiceKeyboard(
     kb.text('🖼 Фото', `view_photo:${invoiceId}`);
   }
 
-  // Row 3: quick actions (voice/text assistant & undo)
-  if (link || canUndo) {
-    const row3 = kb.row();
-    if (link) row3.text('🎙 Наговорить / Написать правку', `edit:${invoiceId}`);
-    if (canUndo) row3.text('↩️ Отменить правку', `undo:${invoiceId}`);
-  }
+  // Rejecting stays away from the send button, so it is not tapped by mistake.
+  kb.row();
+  if (hasEditor) kb.text('✏️ Правка в чате', `edit:${invoiceId}`);
+  kb.text('❌ Отклонить', `reject:${invoiceId}`);
+  if (canUndo) kb.row().text('↩️ Отменить правку', `undo:${invoiceId}`);
 
   return kb;
 }
 
-export function createEditKeyboard(invoiceId: number, canUndo = false, webAppUrl?: string): InlineKeyboard {
+function addEditorButton(
+  keyboard: InlineKeyboard, invoiceId: number, text: string, privateLink: string | null, chatId?: number
+): boolean {
+  if (privateLink) keyboard.webApp(text, privateLink);
+  else if (chatId && chatId < 0 && config.webapp.enabled && webAppLink(invoiceId)) {
+    keyboard.text(text, `open_editor:${invoiceId}`);
+  } else return false;
+  return true;
+}
+
+export function createInvoiceEditorKeyboard(invoiceId: number, chatId: number | undefined, editable: boolean): InlineKeyboard | undefined {
+  const kb = new InlineKeyboard();
+  const link = webAppLink(invoiceId, privateWebAppUrl(chatId));
+  return addEditorButton(kb, invoiceId, editable ? 'Сверить и исправить' : 'Сверить накладную', link, chatId) ? kb : undefined;
+}
+
+export function createEditKeyboard(invoiceId: number, canUndo = false, webAppUrl?: string, cardUpdated = true): InlineKeyboard {
   const kb = new InlineKeyboard();
   const link = webAppLink(invoiceId, webAppUrl);
   if (link) kb.webApp('📱 Открыть в Mini App', link).row();
   if (canUndo) kb.text('↩️ Отменить правку', `undo:${invoiceId}`).row();
   kb.text('🗑 Удалить строку...', `del_picker:${invoiceId}`)
     .text('🔙 Завершить', `finish_edit:${invoiceId}`);
+  if (!cardUpdated) kb.row().text('Открыть карточку', `work_invoice:${invoiceId}`);
   return kb;
+}
+
+export function createPhotoKeyboard(invoiceId: number, hasPhoto?: boolean, chatId?: number): InlineKeyboard | undefined {
+  const kb = createInvoiceEditorKeyboard(invoiceId, chatId, false);
+  if (hasPhoto) return (kb || new InlineKeyboard()).text('🖼 Фото', `view_photo:${invoiceId}`);
+  return kb;
+}
+
+export function createIikoReviewKeyboard(invoiceId: number, token: string, hasPhoto = false): InlineKeyboard {
+  const keyboard = new InlineKeyboard()
+    .text('Черновика нет', `retry_reviewed:${invoiceId}:${token}`)
+    .text('Черновик найден', `review_found:${invoiceId}:${token}`);
+  if (hasPhoto) keyboard.row().text('🖼 Фото', `view_photo:${invoiceId}`);
+  return keyboard;
+}
+
+export function createIikoResumeKeyboard(invoiceId: number, version: string, hasPhoto = false, chatId?: number): InlineKeyboard {
+  const keyboard = new InlineKeyboard().text('Отправить хозсклад в iiko', `confirm:${invoiceId}:${version}`);
+  const actions = new InlineKeyboard();
+  addEditorButton(actions, invoiceId, 'Исправить хозсклад', webAppLink(invoiceId, privateWebAppUrl(chatId)), chatId);
+  if (hasPhoto) actions.text('🖼 Фото', `view_photo:${invoiceId}`);
+  if (actions.inline_keyboard[0].length) keyboard.row(...actions.inline_keyboard[0]);
+  return keyboard;
+}
+
+export function createQueuedKeyboard(invoiceId: number, hasPhoto = false, chatId?: number): InlineKeyboard {
+  const keyboard = new InlineKeyboard().text('Отменить отправку', `cancel_send:${invoiceId}`);
+  const actions = new InlineKeyboard();
+  addEditorButton(actions, invoiceId, 'Сверить и исправить', webAppLink(invoiceId, privateWebAppUrl(chatId)), chatId);
+  if (hasPhoto) actions.text('🖼 Фото', `view_photo:${invoiceId}`);
+  if (actions.inline_keyboard[0].length) keyboard.row(...actions.inline_keyboard[0]);
+  return keyboard;
+}
+
+export function iikoResultKeyboard(
+  card: NonNullable<ReturnType<InvoiceWorkflow['getInvoiceCard']>>, result: SyncInvoiceResult, chatId?: number
+): InlineKeyboard | undefined {
+  const { id, raw_json } = card.domain.invoice;
+  if (result.queued) return createQueuedKeyboard(id, card.hasPhoto, chatId);
+  if (result.requiresReview && result.reviewToken) return createIikoReviewKeyboard(id, result.reviewToken, card.hasPhoto);
+  if (result.partial && !result.requiresReview) return createIikoResumeKeyboard(id, invoiceVersion(raw_json), card.hasPhoto, chatId);
+  return createPhotoKeyboard(id, card.hasPhoto, chatId);
+}
+
+export async function showMiniAppIikoResult(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, invoiceId: number, result: SyncInvoiceResult
+): Promise<void> {
+  const card = workflow.getInvoiceCard(invoiceId);
+  if (!card) return;
+  const view = renderSyncOutcome(card.cardText, result);
+  const { telegram_chat_id: chatId, card_message_id: messageId } = card.domain.invoice;
+  if (!view.cardText || !chatId) return;
+  const options = { parse_mode: 'HTML' as const, reply_markup: iikoResultKeyboard(card, result, chatId) };
+  if (messageId) {
+    try {
+      await bot.api.editMessageText(chatId, messageId, view.cardText, options);
+      return;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('message is not modified')) return;
+    }
+  }
+  const message = await bot.api.sendMessage(chatId, view.cardText, options);
+  workflow.updateInvoiceTelegramMessage(invoiceId, chatId, message.message_id);
 }
 
 /** Re-renders the stored card message of an invoice (wherever it was sent). */
 export async function updateTelegramInvoiceCard(
-  bot: Bot,
+  bot: Pick<Bot, 'api'>,
   workflow: InvoiceWorkflow,
-  invoiceId: number,
-  cardText?: string,
-  hasPhoto?: boolean
+  invoiceId: number
 ): Promise<boolean> {
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card) return false;
-
-  const chatId = card.domain.invoice.telegram_chat_id;
-  const messageId = card.domain.invoice.card_message_id;
+  if (['synced', 'rejected', 'needs_review'].includes(card.domain.invoice.status)) return false;
+  const { telegram_chat_id: chatId, card_message_id: messageId, iiko_kitchen_document: kitchen, raw_json: raw } = card.domain.invoice;
   if (!chatId || !messageId) return false;
 
+  const version = invoiceVersion(raw);
+  const queued = workflow.sendQueue.has(invoiceId);
+  const partial = kitchen ? renderSyncOutcome(card.cardText,
+    { success: false, partial: true, documentNumbers: { kitchen } }) : undefined;
+  const text = queued ? queuedCardText(card.cardText, kitchen || undefined) : partial?.cardText || card.cardText;
+  const keyboard = queued
+    ? createQueuedKeyboard(invoiceId, card.hasPhoto, chatId)
+    : kitchen
+      ? createIikoResumeKeyboard(invoiceId, version, card.hasPhoto, chatId)
+      : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId), version, chatId);
   try {
-    await bot.api.editMessageText(chatId, messageId, cardText || card.cardText, {
-      parse_mode: 'HTML',
-      reply_markup: createInvoiceKeyboard(
-        invoiceId,
-        hasPhoto !== undefined ? hasPhoto : card.hasPhoto,
-        undefined,
-        workflow.canUndo(invoiceId)
-      )
-    });
+    await bot.api.editMessageText(chatId, messageId, text, { parse_mode: 'HTML', reply_markup: keyboard });
     return true;
   } catch (err) {
     console.warn(`[Bot] Не удалось обновить сообщение ${messageId} в чате ${chatId}:`, err);
@@ -99,40 +190,89 @@ export async function updateTelegramInvoiceCard(
   }
 }
 
-const EDIT_COMMANDS_HELP =
-  `• <code>1: 15 * 600</code> — изменить строку 1 (кол-во * цена)\n` +
-  `• <code>1 15 600</code> — короткий формат (строка кол-во цена)\n` +
-  `• <code>1 склад хоз</code> — перевести строку на Хоз склад\n` +
-  `• <code>удалить 2</code> — удалить строку 2\n` +
-  `• <code>+ Салфетки 5 * 60</code> — добавить позицию\n` +
-  `• <code>поставщик: Название</code> — сменить поставщика\n\n`;
+/** Tells the chat that drafts of a sent invoice were rewritten from the Mini App. */
+export async function showSentUpdate(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, invoiceId: number, result: SentUpdateResult
+): Promise<void> {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (!invoice?.telegram_chat_id) return;
+  const total = (result.total ?? 0).toLocaleString('ru-RU', { maximumFractionDigits: 2 });
+  await bot.api.sendMessage(invoice.telegram_chat_id,
+    `✏️ <b>Накладная #${invoiceId} изменена в iiko.</b>\nЧерновик: <code>${escapeHtml((result.numbers || []).join(', '))}</code>\nПозиций: ${result.lineCount ?? 0} на ${total} ₽`, {
+      parse_mode: 'HTML',
+      ...(invoice.card_message_id
+        ? { reply_parameters: { message_id: invoice.card_message_id, allow_sending_without_reply: true } } : {})
+    });
+}
 
-/** The "how to edit" prompt shown under a card. `withExamples` adds free-text examples. */
-export function editPromptText(invoiceId: number, editableText: string, withExamples = true): string {
-  const intro = withExamples
-    ? `🎙 <b>Наговорите голосом</b> или <b>напишите свободным текстом:</b>\n` +
-      `• «Помидоры не по 200, а по 180»\n` +
-      `• «Поставщик ИП Ахмедов»\n` +
-      `• «Удали вторую строку и добавь перчатки 2 пачки по 150»\n\n` +
-      `<i>Либо точечной командой:</i>\n`
-    : `🎙 <b>Наговорите голосом</b> или <b>напишите свободным текстом</b> (например: «Помидоры не по 200, а по 180»).\n\n` +
-      `<i>Либо отправьте точечную команду:</i>\n`;
-  return (
+/** Tells the chat what the send queue did: the card is updated and a new message raises a notification. */
+export async function showSendQueueEvent(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, event: SendQueueEvent
+): Promise<void> {
+  const { invoiceId } = event;
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (!invoice?.telegram_chat_id) return;
+  const name = `Накладная #${invoiceId}`;
+  let text: string;
+
+  if (event.kind === 'expired') {
+    await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+    text = `⚠️ <b>${name} не отправлена.</b>\nСвязь с iiko не восстановилась за 2 часа. Нажмите кнопку отправки на карточке, чтобы поставить её в очередь снова.`;
+  } else {
+    const result: SyncInvoiceResult = event.kind === 'result' ? event.result
+      : { success: false, requiresReview: true, reviewToken: event.reviewToken };
+    const card = workflow.getInvoiceCard(invoiceId)!;
+    if (renderSyncOutcome(card.cardText, result).cardText) await showMiniAppIikoResult(bot, workflow, invoiceId, result);
+    else await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+
+    if (result.success) {
+      text = `✅ <b>${name} создана в iiko.</b>\nНомер: <code>${escapeHtml(result.documentNumber || '')}</code>`;
+    } else if (result.queued) {
+      text = `🕓 <b>${name}:</b> черновик кухни №<code>${escapeHtml(result.documentNumbers?.kitchen || '—')}</code> создан, хозсклад остаётся в очереди.`;
+    } else if (result.requiresReview) {
+      text = `⚠️ <b>${name}: проверьте документы в iikoWeb</b> и выберите результат на карточке.`;
+    } else {
+      text = `⚠️ <b>${name} не отправлена.</b>\n${escapeHtml(result.message || 'Ошибка отправки в iiko')}`;
+    }
+  }
+
+  await bot.api.sendMessage(invoice.telegram_chat_id, text, {
+    parse_mode: 'HTML',
+    ...(invoice.card_message_id
+      ? { reply_parameters: { message_id: invoice.card_message_id, allow_sending_without_reply: true } } : {})
+  });
+}
+
+export function withEditableBlock(intro: string, editableText: string, label: string): string {
+  const block = `\n\n${label}\n<pre><code>${escapeHtml(editableText)}</code></pre>`;
+  if (intro.length + block.length <= TELEGRAM_TEXT_LIMIT) return intro + block;
+  return clampTelegramHtml(intro, 3650) +
+    '\n\nПолный список позиций доступен в Mini App.';
+}
+
+/** The "how to edit" prompt shown under a card. */
+export function editPromptText(invoiceId: number, editableText: string): string {
+  return withEditableBlock(
     `✏️ <b>Редактирование накладной #${invoiceId}</b>\n\n` +
-    intro +
-    EDIT_COMMANDS_HELP +
-    `📋 <i>Кликните/тапните по тексту ниже, чтобы скопировать и отредактировать:</i>\n\n` +
-    `<pre><code>${escapeHtml(editableText)}</code></pre>`
+      'Можно написать или наговорить правку.\n' +
+      '<code>1: 10 кг = 5200</code> — количество и сумма.\n' +
+      '<code>товар 1: Куриное филе</code> — поиск в iiko.\n' +
+      '<code>тара 1</code> — единица и тара товара из iiko.\n' +
+      '<code>фасовка 1: 10 кг</code> — вес одной упаковки.\n' +
+      'Начните команду с «запомнить», чтобы использовать правило для этого поставщика в следующих фото.\n' +
+      '<code>память 1</code> — посмотреть запомненное правило.\n' +
+      '<code>забыть фасовку 1</code> или <code>забыть товар 1</code> — убрать правило.',
+    editableText,
+    '📋 <i>Нажмите на текст ниже, чтобы скопировать и отредактировать:</i>'
   );
 }
 
 /** Confirmation after a text/voice edit was applied. */
-export function editAppliedText(invoiceId: number, message: string, editableText: string): string {
-  return (
-    `✅ ${escapeHtml(message)}\n\n` +
-    `⬆️ <b>Карточка накладной #${invoiceId} выше обновлена!</b>\n\n` +
-    `Текущий состав:\n<pre><code>${escapeHtml(editableText)}</code></pre>`
-  );
+export function editAppliedText(invoiceId: number, message: string, editableText: string, cardUpdated = true): string {
+  const status = cardUpdated
+    ? `⬆️ <b>Карточка накладной #${invoiceId} выше обновлена!</b>`
+    : 'Правка сохранена.';
+  return withEditableBlock(`✅ ${escapeHtml(message)}\n\n${status}`, editableText, 'Текущий состав');
 }
 
 export interface SyncOutcomeView {
@@ -143,12 +283,16 @@ export interface SyncOutcomeView {
   react: string;
   /** Whether the card keeps its action buttons (retryable failure). */
   keepButtons: boolean;
+  reviewButton?: boolean;
   /** Leave the card's keyboard untouched (another sync of this invoice is still running). */
   leaveMarkup?: boolean;
+  queued?: boolean;
 }
 
 /** How a sync result is shown in the chat. */
 export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResult): SyncOutcomeView {
+  const timing = result.durationMs == null || result.isMock ? ''
+    : `\n${result.success ? 'Отправка в iiko заняла' : 'Время попытки'} ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
   if (result.success) {
     const modeNotice = result.isMock ? ' <i>(демо-режим)</i>' : '';
     const warnings = result.unitWarnings || [];
@@ -163,8 +307,12 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     return {
       react: '✅',
       keepButtons: false,
-      cardText: withStatus(fullCardText, `\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`)
+      cardText: withStatus(fullCardText, `\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${timing}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`)
     };
+  }
+
+  if (result.queued) {
+    return { react: '👌', keepButtons: false, queued: true, cardText: queuedCardText(fullCardText, result.documentNumbers?.kitchen) };
   }
 
   if (result.inProgress) {
@@ -180,17 +328,40 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     return {
       react: '⚠️',
       keepButtons: false,
-      reply: `⚠️ <b>Накладная уже была создана в iiko!</b>\n${escapeHtml(result.message || '')}`
+      reply: `⚠️ <b>Накладная уже была отправлена в iiko.</b>${result.documentNumber ? `\n${escapeHtml(result.documentNumber)}` : ''}`
     };
+  }
+
+  if (result.rejected) {
+    return { react: '⚠️', keepButtons: false, reply: escapeHtml(result.message || 'Накладная отклонена.') };
   }
 
   if (result.partial) {
     const kitchenDoc = escapeHtml(result.documentNumbers?.kitchen || result.documentNumber || '—');
+    const householdDoc = result.documentNumbers?.household;
+    const householdStatus = result.requiresReview
+      ? `Результат не подтверждён${householdDoc ? ` · №${escapeHtml(householdDoc)}` : ''}`
+      : 'Ожидает отправки';
+    const nextStep = result.requiresReview
+      ? 'Сначала проверьте документы хозсклада в iikoWeb. Затем выберите результат проверки ниже.'
+      : 'Кнопка ниже отправляет только позиции хозсклада.';
     return {
       react: '⚠️',
       keepButtons: false,
-      cardText: withStatus(fullCardText, `\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>Ошибка отправки</i>\n\n<i>Накладная кухни создана в iikoWeb. Хоз склад не был добавлен во избежание дублирования.</i>`),
-      reply: `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message || '')}\n\n<i>Накладная «Кухня» уже создана в iikoWeb (#${kitchenDoc}). Неотправленные позиции хоз склада можно провести вручную в iikoWeb или прислать отдельным сообщением.</i>`
+      reviewButton: result.requiresReview,
+      cardText: withStatus(fullCardText, `\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>${householdStatus}</i>\n\n<i>${nextStep}</i>`),
+      reply: result.message ? `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message)}${timing}` : undefined
+    };
+  }
+
+  if (result.requiresReview) {
+    const reference = result.documentNumber ? `\nНомер черновика: <code>${escapeHtml(result.documentNumber)}</code>` : '';
+    return {
+      react: '⚠️',
+      keepButtons: false,
+      reviewButton: true,
+      cardText: withStatus(fullCardText,
+        `\n\n⚠️ <b>Проверьте черновик в iikoWeb</b>${reference}\nОткройте «Документы» и проверьте наличие накладной. Затем выберите результат проверки ниже.`)
     };
   }
 
@@ -198,26 +369,29 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     return {
       react: '⚠️',
       keepButtons: true,
-      reply: `⚠️ <b>Создание в iiko заблокировано:</b>\n\n${escapeHtml(result.message || 'Обнаружены несопоставленные позиции')}\n\n<i>Откройте [📱 Редактор (Mini App)], выберите товары из номенклатуры и нажмите «Создать в iiko».</i>`
+      reply: `⚠️ <b>Создание в iiko заблокировано:</b>\n\n${escapeHtml(result.message || 'Обнаружены несопоставленные позиции')}\n\n<i>Откройте редактор через /app в личном чате с ботом. Выберите товары, сохраните правки и повторите отправку.</i>`
     };
   }
 
   return {
     react: '⚠️',
     keepButtons: true,
-    reply: `⚠️ <b>Ошибка iiko:</b> ${escapeHtml(result.message || 'Неизвестная ошибка')}`
+    reply: `⚠️ <b>Ошибка iiko:</b> ${escapeHtml(result.message || 'Неизвестная ошибка')}${timing}`
   };
 }
 
 /** Downloads a Telegram file (photo, voice) into memory. */
 export async function downloadTelegramFile(api: Api, fileId: string, what: 'фото' | 'аудио'): Promise<Buffer> {
-  const file = await api.getFile(fileId);
-  if (!file.file_path) {
-    throw new Error(`Не удалось получить путь к ${what} в Telegram.`);
+  const signal = AbortSignal.timeout(60_000);
+  try {
+    // grammY accepts native abort signals at runtime but declares the polyfill type.
+    const file = await api.getFile(fileId, signal as unknown as Parameters<Api['getFile']>[1]);
+    if (!file.file_path) throw new Error(`Не удалось получить путь к ${what} в Telegram.`);
+    const res = await fetch(`https://api.telegram.org/file/bot${config.telegram.token}/${file.file_path}`, { signal });
+    if (!res.ok) throw new Error(`Ошибка загрузки ${what} из Telegram: ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
+  } catch (err) {
+    if (signal.aborted) throw new Error(`Telegram не успел загрузить ${what}. Отправьте его ещё раз.`);
+    throw err;
   }
-  const res = await fetch(`https://api.telegram.org/file/bot${config.telegram.token}/${file.file_path}`);
-  if (!res.ok) {
-    throw new Error(`Ошибка загрузки ${what} из Telegram: ${res.status}`);
-  }
-  return Buffer.from(await res.arrayBuffer());
 }

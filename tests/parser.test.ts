@@ -77,6 +77,9 @@ test('parseInvoiceEditText edits single line with formula and gram pricing', () 
   assert.strictEqual(res3.data?.items[0].qty, 0.5);
   assert.strictEqual(res3.data?.items[0].price, 500); // 250 / 0.5
   assert.strictEqual(res3.data?.items[0].sum, 250);
+  const formula = parseInvoiceEditText('1: 10-3 * 580', initial);
+  assert.equal(formula.data?.items[0].name, 'Говядина');
+  assert.equal(formula.data?.items[0].qty, 7);
 });
 
 test('parseInvoiceEditText supports deleting and adding items', () => {
@@ -125,6 +128,10 @@ test('parseInvoiceEditText supports changing supplier, date and warehouse', () =
   const dateRes = parseInvoiceEditText('дата: 15.11.2026', initial);
   assert.strictEqual(dateRes.success, true);
   assert.strictEqual(dateRes.data?.date, '15.11.2026');
+  assert.equal(parseInvoiceEditText('дата: 2026-11-15', initial).data?.date, '2026-11-15');
+  const invalidDate = parseInvoiceEditText('дата: 31.02.2026', initial);
+  assert.equal(invalidDate.success, false);
+  assert.equal(invalidDate.isDeterministicError, true);
 
   // Change warehouse
   const whRes = parseInvoiceEditText('склад: хоз', initial);
@@ -146,6 +153,7 @@ test('parseInvoiceEditText parses full multi-line block', () => {
     date: '',
     supplier: '',
     warehouse: 'kitchen',
+    total_written: null,
     items: []
   };
 
@@ -159,6 +167,49 @@ test('parseInvoiceEditText parses full multi-line block', () => {
   assert.strictEqual(res.data?.items[0].qty, 50);
   assert.strictEqual(res.data?.items[0].price, 40);
   assert.strictEqual(res.data?.items[0].unit, 'кг');
+
+  const incomplete = parseInvoiceEditText(block.replace('15кг * 180', '15кг * ?'), res.data!);
+  assert.equal(incomplete.success, false);
+  assert.equal(incomplete.isDeterministicError, true);
+  assert.match(incomplete.message, /Томаты/);
+});
+
+test('Telegram templates preserve verified matches and warehouse overrides on unchanged lines', () => {
+  const invoice: InvoiceData = {
+    date: '2026-12-08', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{
+      name: 'Перчатки', qty: 1, price: 99, sum: 99, unit: 'уп', warehouse: 'kitchen',
+      iiko_product_name: 'Перчатки нитриловые', iiko_product_id: 'p1'
+    }]
+  };
+  const fullEdit = parseInvoiceEditText(formatEditableInvoice(invoice).replace('* 99', '* 100'), invoice);
+  assert.equal(fullEdit.data?.date, '2026-12-08');
+  assert.equal(fullEdit.data?.items[0].warehouse, 'kitchen');
+  assert.equal(fullEdit.data?.items[0].iiko_product_id, 'p1');
+  assert.equal(fullEdit.data?.items[0].price, 100);
+
+  for (const command of ['1: Лук 2кг * 50', '1: Лук 2кг = 100', '1: Лук 2кг 50']) {
+    const renamed = parseInvoiceEditText(command, invoice);
+    assert.equal(renamed.data?.items[0].name, 'Лук');
+    assert.equal(renamed.data?.items[0].iiko_product_name, undefined);
+    assert.equal(renamed.data?.items[0].iiko_product_id, undefined);
+  }
+});
+
+test('Telegram templates preserve amounts and original units when copied back', () => {
+  const invoice: InvoiceData = {
+    date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [
+      { name: 'Соль С-17: партия 5', qty: 125, price: 2, sum: 250, unit: 'г' },
+      { name: 'Масло', qty: 0.1255, price: 100, sum: 12.55, unit: 'л' },
+      { name: 'Лук', qty: 0, price: 1, sum: 0, unit: 'кг' }
+    ]
+  };
+  const result = parseInvoiceEditText(formatEditableInvoice(invoice), invoice);
+  assert.equal(result.success, true);
+  assert.equal(result.data?.items[0].name, 'Соль С-17: партия 5');
+  assert.deepEqual(result.data?.items.map(item => [item.qty, item.unit, item.sum]),
+    [[125, 'г', 250], [0.1255, 'л', 12.55], [0, 'кг', 0]]);
 });
 
 test('formatEditableInvoice generates tap-to-copy text format', () => {
@@ -166,6 +217,7 @@ test('formatEditableInvoice generates tap-to-copy text format', () => {
     date: '12.10.2026',
     supplier: 'Бойня',
     warehouse: 'kitchen',
+    total_written: null,
     items: [
       { name: 'Говядина', qty: 10, price: 600, sum: 6000, unit: 'кг' },
       { name: 'Оливки', qty: 2, price: 180, sum: 360, unit: 'бан' }
