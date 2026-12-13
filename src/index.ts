@@ -1,7 +1,7 @@
 import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
-import { downloadTelegramFile, showMiniAppIikoResult } from './bot/invoice-card.js';
+import { downloadTelegramFile, showMiniAppIikoResult, showSendQueueEvent } from './bot/invoice-card.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -154,6 +154,7 @@ async function main() {
       void bot.resumePendingInvoices().catch(err => {
         console.error('⚠️ Не удалось восстановить очередь накладных из SQLite:', err);
       });
+      workflow.sendQueue.start(event => showSendQueueEvent(bot, workflow, event));
       try {
         await bot.api.setMyCommands([
           { command: 'work', description: 'Накладные в работе' },
@@ -197,6 +198,7 @@ async function main() {
     }
     bot.stop();
     dailyBackup?.stop();
+    workflow.sendQueue.stop();
     if (webappInstance) {
       await webappInstance.stop().catch(() => {});
     }

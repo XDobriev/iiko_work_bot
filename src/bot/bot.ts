@@ -17,6 +17,8 @@ import {
   createIikoResumeKeyboard,
   createIikoReviewKeyboard,
   createPhotoKeyboard,
+  createQueuedKeyboard,
+  queuedCardText,
   downloadTelegramFile,
   editAppliedText,
   editPromptText,
@@ -171,7 +173,7 @@ async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, page?: n
   const keyboard = new InlineKeyboard();
   for (const invoice of invoices.slice(0, WORK_PAGE_SIZE)) {
     const action = invoice.status === 'needs_review' ? 'Проверить в iiko' :
-      workflow.isSyncInProgress(invoice.id) ? 'Отправляется' : 'Проверить';
+      workflow.isSyncInProgress(invoice.id) ? 'Отправляется' : invoice.queued ? 'В очереди' : 'Проверить';
     const supplier = invoice.supplier?.replace(/\s+/g, ' ').trim() || 'Поставщик не указан';
     keyboard.text(`${action} · #${invoice.id} ${[...supplier].slice(0, 36).join('')}`, `work_invoice:${invoice.id}`).row();
   }
@@ -217,6 +219,7 @@ async function sendSavedInvoiceCard(
   const needsReview = invoice.status === 'needs_review';
   const kitchen = invoice.iiko_kitchen_document || undefined;
   const document = invoice.iiko_document_id || undefined;
+  const queued = workflow.sendQueue.has(invoiceId);
   const review = needsReview || kitchen
     ? renderSyncOutcome(card.cardText, {
       success: false,
@@ -226,14 +229,16 @@ async function sendSavedInvoiceCard(
       documentNumbers: kitchen ? { kitchen, household: document } : undefined
     })
     : undefined;
-  const message = await reply(review?.cardText || card.cardText, {
+  const message = await reply(queued ? queuedCardText(card.cardText, kitchen) : review?.cardText || card.cardText, {
     parse_mode: 'HTML',
-    reply_markup: needsReview
-      ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto) : undefined)
-      : kitchen
-        ? createIikoResumeKeyboard(invoiceId, invoiceVersion(invoice.raw_json), card.hasPhoto, chatId)
-        : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId),
-          invoiceVersion(invoice.raw_json), chatId)
+    reply_markup: queued
+      ? createQueuedKeyboard(invoiceId, card.hasPhoto, chatId)
+      : needsReview
+        ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto) : undefined)
+        : kitchen
+          ? createIikoResumeKeyboard(invoiceId, invoiceVersion(invoice.raw_json), card.hasPhoto, chatId)
+          : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId),
+            invoiceVersion(invoice.raw_json), chatId)
   });
   workflow.updateInvoiceTelegramMessage(invoiceId, chatId, message.message_id);
   const latest = workflow.getInvoiceCard(invoiceId);
@@ -317,7 +322,7 @@ async function handleConfirm(
     workflow.confirmAndSync(invoiceId, expectedVersion),
     showSyncProgress(ctx, invoiceId)
   ]);
-  if (result.success || result.partial || result.alreadySynced || result.rejected || result.requiresReview) {
+  if (result.success || result.partial || result.alreadySynced || result.rejected || result.requiresReview || result.queued) {
     finishInvoiceSession(ctx, workflow, invoiceId);
   }
   const current = workflow.getInvoiceCard(invoiceId) || card;
@@ -333,6 +338,10 @@ async function handleConfirm(
       try {
         await ctx.reply(view.cardText, { parse_mode: 'HTML', reply_markup: replyMarkup });
       } catch {
+        if (view.queued) {
+          await ctx.reply(`🕓 Накладная #${invoiceId} в очереди на отправку.`, { reply_markup: replyMarkup });
+          return;
+        }
         if (view.reviewButton) {
           await ctx.reply('Проверьте наличие черновика в iikoWeb. Возобновить отправку можно только после проверки.', {
             reply_markup: replyMarkup
@@ -370,6 +379,16 @@ async function showSyncProgress(ctx: Context, invoiceId: number): Promise<void> 
   await ctx.editMessageReplyMarkup({
     reply_markup: new InlineKeyboard().text('⏳ Отправляю в iikoWeb...', `busy:${invoiceId}`)
   }).catch(() => {});
+}
+
+async function handleCancelSend(ctx: Context, bot: Bot, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
+  if (!workflow.sendQueue.cancel(invoiceId)) {
+    await ctx.answerCallbackQuery({ text: workflow.isSyncInProgress(invoiceId)
+      ? 'Накладная уже отправляется в iiko.' : 'Накладной уже нет в очереди.' });
+    return;
+  }
+  await ctx.answerCallbackQuery({ text: 'Отправка отменена' });
+  await updateTelegramInvoiceCard(bot, workflow, invoiceId);
 }
 
 async function handleReject(
@@ -1244,6 +1263,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
           }
           return;
         }
+        case 'cancel_send':
+          return await handleCancelSend(ctx, bot, workflow, invoiceId);
         case 'reject':
           return await handleReject(ctx, workflow, invoiceId);
         case 'edit':

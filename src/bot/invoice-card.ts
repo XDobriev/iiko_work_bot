@@ -2,6 +2,7 @@ import { Api, Bot, InlineKeyboard } from 'grammy';
 import { config } from '../config.js';
 import { invoiceVersion } from '../db/invoices.repo.js';
 import type { InvoiceWorkflow, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
+import type { SendQueueEvent } from '../workflow/send-queue.js';
 import { escapeHtml, clampTelegramHtml } from './formatter.js';
 
 const TELEGRAM_TEXT_LIMIT = 4096;
@@ -11,6 +12,12 @@ const MAX_UNIT_WARNINGS_SHOWN = 5;
 function withStatus(fullCardText: string, status: string): string {
   const room = Math.min(3500, TELEGRAM_TEXT_LIMIT - status.length - 100);
   return clampTelegramHtml(fullCardText, Math.max(500, room)) + status;
+}
+
+export function queuedCardText(fullCardText: string, kitchen?: string): string {
+  const done = kitchen ? `\n• 🍽 Склад Кухня: <code>${escapeHtml(kitchen)}</code> уже создан, в очереди хозсклад.` : '';
+  return withStatus(fullCardText,
+    `\n\n🕓 <b>В очереди на отправку</b>\nСвязи с iiko нет. Бот повторит сам в течение 2 часов и напишет результат.${done}`);
 }
 
 /**
@@ -116,10 +123,20 @@ export function createIikoResumeKeyboard(invoiceId: number, version: string, has
   return keyboard;
 }
 
+export function createQueuedKeyboard(invoiceId: number, hasPhoto = false, chatId?: number): InlineKeyboard {
+  const keyboard = new InlineKeyboard().text('Отменить отправку', `cancel_send:${invoiceId}`);
+  const actions = new InlineKeyboard();
+  addEditorButton(actions, invoiceId, 'Сверить и исправить', webAppLink(invoiceId, privateWebAppUrl(chatId)), chatId);
+  if (hasPhoto) actions.text('🖼 Фото', `view_photo:${invoiceId}`);
+  if (actions.inline_keyboard[0].length) keyboard.row(...actions.inline_keyboard[0]);
+  return keyboard;
+}
+
 export function iikoResultKeyboard(
   card: NonNullable<ReturnType<InvoiceWorkflow['getInvoiceCard']>>, result: SyncInvoiceResult, chatId?: number
 ): InlineKeyboard | undefined {
   const { id, raw_json } = card.domain.invoice;
+  if (result.queued) return createQueuedKeyboard(id, card.hasPhoto, chatId);
   if (result.requiresReview && result.reviewToken) return createIikoReviewKeyboard(id, result.reviewToken, card.hasPhoto);
   if (result.partial && !result.requiresReview) return createIikoResumeKeyboard(id, invoiceVersion(raw_json), card.hasPhoto, chatId);
   return createPhotoKeyboard(id, card.hasPhoto, chatId);
@@ -159,21 +176,60 @@ export async function updateTelegramInvoiceCard(
   if (!chatId || !messageId) return false;
 
   const version = invoiceVersion(raw);
+  const queued = workflow.sendQueue.has(invoiceId);
   const partial = kitchen ? renderSyncOutcome(card.cardText,
     { success: false, partial: true, documentNumbers: { kitchen } }) : undefined;
-  const keyboard = kitchen
-    ? createIikoResumeKeyboard(invoiceId, version, card.hasPhoto, chatId)
-    : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId), version, chatId);
+  const text = queued ? queuedCardText(card.cardText, kitchen || undefined) : partial?.cardText || card.cardText;
+  const keyboard = queued
+    ? createQueuedKeyboard(invoiceId, card.hasPhoto, chatId)
+    : kitchen
+      ? createIikoResumeKeyboard(invoiceId, version, card.hasPhoto, chatId)
+      : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId), version, chatId);
   try {
-    await bot.api.editMessageText(chatId, messageId, partial?.cardText || card.cardText, {
-      parse_mode: 'HTML',
-      reply_markup: keyboard
-    });
+    await bot.api.editMessageText(chatId, messageId, text, { parse_mode: 'HTML', reply_markup: keyboard });
     return true;
   } catch (err) {
     console.warn(`[Bot] Не удалось обновить сообщение ${messageId} в чате ${chatId}:`, err);
     return false;
   }
+}
+
+/** Tells the chat what the send queue did: the card is updated and a new message raises a notification. */
+export async function showSendQueueEvent(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, event: SendQueueEvent
+): Promise<void> {
+  const { invoiceId } = event;
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (!invoice?.telegram_chat_id) return;
+  const name = `Накладная #${invoiceId}`;
+  let text: string;
+
+  if (event.kind === 'expired') {
+    await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+    text = `⚠️ <b>${name} не отправлена.</b>\nСвязь с iiko не восстановилась за 2 часа. Нажмите кнопку отправки на карточке, чтобы поставить её в очередь снова.`;
+  } else {
+    const result: SyncInvoiceResult = event.kind === 'result' ? event.result
+      : { success: false, requiresReview: true, reviewToken: event.reviewToken };
+    const card = workflow.getInvoiceCard(invoiceId)!;
+    if (renderSyncOutcome(card.cardText, result).cardText) await showMiniAppIikoResult(bot, workflow, invoiceId, result);
+    else await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+
+    if (result.success) {
+      text = `✅ <b>${name} создана в iiko.</b>\nНомер: <code>${escapeHtml(result.documentNumber || '')}</code>`;
+    } else if (result.queued) {
+      text = `🕓 <b>${name}:</b> черновик кухни №<code>${escapeHtml(result.documentNumbers?.kitchen || '—')}</code> создан, хозсклад остаётся в очереди.`;
+    } else if (result.requiresReview) {
+      text = `⚠️ <b>${name}: проверьте документы в iikoWeb</b> и выберите результат на карточке.`;
+    } else {
+      text = `⚠️ <b>${name} не отправлена.</b>\n${escapeHtml(result.message || 'Ошибка отправки в iiko')}`;
+    }
+  }
+
+  await bot.api.sendMessage(invoice.telegram_chat_id, text, {
+    parse_mode: 'HTML',
+    ...(invoice.card_message_id
+      ? { reply_parameters: { message_id: invoice.card_message_id, allow_sending_without_reply: true } } : {})
+  });
 }
 
 export function withEditableBlock(intro: string, editableText: string, label: string): string {
@@ -219,6 +275,7 @@ export interface SyncOutcomeView {
   reviewButton?: boolean;
   /** Leave the card's keyboard untouched (another sync of this invoice is still running). */
   leaveMarkup?: boolean;
+  queued?: boolean;
 }
 
 /** How a sync result is shown in the chat. */
@@ -241,6 +298,10 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
       keepButtons: false,
       cardText: withStatus(fullCardText, `\n\n✅ <b>Создано в iiko!</b>\n${docInfo}${modeNotice}${timing}${unitNotice}\n<i>Зайдите в iikoWeb и проведите документы.</i>`)
     };
+  }
+
+  if (result.queued) {
+    return { react: '👌', keepButtons: false, queued: true, cardText: queuedCardText(fullCardText, result.documentNumbers?.kitchen) };
   }
 
   if (result.inProgress) {
