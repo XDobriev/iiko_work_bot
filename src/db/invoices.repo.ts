@@ -63,6 +63,18 @@ export interface SupplierItemRule extends SupplierItemKey {
 export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean };
 export type ConfirmedSupplierPhoto = { id: number; date: string; source: string; approved: string };
 
+/** A confirmed invoice waiting for iiko to become reachable. Times are epoch milliseconds. */
+export interface SendQueueEntry {
+  invoiceId: number;
+  version: string;
+  attempts: number;
+  queuedAt: number;
+  nextAttemptAt: number;
+}
+
+const SEND_QUEUE_COLUMNS = `invoice_id AS invoiceId, version, attempts,
+  queued_at AS queuedAt, next_attempt_at AS nextAttemptAt`;
+
 type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review' | 'partially_synced';
 
 export type CommitEditOutcome =
@@ -1161,13 +1173,37 @@ export class InvoicesRepository {
     return stmt.all(restaurantId, chatId ?? null, chatId ?? null, limit) as unknown as InvoiceRecord[];
   }
 
+  queueSend(entry: SendQueueEntry): void {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO iiko_send_queue (invoice_id, version, attempts, queued_at, next_attempt_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(entry.invoiceId, entry.version, entry.attempts, entry.queuedAt, entry.nextAttemptAt);
+  }
+
+  getQueuedSend(invoiceId: number): SendQueueEntry | undefined {
+    const row = this.db.prepare(`SELECT ${SEND_QUEUE_COLUMNS} FROM iiko_send_queue WHERE invoice_id = ?`).get(invoiceId);
+    return row ? { ...(row as unknown as SendQueueEntry) } : undefined;
+  }
+
+  removeQueuedSend(invoiceId: number): boolean {
+    return this.db.prepare('DELETE FROM iiko_send_queue WHERE invoice_id = ?').run(invoiceId).changes > 0;
+  }
+
+  listQueuedSends(): SendQueueEntry[] {
+    const rows = this.db.prepare(`SELECT ${SEND_QUEUE_COLUMNS} FROM iiko_send_queue ORDER BY next_attempt_at, invoice_id`).all();
+    return rows.map(row => ({ ...(row as unknown as SendQueueEntry) }));
+  }
+
   getInvoiceWorkList(chatId: number, limit: number, offset: number) {
-    const invoices = this.db.prepare(`
-      SELECT id, supplier, status FROM invoices
+    const rows = this.db.prepare(`
+      SELECT id, supplier, status,
+        EXISTS (SELECT 1 FROM iiko_send_queue s WHERE s.invoice_id = invoices.id) AS queued
+      FROM invoices
       WHERE telegram_chat_id = ? AND status IN ('pending', 'confirmed', 'needs_review')
       ORDER BY (status = 'needs_review') DESC, id DESC
       LIMIT ? OFFSET ?
-    `).all(chatId, limit, offset) as Array<Pick<InvoiceRecord, 'id' | 'supplier' | 'status'>>;
+    `).all(chatId, limit, offset) as Array<Pick<InvoiceRecord, 'id' | 'supplier' | 'status'> & { queued: number }>;
+    const invoices = rows.map(row => ({ ...row, queued: Boolean(row.queued) }));
     const queued = this.db.prepare(`
       SELECT COUNT(*) AS count FROM telegram_invoice_queue q
       WHERE q.chat_id = ? AND q.failed = 0 AND NOT EXISTS (

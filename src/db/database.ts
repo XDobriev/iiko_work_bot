@@ -196,6 +196,22 @@ export function getDatabase(customPath?: string): DatabaseSync {
       UNIQUE (chat_id, message_id)
     );
 
+    CREATE TABLE IF NOT EXISTS iiko_send_queue (
+      invoice_id INTEGER PRIMARY KEY REFERENCES invoices(id) ON DELETE CASCADE,
+      version TEXT NOT NULL,
+      attempts INTEGER NOT NULL,
+      queued_at INTEGER NOT NULL,
+      next_attempt_at INTEGER NOT NULL
+    );
+
+    -- Only the confirmed version may be sent: any edit, rejection or sync cancels the job.
+    CREATE TRIGGER IF NOT EXISTS iiko_send_queue_cancel
+    AFTER UPDATE OF raw_json, status ON invoices
+    WHEN OLD.raw_json IS NOT NEW.raw_json OR NEW.status IN ('synced', 'rejected')
+    BEGIN
+      DELETE FROM iiko_send_queue WHERE invoice_id = NEW.id;
+    END;
+
     -- Persistent snapshot of official iiko reference lists (products, suppliers, storages/meta)
     CREATE TABLE IF NOT EXISTS iiko_reference_cache (
       kind TEXT PRIMARY KEY,
