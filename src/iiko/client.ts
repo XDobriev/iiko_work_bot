@@ -4,7 +4,9 @@ import {
   CatalogContainer, CatalogProduct, checkUnitMismatch, convertMetricAmount, findUniqueIikoName,
   getUnitCategory, metricUnitFactor, normalizeIikoName, tokenizeName
 } from './matcher.js';
-import { IikoDraft, IikoDraftResult, IikoGetProductsOptions, IikoTransport } from './transport.js';
+import {
+  IikoDocument, IikoDocumentLine, IikoDraft, IikoDraftPreview, IikoDraftResult, IikoGetProductsOptions, IikoTransport
+} from './transport.js';
 import { invoiceDateInMoscow, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 
 type ProductTemplate = {
@@ -108,6 +110,28 @@ const BASE_HEADERS: Record<string, string> = {
   'Accept-Language': 'ru-RU'
 };
 
+interface PreparedDraft {
+  header: {
+    dateIncoming: string; supplier: string; storage: string; incomingDocumentNumber: string | null;
+  } & Record<string, unknown>;
+  items: Array<Record<string, unknown> & { amount: number; price: number }>;
+  unitWarnings: string[];
+  supplierName: string;
+  storageName: string;
+  lines: IikoDocumentLine[];
+}
+
+/** Fields of a stored document that an update leaves as a person set them in iikoWeb. */
+const KEPT_ON_UPDATE = [
+  'documentNumber', 'comment', 'conception', 'store', 'externalOrderNumber', 'transportInvoiceNumber',
+  'invoice', 'invoiceDate', 'dueDate', 'paymentInvoiceNumber'
+] as const;
+
+const DOCUMENT_MARK = 'Создано iiko-bot';
+
+const shiftDay = (date: string, days: number) =>
+  new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
 /**
  * HTTP adapter of IikoTransport for the iikoWeb public API (https://<domain>.iikoweb.ru/api/...).
  * Auth is a cookie session obtained via POST /api/auth/login.
@@ -116,7 +140,7 @@ const BASE_HEADERS: Record<string, string> = {
  */
 /** Comment of the iiko document: always marks the bot, then the notes recognized on the invoice. */
 export function draftComment(notes?: string | null): string {
-  const marker = 'Создано iiko-bot';
+  const marker = DOCUMENT_MARK;
   return notes && notes.trim() ? `${marker}. ${notes.trim()}` : `${marker} из фото накладной`;
 }
 
@@ -564,154 +588,169 @@ export class IikoClient implements IikoTransport {
     return this.findEntityByName(list, rawName);
   }
 
-  async createDraft(draft: IikoDraft): Promise<IikoDraftResult> {
+  /** Everything up to the first write: reference lookups, unit checks and the iiko payload. */
+  private async prepareDraft(draft: IikoDraft): Promise<PreparedDraft | { failure: IikoDraftResult }> {
     const invoice = draft.data;
     if (!this.isConfigured()) {
-      return { success: false, message: 'iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).' };
+      return { failure: { success: false, message: 'iiko не настроен (IIKO_URL / IIKO_LOGIN / IIKO_PASSWORD).' } };
     }
     const isoDate = invoice.date?.trim() ? normalizeInvoiceDate(invoice.date) : invoiceDateInMoscow();
     if (!isoDate) {
-      return { success: false, message: `Проверьте дату «${invoice.date}». Укажите существующую дату в формате ДД.ММ.ГГГГ.` };
+      return { failure: { success: false, message: `Проверьте дату «${invoice.date}». Укажите существующую дату в формате ДД.ММ.ГГГГ.` } };
     }
 
     const lines = draft.lines.filter((l): l is typeof l & { productId: string } => Boolean(l.productId));
     if (!lines.length) {
-      return { success: false, message: 'Ни один товар не найден в номенклатуре iiko.' };
+      return { failure: { success: false, message: 'Ни один товар не найден в номенклатуре iiko.' } };
     }
     if (lines.length !== draft.lines.length) {
       const missing = draft.lines.filter(l => !l.productId).map(l => l.name);
       return {
-        success: false,
+        failure: { success: false,
         message: `Позиции не сопоставлены с номенклатурой iiko: ${missing.join(', ')}. Накладная не создана, чтобы в iiko не попал неполный документ.`
-      };
+      } };
     }
 
+    // Run reference lookups sequentially on one keep-alive connection instead of opening parallel sockets.
+    const suppliersWasCached = Boolean(this.cachedSuppliers && Date.now() - this.suppliersCachedAt < this.REFERENCE_CACHE_TTL_MS);
+    let suppliers = await this.getSuppliers(false);
+    let supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
+    if (!supplier && suppliersWasCached) {
+      suppliers = await this.getSuppliers(true);
+      supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
+    }
+    if (!supplier) {
+      return {
+        failure: { success: false,
+        message: `Не удалось определить поставщика «${invoice.supplier}». Укажите полное название из справочника iikoWeb.`
+      } };
+    }
+
+    const resolveStorage = (list: IikoStorage[]) => {
+      const household = invoice.warehouse === 'household';
+      const keywords = household ? ['хоз', 'household'] : ['кухн', 'kitchen'];
+      const matches = list.filter(s => keywords.some(k => s.name.toLowerCase().includes(k)));
+      const canonicalNames = household ? ['хоз склад', 'хоз', 'household'] : ['склад кухня', 'кухня', 'kitchen'];
+      const exact = matches.filter(s => canonicalNames.includes(normalizeIikoName(s.name)));
+      return exact.length ? exact : matches;
+    };
+
+    const warehouse = invoice.warehouse === 'household' ? 'Хоз склад' : 'Кухня';
+    const storagesWasCached = Boolean(this.cachedStorages && Date.now() - this.storagesCachedAt < this.REFERENCE_CACHE_TTL_MS);
+    let storages = await this.getStorages(false);
+    let [storage, second] = resolveStorage(storages);
+    if ((!storage || second) && storagesWasCached) {
+      storages = await this.getStorages(true);
+      [storage, second] = resolveStorage(storages);
+    }
+    if (!storage) {
+      return { failure: { success: false, message: `Склад «${warehouse}» не найден в iiko. Проверьте название склада в iikoWeb.` } };
+    }
+    if (second) {
+      return { failure: { success: false, message: `В iiko найдено несколько складов «${warehouse}». Уточните название склада в iikoWeb.` } };
+    }
+
+    const conceptionId = await this.getDefaultConceptionId(false);
+    const storeId = await this.getDefaultStoreId(false);
+
+    const templates = await this.request<ProductTemplate[]>('/api/documents/product/ids', {
+      method: 'POST',
+      body: lines.map(l => l.productId)
+    });
+    const templateById = new Map(templates.map(t => [t.id, t]));
+    const withoutTemplate = lines.filter(line => !templateById.has(line.productId));
+    if (withoutTemplate.length) {
+      return {
+        failure: { success: false,
+        message: `В iiko нет данных для позиций: ${withoutTemplate.map(line => line.name).join(', ')}. Проверьте номенклатуру.`
+      } };
+    }
+
+    const unitWarnings: string[] = [];
+    const items: PreparedDraft['items'] = [];
+    for (const line of lines) {
+      const template = templateById.get(line.productId);
+      let { qty, price } = line;
+      if (line.source) {
+        const pack = line.source.container;
+        if (pack && (template?.unitName?.trim() !== line.source.unit ||
+          !activeContainers(template?.containers).some(c => c.id === pack.id && c.count === pack.count))) {
+          return { failure: { success: false, message: `Тара или единица «${line.name}» изменилась в iiko. Обновите справочник и выберите тару заново.` } };
+        }
+        const unit = template?.unitName?.trim() || line.source.catalogUnit;
+        const category = getUnitCategory(line.source.unit);
+        if (!unit && (category === 'weight' || category === 'volume')) {
+          return { failure: { success: false, message: `В iiko отсутствует единица измерения позиции «${line.name}». Проверьте номенклатуру.` } };
+        }
+        const mismatch = checkUnitMismatch(line.source.unit, unit);
+        if (mismatch.mismatch) {
+          return {
+            failure: { success: false,
+            message: `Проверьте единицу измерения позиции «${line.name}». ${mismatch.warning}`
+          } };
+        }
+        const factor = metricUnitFactor(line.source.unit, unit);
+        ({ qty, price } = convertMetricAmount(line.source.qty, line.source.price, factor));
+        if (factor !== 1) {
+          unitWarnings.push(`«${line.name}» для iiko: ${line.source.qty} ${line.source.unit} → ${qty} ${unit}, сумма сохранена.`);
+        }
+      }
+      if (![qty, price, line.sum].every(Number.isFinite)) {
+        return { failure: { success: false, message: `Проверьте количество и цену позиции «${line.name}». Значения слишком велики для iiko.` } };
+      }
+      items.push({
+        ...template,
+        actualAmount: qty,
+        amount: qty,
+        count: qty,
+        price,
+        priceWithoutNds: price,
+        sum: line.sum,
+        sumWithoutNds: line.sum,
+        ndsPercent: 0,
+        id: null,
+        storage: storage.id
+      });
+    }
+
+    const header = {
+      type: 'INCOMING_INVOICE',
+      documentNumber: '',
+      status: 'DRAFT',
+      dateIncoming: `${isoDate}T09:00:00+03:00`,
+      comment: draftComment(invoice.notes),
+      conception: conceptionId,
+      store: storeId,
+      editable: true,
+      isAutomatic: false,
+      invoice: '',
+      invoiceDate: '',
+      incomingDocumentNumber: invoice.supplier_invoice_number?.trim() || null,
+      transportInvoiceNumber: null,
+      externalOrderNumber: null,
+      mapping_value: '',
+      fromExternalService: null,
+      supplier: supplier.id,
+      storage: storage.id
+    };
+
+    return {
+      header, items, unitWarnings,
+      supplierName: supplier.name, storageName: storage.name,
+      lines: lines.map((line, index) => ({
+        productId: line.productId, name: line.name, qty: items[index].amount, price: items[index].price, sum: line.sum
+      }))
+    };
+  }
+
+  async createDraft(draft: IikoDraft): Promise<IikoDraftResult> {
     let createStarted = false;
     let createdId: string | null = null;
     let createdNumber: string | null = null;
     try {
-      // Run reference lookups sequentially on one keep-alive connection instead of opening parallel sockets.
-      const suppliersWasCached = Boolean(this.cachedSuppliers && Date.now() - this.suppliersCachedAt < this.REFERENCE_CACHE_TTL_MS);
-      let suppliers = await this.getSuppliers(false);
-      let supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
-      if (!supplier && suppliersWasCached) {
-        suppliers = await this.getSuppliers(true);
-        supplier = findUniqueIikoName(suppliers, invoice.supplier || '');
-      }
-      if (!supplier) {
-        return {
-          success: false,
-          message: `Не удалось определить поставщика «${invoice.supplier}». Укажите полное название из справочника iikoWeb.`
-        };
-      }
-
-      const resolveStorage = (list: IikoStorage[]) => {
-        const household = invoice.warehouse === 'household';
-        const keywords = household ? ['хоз', 'household'] : ['кухн', 'kitchen'];
-        const matches = list.filter(s => keywords.some(k => s.name.toLowerCase().includes(k)));
-        const canonicalNames = household ? ['хоз склад', 'хоз', 'household'] : ['склад кухня', 'кухня', 'kitchen'];
-        const exact = matches.filter(s => canonicalNames.includes(normalizeIikoName(s.name)));
-        return exact.length ? exact : matches;
-      };
-
-      const warehouse = invoice.warehouse === 'household' ? 'Хоз склад' : 'Кухня';
-      const storagesWasCached = Boolean(this.cachedStorages && Date.now() - this.storagesCachedAt < this.REFERENCE_CACHE_TTL_MS);
-      let storages = await this.getStorages(false);
-      let [storage, second] = resolveStorage(storages);
-      if ((!storage || second) && storagesWasCached) {
-        storages = await this.getStorages(true);
-        [storage, second] = resolveStorage(storages);
-      }
-      if (!storage) {
-        return { success: false, message: `Склад «${warehouse}» не найден в iiko. Проверьте название склада в iikoWeb.` };
-      }
-      if (second) {
-        return { success: false, message: `В iiko найдено несколько складов «${warehouse}». Уточните название склада в iikoWeb.` };
-      }
-
-      const conceptionId = await this.getDefaultConceptionId(false);
-      const storeId = await this.getDefaultStoreId(false);
-
-      const templates = await this.request<ProductTemplate[]>('/api/documents/product/ids', {
-        method: 'POST',
-        body: lines.map(l => l.productId)
-      });
-      const templateById = new Map(templates.map(t => [t.id, t]));
-      const withoutTemplate = lines.filter(line => !templateById.has(line.productId));
-      if (withoutTemplate.length) {
-        return {
-          success: false,
-          message: `В iiko нет данных для позиций: ${withoutTemplate.map(line => line.name).join(', ')}. Проверьте номенклатуру.`
-        };
-      }
-
-      const unitWarnings: string[] = [];
-      const items = [];
-      for (const line of lines) {
-        const template = templateById.get(line.productId);
-        let { qty, price } = line;
-        if (line.source) {
-          const pack = line.source.container;
-          if (pack && (template?.unitName?.trim() !== line.source.unit ||
-            !activeContainers(template?.containers).some(c => c.id === pack.id && c.count === pack.count))) {
-            return { success: false, message: `Тара или единица «${line.name}» изменилась в iiko. Обновите справочник и выберите тару заново.` };
-          }
-          const unit = template?.unitName?.trim() || line.source.catalogUnit;
-          const category = getUnitCategory(line.source.unit);
-          if (!unit && (category === 'weight' || category === 'volume')) {
-            return { success: false, message: `В iiko отсутствует единица измерения позиции «${line.name}». Проверьте номенклатуру.` };
-          }
-          const mismatch = checkUnitMismatch(line.source.unit, unit);
-          if (mismatch.mismatch) {
-            return {
-              success: false,
-              message: `Проверьте единицу измерения позиции «${line.name}». ${mismatch.warning}`
-            };
-          }
-          const factor = metricUnitFactor(line.source.unit, unit);
-          ({ qty, price } = convertMetricAmount(line.source.qty, line.source.price, factor));
-          if (factor !== 1) {
-            unitWarnings.push(`«${line.name}» для iiko: ${line.source.qty} ${line.source.unit} → ${qty} ${unit}, сумма сохранена.`);
-          }
-        }
-        if (![qty, price, line.sum].every(Number.isFinite)) {
-          return { success: false, message: `Проверьте количество и цену позиции «${line.name}». Значения слишком велики для iiko.` };
-        }
-        items.push({
-          ...template,
-          actualAmount: qty,
-          amount: qty,
-          count: qty,
-          price,
-          priceWithoutNds: price,
-          sum: line.sum,
-          sumWithoutNds: line.sum,
-          ndsPercent: 0,
-          id: null,
-          storage: storage.id
-        });
-      }
-
-      const header = {
-        type: 'INCOMING_INVOICE',
-        documentNumber: '',
-        status: 'DRAFT',
-        dateIncoming: `${isoDate}T09:00:00+03:00`,
-        comment: draftComment(invoice.notes),
-        conception: conceptionId,
-        store: storeId,
-        editable: true,
-        isAutomatic: false,
-        invoice: '',
-        invoiceDate: '',
-        incomingDocumentNumber: invoice.supplier_invoice_number?.trim() || null,
-        transportInvoiceNumber: null,
-        externalOrderNumber: null,
-        mapping_value: '',
-        fromExternalService: null,
-        supplier: supplier.id,
-        storage: storage.id
-      };
+      const prepared = await this.prepareDraft(draft);
+      if ('failure' in prepared) return prepared.failure;
+      const { header, items, unitWarnings } = prepared;
 
       createStarted = true;
       const created = await this.request<{ data: { id: string; documentNumber: string } }>('/api/documents/create', {
@@ -773,6 +812,96 @@ export class IikoClient implements IikoTransport {
       }
       const retryable = !createStarted && isRetryableIikoError(err);
       return { success: false, message, ...(retryable ? { retryable } : {}) };
+    }
+  }
+
+  private async readDocument(id: string): Promise<Record<string, any>> {
+    const res = await this.request<{ data?: Record<string, any> }>(`/api/documents/get/${id}?type=INCOMING_INVOICE`);
+    if (!res.data?.id) throw new Error('iiko не вернул документ');
+    return res.data;
+  }
+
+  async findDraftId(number: string, date: string): Promise<string | undefined> {
+    const store = await this.getDefaultStoreId(false);
+    const res = await this.request<{ data?: { documents?: Array<Record<string, any>> } }>(
+      `/api/documents/list?dateFrom=${shiftDay(date, -31)}&dateTo=${shiftDay(date, 31)}&store=${store}`
+    );
+    const ours = (res.data?.documents || []).filter(d => d.type === 'INCOMING_INVOICE' && d.documentNumber === number
+      && String(d.comment || '').startsWith(DOCUMENT_MARK));
+    const alive = ours.filter(d => d.status !== 'DELETED');
+    const found = alive.length ? alive : ours;
+    return found.length === 1 ? String(found[0].id) : undefined;
+  }
+
+  async getDocument(id: string): Promise<IikoDocument> {
+    const doc = await this.readDocument(id);
+    const suppliers = await this.getSuppliers(false);
+    const storages = await this.getStorages(false);
+    return {
+      id: String(doc.id),
+      number: String(doc.documentNumber),
+      status: String(doc.status),
+      editable: doc.editable !== false,
+      date: String(doc.dateIncoming || '').slice(0, 10),
+      supplierId: String(doc.supplier || ''),
+      supplierName: suppliers.find(s => s.id === doc.supplier)?.name || '',
+      supplierNumber: String(doc.incomingDocumentNumber || ''),
+      storageId: String(doc.storage || ''),
+      storageName: storages.find(s => s.id === doc.storage)?.name || '',
+      lines: (Array.isArray(doc.items) ? doc.items : []).map((item: Record<string, any>) => ({
+        productId: String(item.product), name: String(item.name || ''),
+        qty: Number(item.amount), price: Number(item.price), sum: Number(item.sum)
+      }))
+    };
+  }
+
+  async previewDraft(draft: IikoDraft): Promise<IikoDraftPreview> {
+    try {
+      const prepared = await this.prepareDraft(draft);
+      if ('failure' in prepared) return { success: false, message: prepared.failure.message || 'Не удалось подготовить документ' };
+      const { header, lines, supplierName, storageName } = prepared;
+      return {
+        success: true,
+        content: {
+          date: header.dateIncoming.slice(0, 10), supplierId: header.supplier, supplierName,
+          supplierNumber: header.incomingDocumentNumber || '', storageId: header.storage, storageName, lines
+        }
+      };
+    } catch (err) {
+      return { success: false, message: IikoClient.userMessage(err) };
+    }
+  }
+
+  async updateDraft(id: string, draft: IikoDraft): Promise<IikoDraftResult> {
+    let writeStarted = false;
+    try {
+      const current = await this.readDocument(id);
+      if (current.status !== 'DRAFT' || current.editable === false) {
+        return { success: false, message: `Документ №${current.documentNumber} уже проведён или удалён в iiko. Изменить его нельзя.` };
+      }
+      const prepared = await this.prepareDraft(draft);
+      if ('failure' in prepared) return prepared.failure;
+      const { header, items, unitWarnings } = prepared;
+      const sameDay = String(current.dateIncoming).slice(0, 10) === header.dateIncoming.slice(0, 10);
+      const kept = Object.fromEntries(KEPT_ON_UPDATE.map(key => [key, current[key] ?? null]));
+
+      // Saving the whole line list replaces the lines; repeating it cannot create a second document.
+      writeStarted = true;
+      await this.request(`/api/documents/save/${id}`, {
+        method: 'POST',
+        body: {
+          ...header, ...kept, items, fromExternalService: false,
+          dateIncoming: sameDay ? current.dateIncoming : header.dateIncoming
+        }
+      });
+      return { success: true, documentId: id, documentNumber: String(current.documentNumber), unitWarnings };
+    } catch (err: unknown) {
+      const rejected = err instanceof IikoResponseError && err.rejected;
+      return {
+        success: false,
+        message: IikoClient.userMessage(err),
+        ...(writeStarted && !rejected ? { requiresReview: true } : {})
+      };
     }
   }
 }
