@@ -1,5 +1,6 @@
 import { InvoiceData, InvoiceItem, HistoricalComparison, WarehouseType } from '../types/index.js';
 import { DailyStats } from '../db/invoices.repo.js';
+import type { QualityReport } from '../workflow/quality-report.js';
 import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { checkUnitMismatch, getUnitCategory, normalizeIikoName, type CatalogProduct } from '../iiko/matcher.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
@@ -240,6 +241,69 @@ export function formatInvoiceMessage(
   const folded = data.items.length > (sent ? FOLD_SENT_AFTER : FOLD_AFTER);
   const body = list ? `\n\n${folded ? `<blockquote expandable>${list}</blockquote>` : list}` : '';
   return clampTelegramHtml(head.join('\n') + body + tail);
+}
+
+const FAILURE_LABELS = {
+  recognition_failed: 'Модель не распознала накладную',
+  send_no_connection: 'iiko не отвечала',
+  send_rejected: 'iiko отклонила или накладная не прошла проверку',
+  send_uncertain: 'Результат отправки был неизвестен',
+  send_expired: 'Очередь не дождалась связи за 2 часа',
+  update_failed: 'Не удалось изменить черновик'
+};
+
+function daysText(days: number): string {
+  const word = days % 10 === 1 && days % 100 !== 11 ? 'день'
+    : [2, 3, 4].includes(days % 10) && ![12, 13, 14].includes(days % 100) ? 'дня' : 'дней';
+  return `${days} ${word}`;
+}
+
+const percent = (part: number, whole: number) => `${Math.round(part / whole * 100)}%`;
+
+export function formatQualityReport(report: QualityReport): string {
+  const lines = [`📈 <b>Качество и сбои за ${daysText(report.days)}</b>`, '', '<b>Накладные с фото</b>'];
+  if (!report.recognized) {
+    lines.push('За этот период их не было.');
+  } else {
+    lines.push(`Всего ${report.recognized} · отправлено ${report.sent} · отклонено ${report.rejected}`);
+  }
+  if (report.sent) {
+    lines.push(`Отправлено без правок: <b>${report.clean} из ${report.sent}</b> (${percent(report.clean, report.sent)})`);
+    if (report.corrected) {
+      const fields = ([['наименование', report.name], ['количество', report.qty], ['цена', report.price], ['сумма', report.sum]] as const)
+        .filter(([, count]) => count).map(([label, count]) => `${label} ${count}`);
+      lines.push(`Исправлено строк: ${report.corrected} из ${report.lines} (${percent(report.corrected, report.lines)}): ${fields.join(', ')}`);
+    }
+    const other = [
+      report.added ? `добавлено строк ${report.added}` : '', report.removed ? `удалено ${report.removed}` : '',
+      report.supplierFixed ? `поставщик исправлен ${report.supplierFixed}` : '',
+      report.dateFixed ? `дата исправлена ${report.dateFixed}` : ''
+    ].filter(Boolean).join(' · ');
+    if (other) lines.push(other[0].toUpperCase() + other.slice(1));
+  }
+  if (report.suppliers.length) {
+    lines.push('', '<b>По поставщикам</b> (где больше всего правок)',
+      ...report.suppliers.map(s => `• ${escapeHtml(s.supplier)}: ${s.corrected} из ${s.lines} строк`));
+  }
+  if (report.models.length > 1) {
+    lines.push('', '<b>По моделям</b>', ...report.models.map(m => `• ${escapeHtml(m.model)}: без правок ${m.clean} из ${m.sent}`));
+  }
+
+  lines.push('', '<b>Сбои</b>');
+  if (!report.failures.length) lines.push('Сбоев не было.');
+  for (const failure of report.failures) {
+    const count = failure.kind === 'recognition_failed' ? `${failure.events}`
+      : `накладных ${failure.invoices}` + (failure.events > failure.invoices ? `, попыток ${failure.events}` : '');
+    lines.push(`• ${FAILURE_LABELS[failure.kind]}: ${count}`);
+    // A lost connection needs no explanation; the other failures do.
+    if (failure.kind === 'send_no_connection') continue;
+    for (const reason of failure.reasons) {
+      const text = reason.text.length > 120 ? `${reason.text.slice(0, 117)}...` : reason.text;
+      lines.push(`   — ${escapeHtml(text)}${reason.count > 1 ? ` (${reason.count})` : ''}`);
+    }
+  }
+  if (report.since) lines.push(`<i>Учёт сбоев ведётся с ${report.since}</i>`);
+  return clampTelegramHtml(lines.join('\n'));
 }
 
 export function formatDailyStats(stats: DailyStats): string {

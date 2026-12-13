@@ -221,6 +221,17 @@ export function getDatabase(customPath?: string): DatabaseSync {
       DELETE FROM iiko_send_queue WHERE invoice_id = NEW.id;
     END;
 
+    -- Failures for /stats. No foreign key: the history outlives a deleted invoice.
+    CREATE TABLE IF NOT EXISTS bot_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      invoice_id INTEGER,
+      detail TEXT,
+      created_at TEXT DEFAULT (datetime('now', 'localtime'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_bot_events_created ON bot_events(created_at);
+    INSERT INTO bot_events (kind) SELECT 'log_started' WHERE NOT EXISTS (SELECT 1 FROM bot_events WHERE kind = 'log_started');
+
     -- Persistent snapshot of official iiko reference lists (products, suppliers, storages/meta)
     CREATE TABLE IF NOT EXISTS iiko_reference_cache (
       kind TEXT PRIMARY KEY,

@@ -31,6 +31,11 @@
 - **Номенклатура / сопоставление (Matching)** — привязка позиции к продукту iiko (`ProductCatalogMatcher`). **Product mapping** — запомненная пара «сырое имя → продукт iiko».
 - **Демо-режим** — iiko без пароля: черновики фиксируются только локально, номера `MOCK-…`.
 
+## Статистика
+
+- **Отчёт о качестве** — `qualityReport(days)`: `compareRecognition` сравнивает `recognition_source` с отправленной накладной. Модуль `workflow/quality-report.ts`.
+- **Событие сбоя** — строка `bot_events`. Пишется через `recordEvent`, который не прерывает основную операцию.
+
 ## Telegram
 
 - **Карточка накладной** — сообщение с накладной и кнопками; где оно лежит, хранится в `telegram_chat_id` + `card_message_id`. Тексты и клавиатуры — `bot/invoice-card.ts`.

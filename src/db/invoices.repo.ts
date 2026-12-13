@@ -24,6 +24,7 @@ import {
 import { classifyItemWarehouse, partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 import { haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
 import { invoiceDateInMoscow, invoiceDateVariants, normalizeInvoiceDate } from '../workflow/invoice-date.js';
+import type { FailureEvent, FailureKind, QualityRow } from '../workflow/quality-report.js';
 
 export function normalizeName(name: string): string {
   return name
@@ -39,6 +40,12 @@ const SNAPSHOT_LIMIT = 10;
 // Use the same evidence for OCR hints, corrections and supplier packaging.
 const CONFIRMED_DELIVERY = `status = 'synced' AND trim(iiko_document_id) <> ''
   AND iiko_document_id NOT LIKE '%MOCK-%' AND iiko_document_id NOT LIKE '% (Хоз склад:%'`;
+
+/** Error texts can quote request addresses, so keys and bot tokens are cut out before storing. */
+function redact(detail: string): string {
+  return detail.replace(/(key|token)=[^&\s]+/gi, '$1=***').replace(/bot\d+:[\w-]+/g, 'bot***')
+    .replace(/\d{8,}:[\w-]{30,}/g, '***').replace(/AIza[\w-]+/g, '***').replace(/\s+/g, ' ').trim().slice(0, 200);
+}
 
 function csvText(value: string): string {
   const escaped = value.replace(/"/g, '""');
@@ -1120,6 +1127,34 @@ export class InvoicesRepository {
   }
 
   // --- Memory Context & Analytics ---
+
+  /** Never throws: losing a statistics record must not break the operation it describes. */
+  recordEvent(kind: FailureKind, invoiceId?: number, detail?: string): void {
+    try {
+      this.db.prepare('INSERT INTO bot_events (kind, invoice_id, detail) VALUES (?, ?, ?)')
+        .run(kind, invoiceId ?? null, detail ? redact(detail) : null);
+    } catch (err) {
+      console.warn('[Stats] Не удалось записать событие:', err);
+    }
+  }
+
+  getQualityData(days: number, restaurantId = 'beyni'): { rows: QualityRow[]; events: FailureEvent[]; since: string } {
+    const period = `-${days} days`;
+    const rows = this.db.prepare(`
+      SELECT status, model_used AS model, recognition_source AS source, raw_json AS approved,
+        CASE WHEN ${CONFIRMED_DELIVERY} THEN 1 ELSE 0 END AS sent
+      FROM invoices
+      WHERE restaurant_id = ? AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
+        AND created_at >= datetime('now', 'localtime', ?)
+    `).all(restaurantId, period) as unknown as QualityRow[];
+    const events = this.db.prepare(`
+      SELECT kind, invoice_id AS invoiceId, detail FROM bot_events
+      WHERE kind != 'log_started' AND created_at >= datetime('now', 'localtime', ?)
+    `).all(period) as unknown as FailureEvent[];
+    const started = this.db.prepare("SELECT strftime('%d.%m.%Y', MIN(created_at)) AS day FROM bot_events")
+      .get() as { day: string | null };
+    return { rows, events, since: started.day || '' };
+  }
 
   getRecognitionCorrections(restaurantId = 'beyni'): RecognitionCorrection[] {
     const rows = this.db.prepare(`

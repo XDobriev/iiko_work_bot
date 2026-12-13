@@ -96,12 +96,12 @@ export class SendQueue {
     if (domain.invoice.status === 'needs_review') {
       // The process stopped in the middle of an attempt: the draft may already exist.
       this.repo.removeQueuedSend(invoiceId);
+      this.repo.recordEvent('send_uncertain', invoiceId);
       await this.notify({ kind: 'interrupted', invoiceId, reviewToken: domain.invoice.iiko_attempt_token || undefined });
       return;
     }
     if (this.now() > deadline) {
-      this.repo.removeQueuedSend(invoiceId);
-      await this.notify({ kind: 'expired', invoiceId });
+      await this.expire(invoiceId);
       return;
     }
 
@@ -125,8 +125,7 @@ export class SendQueue {
     const attempts = entry.attempts + 1;
     const nextAttemptAt = this.now() + nextDelay(attempts);
     if (nextAttemptAt > deadline) {
-      this.repo.removeQueuedSend(invoiceId);
-      await this.notify({ kind: 'expired', invoiceId });
+      await this.expire(invoiceId);
       return;
     }
     this.repo.queueSend({ ...entry, attempts, nextAttemptAt });
@@ -134,6 +133,12 @@ export class SendQueue {
     if (result.partial && !kitchenBefore) {
       await this.notify({ kind: 'result', invoiceId, result: { ...result, queued: true } });
     }
+  }
+
+  private async expire(invoiceId: number): Promise<void> {
+    this.repo.removeQueuedSend(invoiceId);
+    this.repo.recordEvent('send_expired', invoiceId);
+    await this.notify({ kind: 'expired', invoiceId });
   }
 
   private async notify(event: SendQueueEvent): Promise<void> {

@@ -163,6 +163,7 @@ async function main() {
           { command: 'new', description: 'Начать новую накладную' },
           { command: 'webapp', description: '📱 Сенсорный редактор (Mini App)' },
           { command: 'today', description: '📊 Сводка за сегодня' },
+          { command: 'stats', description: '📈 Качество распознавания и сбои' },
           { command: 'history', description: '📋 Последние накладные' },
           { command: 'invoice', description: '🔎 Открыть накладную по номеру' },
           { command: 'models', description: '🤖 Статус моделей Gemini' },

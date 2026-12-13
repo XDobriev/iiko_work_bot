@@ -8,7 +8,7 @@ import { invoiceVersion, type TelegramInvoiceInput, type TelegramInvoiceQueueEnt
 import { DailyBackup } from '../db/backup.js';
 import { InvoiceWorkflow, InvoiceReports, type InvoiceCard } from '../workflow/invoice-workflow.js';
 import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
-import { clampTelegramHtml, formatDailyStats, escapeHtml } from './formatter.js';
+import { clampTelegramHtml, formatDailyStats, formatQualityReport, escapeHtml } from './formatter.js';
 import { ModelUsageStat } from '../types/index.js';
 import {
   createEditKeyboard,
@@ -1005,6 +1005,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       'ℹ️ <b>Справка по возможностям:</b>\n\n' +
       '• <b>В работе:</b> /work покажет очередь и карточки, которые ждут действий в этом чате.\n' +
       '• <b>Отправленные:</b> /sent покажет накладные в iiko. Черновик можно сверить и изменить в Mini App.\n' +
+      '• <b>Качество и сбои:</b> /stats покажет, что чаще всего приходится править и что не отправилось.\n' +
       '• <b>Фото накладных:</b> отправляйте по одной или пачкой — каждая накладная обрабатывается отдельно.\n' +
       '• <b>Голосовые сообщения:</b> можно надиктовать голосом («Бойня, 10 кг говядины по 600 рублей на кухню»).\n' +
       '• <b>Начать новую накладную:</b> /new завершает текущую правку в этом чате.\n' +
@@ -1081,6 +1082,29 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   bot.command('today', async (ctx) => {
     const stats = reports.getDailyStats();
     await ctx.reply(formatDailyStats(stats), { parse_mode: 'HTML' });
+  });
+
+  // /stats [days]: how often recognition needs corrections and what fails
+  const statsReply = (days: number) => ({
+    text: formatQualityReport(workflow.qualityReport(days)),
+    options: {
+      parse_mode: 'HTML' as const,
+      reply_markup: new InlineKeyboard().text('7 дней', 'stats:7').text('30 дней', 'stats:30').text('Год', 'stats:365')
+    }
+  });
+  bot.command('stats', async (ctx) => {
+    const days = Math.min(365, Math.max(1, Number.parseInt(ctx.match, 10) || 30));
+    const { text, options } = statsReply(days);
+    await ctx.reply(text, options);
+  });
+  bot.callbackQuery(/^stats:(7|30|365)$/, async ctx => {
+    await ctx.answerCallbackQuery();
+    const { text, options } = statsReply(Number(ctx.match[1]));
+    try {
+      await ctx.editMessageText(text, options);
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('message is not modified'))) throw err;
+    }
   });
 
   // /history command

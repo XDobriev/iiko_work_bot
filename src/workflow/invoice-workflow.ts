@@ -28,6 +28,7 @@ import {
   InvoicePresentationAdapter,
   TelegramPresentationAdapter
 } from '../presentation/telegram-adapter.js';
+import { buildQualityReport, type QualityReport } from './quality-report.js';
 
 export type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult, SyncInvoiceResult, SentCheckResult, SentUpdateResult };
 
@@ -135,7 +136,7 @@ export class InvoiceWorkflow {
     this.sentInvoices = new SentInvoices(this.repo, iiko, this.iikoSync);
     this.sendQueue = new SendQueue(
       this.repo,
-      (id, version) => this.iikoSync.sync(id, version),
+      (id, version) => this.send(id, version),
       id => this.iikoSync.isInFlight(id),
       deps.now
     );
@@ -182,13 +183,13 @@ export class InvoiceWorkflow {
     caption?: string;
     onProgress?: (progress: RecognizerProgress) => void;
   }): Promise<ProcessInvoiceResult> {
-    const data = await this.recognizer.recognize(input.photoBuffer, {
+    const data = await this.recognizing(() => this.recognizer.recognize(input.photoBuffer, {
       knownItemsWithUnits: this.repo.getKnownItemsWithUnits(60),
       knownSuppliers: this.repo.getKnownSuppliers(30),
       recognitionCorrections: this.repo.getRecognitionCorrections(),
       userHint: input.caption?.trim(),
       onProgress: input.onProgress
-    });
+    }));
     // The restaurant appears in the buyer field and on blank forms. It must
     // never become a learned alias for whichever supplier the user enters.
     if (normalizeIikoName(data.supplier) === 'бейни') {
@@ -257,12 +258,12 @@ export class InvoiceWorkflow {
     userHint?: string;
     onProgress?: (progress: RecognizerProgress) => void;
   }): Promise<ProcessInvoiceResult> {
-    const data = await this.recognizer.recognizeVoice(input.audioBuffer, input.mimeType || 'audio/ogg', {
+    const data = await this.recognizing(() => this.recognizer.recognizeVoice(input.audioBuffer, input.mimeType || 'audio/ogg', {
       knownItemsWithUnits: this.repo.getKnownItemsWithUnits(60),
       knownSuppliers: this.repo.getKnownSuppliers(30),
       userHint: input.userHint?.trim(),
       onProgress: input.onProgress
-    });
+    }));
 
     const { invoiceId, comparison } = await this.ingest(data, {
       userId: input.userId, chatId: input.chatId, messageId: input.messageId
@@ -668,8 +669,12 @@ export class InvoiceWorkflow {
     if (typeof body.version !== 'string' || typeof body.iikoVersion !== 'string') {
       return { success: false, stale: true, message: 'Сначала проверьте документ в iiko.' };
     }
-    return this.sentInvoices.update(invoiceId, normalizeInvoiceData(parsed.data, current.data),
+    const result = await this.sentInvoices.update(invoiceId, normalizeInvoiceData(parsed.data, current.data),
       { version: body.version, iikoVersion: body.iikoVersion }, mappings);
+    if (!result.success && !result.stale && !result.inProgress) {
+      this.repo.recordEvent('update_failed', invoiceId, result.message);
+    }
+    return result;
   }
 
   async editorReferences(
@@ -747,7 +752,7 @@ export class InvoiceWorkflow {
   // --- iiko ------------------------------------------------------------------
 
   async confirmAndSync(invoiceId: number, version?: string): Promise<SyncInvoiceResult> {
-    const result = await this.iikoSync.sync(invoiceId, version);
+    const result = await this.send(invoiceId, version);
     if (result.inProgress) return result;
     if (!result.retryable) {
       // A press on an outdated card says nothing about the queued version.
@@ -758,6 +763,29 @@ export class InvoiceWorkflow {
     if (!domain) return result;
     this.sendQueue.add(invoiceId, invoiceVersion(domain.invoice.raw_json));
     return { ...result, queued: true };
+  }
+
+  /** One sync attempt, with its failure counted for /stats. */
+  private async send(invoiceId: number, version?: string): Promise<SyncInvoiceResult> {
+    const result = await this.iikoSync.sync(invoiceId, version);
+    if (result.success || result.inProgress || result.alreadySynced || result.stale || result.rejected) return result;
+    const kind = result.retryable ? 'send_no_connection' : result.requiresReview ? 'send_uncertain' : 'send_rejected';
+    this.repo.recordEvent(kind, invoiceId, result.message);
+    return result;
+  }
+
+  qualityReport(days: number): QualityReport {
+    const { rows, events, since } = this.repo.getQualityData(days);
+    return buildQualityReport(days, rows, events, since);
+  }
+
+  private async recognizing<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (err) {
+      this.repo.recordEvent('recognition_failed', undefined, err instanceof Error ? err.message : String(err));
+      throw err;
+    }
   }
 
   allowIikoRetry(invoiceId: number, token: string): boolean {
