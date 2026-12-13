@@ -1027,6 +1027,8 @@
     let isDirty = false;
     let isSending = false;
     let householdOnly = false;
+    let isQueued = false;
+    let statusArgs = [];
     const reviewedItems = new Set();
     let invoiceVersion = null; // sent back on save: the server refuses a save over newer changes
 
@@ -1980,7 +1982,7 @@
         });
         if (issues.childElementCount) issues.prepend('Проверить');
       }
-      if (!householdOnly) document.getElementById('send-iiko').textContent = kitchenTotal > 0 && houseTotal > 0
+      if (!householdOnly && !isQueued) document.getElementById('send-iiko').textContent = kitchenTotal > 0 && houseTotal > 0
         ? 'Создать 2 черновика в iiko · Кухня и Хоз' : 'Создать черновик в iiko';
       document.getElementById('total-val').innerText = `${totalVal.toLocaleString('ru-RU')} ₽`;
 
@@ -2094,9 +2096,11 @@
           body: JSON.stringify({ version: invoiceVersion, reviewedItems: [...reviewedItems].sort((a, b) => a - b) })
         });
         const result = await response.json();
-        reload = Boolean(result.success || result.alreadySynced || result.requiresReview || result.partial || result.stale);
+        reload = Boolean(result.success || result.alreadySynced || result.requiresReview || result.partial || result.stale || result.queued);
         const duration = result.durationMs == null ? '' : ` · ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
-        if (result.success || result.alreadySynced) {
+        if (result.queued) {
+          showToast('Связи с iiko нет. Накладная в очереди, бот отправит её сам.', '🕓');
+        } else if (result.success || result.alreadySynced) {
           showToast(result.isMock ? 'Черновик создан в демо-режиме' : `${result.isSplit ? 'Черновики' : 'Черновик'} в iiko ${result.documentNumber || 'создан'}${duration}`, '✅');
         } else {
           showToast((result.message || 'Не удалось создать черновик') + duration, '⚠️');
@@ -2193,8 +2197,13 @@
             renderWarehouse();
             renderItems();
           }
+          if (saved.unqueued) {
+            isQueued = false;
+            renderInvoiceStatus(...statusArgs);
+            calculateTotals();
+          }
           haptic('success');
-          showToast('Сохранено в базу!', '✅');
+          showToast(saved.unqueued ? 'Сохранено. Накладная снята с очереди, отправьте её заново.' : 'Сохранено в базу!', '✅');
           ok = true;
 
         } else {
@@ -2249,6 +2258,7 @@
     }
 
     function renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument) {
+      statusArgs = [status, iikoDocument, iikoKitchenDocument];
       const labels = {
         synced: 'Создана в iiko', rejected: 'Отклонена',
         needs_review: 'Проверьте в iikoWeb', unavailable: 'Недоступна'
@@ -2271,6 +2281,13 @@
         document.querySelectorAll('#items-list .btn-toggle-mapping').forEach(button => { button.disabled = true; });
       }
       if (isReadOnly) tg?.MainButton?.hide();
+      if (isQueued) {
+        document.getElementById('status-badge').innerText = 'В очереди на отправку';
+        documentStatus.textContent = [documentStatus.textContent,
+          'Бот повторит отправку сам и напишет результат. Сохранение правок снимет накладную с очереди.'].filter(Boolean).join(' ');
+        documentStatus.hidden = false;
+        document.getElementById('send-iiko').textContent = 'Отправить сейчас';
+      }
     }
 
     function renderSupplierStatus() {
@@ -2453,6 +2470,7 @@
           invoiceId = json.invoiceId;
           invoiceData = json.data;
           householdOnly = json.householdOnly === true;
+          isQueued = json.queued === true;
           document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
           if (id) {
             const pageUrl = new URL(window.location.href);

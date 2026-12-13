@@ -881,3 +881,34 @@ test('Playwright: Mini App clears legacy known-* ids, prefers GOODS over PREPARE
     await browser.close();
   }
 });
+
+test('Playwright: a queued invoice says so and offers to send now', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({
+    products: [{ id: 'p1', name: 'Томаты', unit: 'кг' }],
+    failDraft: () => ({ message: 'Нет связи с iiko', retryable: true })
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
+    total_written: 100, items: [{ name: 'Томаты', qty: 1, unit: 'кг', price: 100, sum: 100 }] },
+    { userId: 123, chatId: 123 });
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const botToken = 'playwright-queue';
+  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  await page.locator('#review-all').click();
+  await page.locator('#send-iiko').click();
+  await page.getByText('В очереди на отправку', { exact: true }).waitFor();
+  assert.equal(await page.locator('#send-iiko').textContent(), 'Отправить сейчас');
+
+  await page.locator('#supplier-input').fill('Другая ферма');
+  await page.evaluate('saveInvoice()');
+  await page.getByText('Черновик', { exact: true }).waitFor();
+  assert.equal(await page.locator('#send-iiko').textContent(), 'Создать черновик в iiko');
+  assert.equal(workflow.sendQueue.has(invoiceId), false);
+});

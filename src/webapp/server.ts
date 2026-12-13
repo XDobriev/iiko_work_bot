@@ -294,7 +294,7 @@ export function createWebAppRequestHandler(
       } catch (err) {
         console.warn('[WebApp] Не удалось показать результат отправки в Telegram:', err);
       }
-      sendJson(res, result.success || result.alreadySynced ? 200 : 409, result);
+      sendJson(res, result.success || result.alreadySynced ? 200 : result.queued ? 202 : 409, result);
       return;
     }
 
@@ -354,7 +354,9 @@ export function createWebAppRequestHandler(
     if (invoiceMatch && req.method === 'POST') {
       const invoiceId = parseInt(invoiceMatch[1], 10);
       try {
-        const saved = workflow.saveFromEditor(invoiceId, JSON.parse(await readRequestBody(req)));
+        const body = JSON.parse(await readRequestBody(req));
+        const wasQueued = workflow.sendQueue.has(invoiceId);
+        const saved = workflow.saveFromEditor(invoiceId, body);
         if (!saved.success) {
           sendJson(res, saved.notFound ? 404 : saved.stale ? 409 : 400, { success: false, stale: saved.stale, message: saved.message, errors: saved.errors });
           return;
@@ -368,7 +370,10 @@ export function createWebAppRequestHandler(
           }
         }
 
-        sendJson(res, 200, { success: true, message: saved.message, data: saved.data, cardText: saved.cardText, version: saved.version });
+        sendJson(res, 200, {
+          success: true, message: saved.message, data: saved.data, cardText: saved.cardText, version: saved.version,
+          ...(wasQueued && !workflow.sendQueue.has(invoiceId) ? { unqueued: true } : {})
+        });
       } catch (err) {
         if (err instanceof RequestBodyTooLarge) {
           sendJson(res, 413, { success: false, message: err.message });
