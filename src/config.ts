@@ -44,8 +44,6 @@ export interface Config {
   };
   iiko: {
     url: string;
-    httpsProxy?: string;
-    proxyCa?: string;
     login: string;
     password?: string;
     packageRules: PackageRule[];
@@ -139,8 +137,6 @@ export const config: Config = {
   iiko: {
     url: (process.env.IIKO_URL || 'https://beyni.iikoweb.ru').replace(/\/+$/, ''),
     login: process.env.IIKO_LOGIN || '',
-    httpsProxy: process.env.IIKO_HTTPS_PROXY?.trim() || undefined,
-    proxyCa: process.env.IIKO_PROXY_CA_BASE64?.trim() || undefined,
     password: process.env.IIKO_PASSWORD || '',
     packageRules: parsePackageRules(process.env.IIKO_PACKAGE_RULES)
   },

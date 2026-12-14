@@ -27,8 +27,6 @@ function activeContainers(rows: ProductTemplate['containers']): CatalogContainer
 
 export interface IikoConnectionSettings {
   url: string;
-  httpsProxy?: string;
-  proxyCa?: string;
   login: string;
   password?: string;
 }
@@ -147,7 +145,7 @@ export function draftComment(notes?: string | null): string {
 }
 
 export class IikoClient implements IikoTransport {
-  private readonly dispatcher: ReturnType<typeof iikoDispatcher>;
+  private readonly dispatcher = iikoDispatcher();
   private url: string;
   private login: string;
   private password?: string;
@@ -174,7 +172,6 @@ export class IikoClient implements IikoTransport {
   private readonly REFERENCE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours — aligned with SQLite SWR TTL
 
   constructor(settings: IikoConnectionSettings = config.iiko) {
-    this.dispatcher = iikoDispatcher(settings.httpsProxy, settings.url, settings.proxyCa);
     this.url = settings.url;
     this.login = settings.login;
     this.password = settings.password;

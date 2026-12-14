@@ -1,14 +1,13 @@
 [Unit]
-Description=Restricted HTTPS CONNECT relay for iikoWeb
+Description=Outbound TLS relay for iikoWeb
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 DynamicUser=yes
 WorkingDirectory=/opt/iiko-connect
-LoadCredential=proxy.key:/opt/iiko-connect/proxy.key
-LoadCredential=auth.sha256:/opt/iiko-connect/auth.sha256
-ExecStart=/usr/bin/python3 -I -B /opt/iiko-connect/proxy.py
+LoadCredential=relay.token:/opt/iiko-connect/relay.token
+ExecStart=/opt/iiko-connect/venv/bin/python -I -B /opt/iiko-connect/proxy.py
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes

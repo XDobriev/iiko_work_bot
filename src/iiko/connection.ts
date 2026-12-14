@@ -1,6 +1,6 @@
+import { iikoRelay } from './relay.js';
 import type { Socket } from 'node:net';
-import { X509Certificate } from 'node:crypto';
-import { Agent, ProxyAgent, buildConnector, errors } from 'undici';
+import { Agent, buildConnector, errors } from 'undici';
 
 // undici returns the pending socket synchronously, but its connector type declares void.
 type Dial = (...args: Parameters<buildConnector.connector>) => Socket | void;
@@ -70,29 +70,12 @@ export function iikoConnector(
 
 // Keep sequential iiko calls on one socket. A default fetch pool may start
 // another handshake while the previous response is being released.
-export function iikoDispatcher(httpsProxy?: string, destination?: string, proxyCa?: string) {
-  const pool = {
+export function iikoDispatcher() {
+  return new Agent({
     connections: 1,
     pipelining: 1,
     keepAliveTimeout: 30_000,
-    keepAliveMaxTimeout: 60_000
-  };
-  if (!httpsProxy && !proxyCa) return new Agent({ ...pool, connect: iikoConnector() });
-
-  // Keep the credential out of the endpoint URL, application headers and error messages.
-  try {
-    const proxy = new URL(httpsProxy || '');
-    if (proxy.protocol !== 'https:' || !proxy.username || !proxy.password ||
-        proxy.pathname !== '/' || proxy.search || proxy.hash ||
-        !destination || new URL(destination).protocol !== 'https:') throw new Error();
-    const auth = decodeURIComponent(proxy.username) + ':' + decodeURIComponent(proxy.password);
-    const ca = proxyCa ? new X509Certificate(Buffer.from(proxyCa, 'base64')).toString() : undefined;
-    return new ProxyAgent({
-      ...pool, uri: proxy.origin, token: 'Basic ' + Buffer.from(auth).toString('base64'),
-      proxyTls: ca ? { ca } : undefined,
-      proxyTunnel: true
-    });
-  } catch {
-    throw new Error('Проверьте IIKO_HTTPS_PROXY и HTTPS-адрес iiko.');
-  }
+    keepAliveMaxTimeout: 60_000,
+    connect: iikoRelay?.connect ?? iikoConnector()
+  });
 }

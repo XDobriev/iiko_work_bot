@@ -235,6 +235,8 @@ npm start
 
 ### Тестирование
 
+В Windows `npm test` выполняет проверки без браузера. Все 16 сценариев Mini App обязательны в Linux CI. Один Chromium обслуживает весь набор, каждый тест получает отдельный контекст. Автозапуск браузеров из тестов и скриптов в Windows запрещён из-за риска блокировки учётной записи.
+
 ```bash
 # Запуск автоматических тестов c отдельной SQLite и заглушками внешних сервисов:
 npm test
@@ -247,7 +249,7 @@ npm run test:pipeline
 
 ## ☁️ Деплой на Amvera
 
-Конфигурация лежит в [amvera.yml](amvera.yml): Node 22, сборка `npm run build`, запуск `npm start`, порт контейнера `3000` (Mini App и `/health`).
+Конфигурация лежит в [amvera.yml](amvera.yml). Приложение использует Node 22, сборку `npm run build` и порт контейнера `3000` для Mini App и `/health`. При запуске Node загружает необязательные настройки [отдельного прокси для iiko](deploy/iiko-connect/README.md).
 
 * **Постоянный диск** монтируется в `/data`. В переменных окружения укажите `DATABASE_PATH=/data/invoices.db`, иначе база и архив фото сотрутся при следующем деплое.
 * **Секреты** (`TELEGRAM_TOKEN`, `GEMINI_API_KEY`, `IIKO_LOGIN`, `IIKO_PASSWORD`, `ALLOWED_USER_IDS`) задаются в панели Amvera, не в репозитории.

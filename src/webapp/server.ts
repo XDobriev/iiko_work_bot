@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { iikoRelay } from '../iiko/relay.js';
 import { AddressInfo } from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -466,6 +467,7 @@ export function startWebAppServer(
   options?: WebAppServerOptions
 ): WebAppServerInstance {
   const server = http.createServer(createWebAppRequestHandler(workflow, options));
+  iikoRelay?.attach(server);
   const host = process.env.HOST || '0.0.0.0';
   if (port === 0) {
     server.listen(0, () => {
