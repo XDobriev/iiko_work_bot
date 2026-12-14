@@ -10,6 +10,8 @@ Object.assign(process.env, {
   IIKO_URL: 'http://127.0.0.1:1',
   IIKO_LOGIN: '',
   IIKO_PASSWORD: '',
+  IIKO_HTTPS_PROXY: '',
+  IIKO_PROXY_CA_BASE64: '',
   IIKO_PACKAGE_RULES: '',
   DATABASE_PATH: path.resolve('data/test-default', testFile, 'invoices.db'),
   WEBAPP_ENABLED: 'true',

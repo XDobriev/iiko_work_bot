@@ -1,10 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Socket } from 'node:net';
-import { iikoConnector } from '../src/iiko/connection.js';
+import { iikoConnector, iikoDispatcher } from '../src/iiko/connection.js';
+import { Agent, ProxyAgent, getGlobalDispatcher } from 'undici';
 import type { buildConnector } from 'undici';
 
 const target = { hostname: 'iiko.test', protocol: 'https:', port: '443' };
+
+test('only iiko gets a CONNECT dispatcher, direct connections remain the default', async () => {
+  const global = getGlobalDispatcher();
+  const direct = iikoDispatcher();
+  const proxy = iikoDispatcher('https://iiko:local-token@proxy.test:8443', 'https://restaurant.test');
+  try {
+    assert.ok(direct instanceof Agent);
+    assert.ok(proxy instanceof ProxyAgent);
+    assert.equal(getGlobalDispatcher(), global);
+  } finally {
+    await Promise.all([direct.destroy(), proxy.destroy()]);
+  }
+});
+
+test('an unsafe proxy fails closed without echoing credentials', () => {
+  assert.throws(() => iikoDispatcher(undefined, 'https://restaurant.test', 'invalid'), /IIKO_HTTPS_PROXY/);
+  assert.throws(() => iikoDispatcher('https://iiko:local-token@proxy.test', 'https://restaurant.test', 'invalid'), /IIKO_HTTPS_PROXY/);
+  for (const [url, destination] of [
+    ['http://iiko:local-token@proxy.test', 'https://restaurant.test'],
+    ['https://proxy.test', 'https://restaurant.test'],
+    ['https://iiko:local-token@proxy.test/path', 'https://restaurant.test'],
+    ['https://iiko:local-token@proxy.test', 'http://restaurant.test'],
+    ['local-token', 'https://restaurant.test']
+  ]) {
+    assert.throws(() => iikoDispatcher(url, destination), { message: 'Проверьте IIKO_HTTPS_PROXY и HTTPS-адрес iiko.' });
+  }
+});
 
 test('a stalled TCP attempt does not hold a working connection behind a timeout', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
