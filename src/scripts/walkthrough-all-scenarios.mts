@@ -8,7 +8,8 @@ import { startWebAppServer } from '../webapp/server.js';
 import { ProductCatalogMatcher } from '../iiko/matcher.js';
 import { InMemoryIikoTransport } from '../iiko/transport.js';
 import { InvoiceData } from '../types/index.js';
-import { chromium, type Browser, type Page } from 'playwright';
+import type { Browser, BrowserContext } from 'playwright';
+import { launchTestBrowser } from './test-browser.mjs';
 
 async function runScenarioWalkthrough() {
   console.log('================================================================');
@@ -90,15 +91,12 @@ async function runScenarioWalkthrough() {
   const miniAppUrl = `http://127.0.0.1:${webapp.port}/?invoiceId=${invoiceId}`;
   console.log(`   🌐 Сервер Mini App запущен на порту ${webapp.port}`);
 
-  let browser: Browser;
+  let browser: Browser | undefined;
+  let context: BrowserContext | undefined;
   try {
-    browser = await chromium.launch({ headless: true, channel: 'msedge' });
-  } catch {
-    browser = await chromium.launch({ headless: true, channel: 'chrome' });
-  }
-  const page: Page = await browser.newPage({ viewport: { width: 390, height: 844 } }); // Размер экрана iPhone 14
-
-  try {
+    browser = await launchTestBrowser();
+    context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
     // 2.1 Навигация в редактор
     await page.goto(miniAppUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#items-list .item-card');
@@ -138,8 +136,11 @@ async function runScenarioWalkthrough() {
     const savedDomain = repo.getInvoice(invoiceId);
     console.log(`   💾 Сохранено в SQLite: Позиций=${savedDomain?.data.items.length}, Сумма=${savedDomain?.data.total_written} ₽`);
   } finally {
-    await browser.close();
-    await webapp.stop();
+    try {
+      await context?.close();
+    } finally {
+      try { await browser?.close(); } finally { await webapp.stop(); }
+    }
     console.log('   🛑 Тестовый браузер и сервер Mini App корректно завершены.');
   }
 
