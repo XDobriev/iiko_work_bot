@@ -370,17 +370,17 @@ test('InvoicesRepository persists and manages bot edit sessions', () => {
   const repo = setupRepo();
 
   // Initially no session
-  assert.strictEqual(repo.getEditSession(999), null);
+  assert.strictEqual(repo.editSessions.get(999), null);
 
   // Save session
-  repo.saveEditSession(999, {
+  repo.editSessions.save(999, {
     invoiceId: 10,
     cardMessageId: 200,
     chatId: -10012345,
     editPromptMessageId: 201
   });
 
-  const session = repo.getEditSession(999);
+  const session = repo.editSessions.get(999);
   assert.ok(session);
   assert.strictEqual(session.invoiceId, 10);
   assert.strictEqual(session.cardMessageId, 200);
@@ -388,17 +388,17 @@ test('InvoicesRepository persists and manages bot edit sessions', () => {
   assert.strictEqual(session.editPromptMessageId, 201);
 
   // Update session
-  repo.saveEditSession(999, {
+  repo.editSessions.save(999, {
     invoiceId: 11,
     cardMessageId: 300,
     chatId: -10012345
   });
-  const updated = repo.getEditSession(999);
+  const updated = repo.editSessions.get(999);
   assert.strictEqual(updated?.invoiceId, 11);
   assert.strictEqual(updated?.cardMessageId, 300);
 
   // Delete session
-  const deleted = repo.deleteEditSession(999);
+  const deleted = repo.editSessions.delete(999);
   assert.strictEqual(deleted, true);
-  assert.strictEqual(repo.getEditSession(999), null);
+  assert.strictEqual(repo.editSessions.get(999), null);
 });

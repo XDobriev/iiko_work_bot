@@ -1,8 +1,9 @@
-import test from 'node:test';
+import { after, before, test as runTest } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import path from 'node:path';
-import { chromium, Browser, type Page } from 'playwright';
+import type { Browser, BrowserContext, Page } from 'playwright';
+import { launchTestBrowser } from '../src/scripts/test-browser.mjs';
 import { getDatabase } from '../src/db/database.js';
 import { InvoicesRepository } from '../src/db/invoices.repo.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
@@ -12,6 +13,27 @@ import { webAppFetch } from './helpers/webapp-request.js';
 import { InMemoryIikoTransport } from '../src/iiko/transport.js';
 
 const webAppOrigin = 'http://webapp.test';
+const windows = process.platform === 'win32';
+const test = windows ? runTest.skip : runTest;
+let browser: Browser;
+
+before(async () => {
+  if (windows) {
+    console.info('Playwright выполняется в Linux CI. Запуски браузера в Windows заблокированы.');
+    return;
+  }
+  browser = await launchTestBrowser();
+  console.info('[Playwright] browser started');
+});
+
+after(async () => {
+  if (!browser) return;
+  try {
+    assert.equal(browser.contexts().length, 0, 'Unclosed browser context');
+  } finally {
+    await browser.close();
+  }
+});
 
 test('Mini App flags a handwritten amount conflict and can calculate the price from it', async t => {
   const db = getDatabase(':memory:');
@@ -21,10 +43,10 @@ test('Mini App flags a handwritten amount conflict and can calculate the price f
   const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
     total_written: 3200, items: [{ name: 'Мясо', qty: 5.3, unit: 'кг', price: 600, sum: 3200 }] },
     { userId: 123, chatId: 123 });
-  const browser = await launchBrowser();
-  t.after(() => browser.close());
+  const context = await browser.newContext();
+  t.after(() => context.close());
   const botToken = 'playwright-amount';
-  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
   await signInAsTelegramUser(page, botToken);
   await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
   await page.locator('#item-card-0').waitFor();
@@ -34,6 +56,47 @@ test('Mini App flags a handwritten amount conflict and can calculate the price f
   const item = repo.getInvoiceData(invoiceId)!.items[0];
   assert.equal(item.sum, 3200);
   assert.equal(Math.round(item.price * 100), 60377);
+});
+
+test('Mini App accepts a line total, keeps division precision and recalculates both ways', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
+    total_written: null, items: [{ name: 'Лук', qty: 1.25, unit: 'кг', price: 85, sum: 106 }] });
+  const context = await browser.newContext({ viewport: { width: 360, height: 760 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const sum = page.locator('.sum-input');
+  const price = page.locator('.price-input');
+  const qty = page.locator('.stepper-input');
+  assert.equal(await sum.inputValue(), '106');
+  assert.match(await page.locator('.amount-conflict').innerText(), /округл/i);
+  assert.equal(await page.locator('.amount-conflict button').count(), 0);
+  await sum.fill('106,50');
+  assert.equal(await price.inputValue(), '85.2');
+  assert.match(await page.locator('#total-val').innerText(), /106,5/);
+  await qty.fill('24');
+  await sum.fill('1 240');
+  await page.evaluate(() => (window as any).saveInvoice());
+  const item = repo.getInvoiceData(invoiceId)!.items[0];
+  assert.equal(item.sum, 1240);
+  assert.equal(item.price, 1240 / 24);
+  await page.reload();
+  assert.equal(await sum.inputValue(), '1240');
+  await price.fill('50');
+  assert.equal(await sum.inputValue(), '1200');
+  await sum.fill('12,345');
+  await page.evaluate(() => (window as any).saveInvoice());
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].sum, 1240);
+  await sum.fill('106');
+  await qty.fill('0');
+  await page.evaluate(() => (window as any).saveInvoice());
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].qty, 24);
+  await qty.fill('1.25');
+  assert.equal(await price.inputValue(), '84.8');
 });
 
 test('Mini App requests permission for a common glove product, keeps both sizes and previews the split', async t => {
@@ -50,10 +113,10 @@ test('Mini App requests permission for a common glove product, keeps both sizes 
       { name: 'Перчатки L', qty: 2, price: 220, sum: 440, unit: 'уп' },
       { name: 'Соль', qty: 1, price: 100, sum: 100, unit: 'кг' }] };
   const { invoiceId } = repo.saveInvoice(source, { userId: 123, chatId: 123, recognitionSource: source });
-  const browser = await launchBrowser();
-  t.after(() => browser.close());
+  const context = await browser.newContext();
+  t.after(() => context.close());
   const botToken = 'playwright-gloves';
-  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
   await signInAsTelegramUser(page, botToken);
   await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
   await page.locator('#size-offer button').waitFor({ timeout: 5000 });
@@ -85,10 +148,10 @@ test('Mini App distinguishes the iiko unit, container choice and manual supplier
     items: products.map((p, i) => ({ name: p.name, iiko_product_id: p.id, iiko_product_name: p.name,
       qty: i ? 1 : 2, price: i ? 5200 : 96, sum: i ? 5200 : 192, unit: 'шт' }))
   }, { userId: 123, chatId: 123 });
-  const browser = await launchBrowser();
-  t.after(() => browser.close());
+  const context = await browser.newContext();
+  t.after(() => context.close());
   const botToken = 'playwright-unit-test';
-  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
   await signInAsTelegramUser(page, botToken);
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
@@ -145,9 +208,9 @@ test('Playwright: displays the photo and edits while iiko loads, then lists new 
   const first = repo.saveInvoice(source).invoiceId;
   repo.updateLocalPhotoPath(first, path.resolve('assets', 'beyni_avatar_primary.jpg'));
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     await page.setViewportSize({ width: 1200, height: 850 });
     await page.goto(`${webAppOrigin}/?invoiceId=${first}`, { waitUntil: 'domcontentloaded' });
     const image = page.locator('#invoice-photo');
@@ -189,25 +252,13 @@ test('Playwright: displays the photo and edits while iiko loads, then lists new 
     assert.equal(await page.inputValue('#supplier-number-input'), '');
   } finally {
     releaseCatalog();
-    await browser.close();
+    await context.close();
   }
 });
 
-async function launchBrowser(): Promise<Browser> {
-  try {
-    return await chromium.launch({ headless: true, channel: 'msedge' });
-  } catch {
-    try {
-      return await chromium.launch({ headless: true, channel: 'chrome' });
-    } catch {
-      return chromium.launch({ headless: true });
-    }
-  }
-}
-
-async function openLocalPage(browser: Browser, workflow: InvoiceWorkflow, options?: WebAppServerOptions) {
+async function openLocalPage(context: BrowserContext, workflow: InvoiceWorkflow, options?: WebAppServerOptions) {
   const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow, options));
-  const page = await browser.newPage();
+  const page = await context.newPage();
   await page.route('**/*', async route => {
     const request = route.request();
     if (new URL(request.url()).origin !== webAppOrigin) return route.abort();
@@ -252,9 +303,9 @@ test('Playwright: all visible lines must be reviewed again after an edit before 
   assert.match(workflow.getInvoiceCard(invoiceId)?.cardText || '', /Сверка с фото.*поставщик.*№1 — количество, цена/s);
   const botToken = 'playwright-confirm-token';
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+    const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
     await signInAsTelegramUser(page, botToken);
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
     const send = page.locator('#send-iiko');
@@ -292,7 +343,7 @@ test('Playwright: all visible lines must be reviewed again after an edit before 
     assert.equal(iiko.drafts.length, 1);
     assert.equal(iiko.drafts[0].lines[0].sum, 190);
   } finally {
-    await browser.close();
+    await context.close();
     db.close();
   }
 });
@@ -318,9 +369,9 @@ test('Playwright: corrects and sends only the unsent household part from a parti
   assert.equal(iiko.drafts.length, 1);
 
   const botToken = 'playwright-household-token';
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+    const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
     await signInAsTelegramUser(page, botToken);
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
     const quantity = page.locator('.stepper-input');
@@ -343,7 +394,7 @@ test('Playwright: corrects and sends only the unsent household part from a parti
     assert.equal(await page.locator('#review-all').isHidden(), true);
     assert.deepEqual(iiko.drafts.map(draft => [draft.data.warehouse, draft.lines[0].qty]), [['kitchen', 1], ['household', 3]]);
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -375,10 +426,10 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
   const { invoiceId } = repo.saveInvoice(initialInvoice);
   assert.ok(invoiceId > 0, 'Seed invoice created');
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
 
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     // 5. Navigate to WebApp editor for the invoice
     const targetUrl = `${webAppOrigin}/?invoiceId=${invoiceId}`;
     await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
@@ -413,7 +464,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     // b) Change item 1 price
     const priceInput0 = (await page.$$('.item-card .price-input'))[0];
     await priceInput0.fill('650.25');
-    assert.match(await page.locator('#item-sum-0').innerText(), /6\s502,5\s*₽/);
+    assert.equal(await page.locator('#item-sum-0').inputValue(), '6502.5');
 
     // c) Increment item 1 quantity via stepper '+'
     const stepperBtnPlus = (await page.$$('.item-card .stepper-btn'))[1]; // second button is '+' of card 0
@@ -431,7 +482,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     assert.equal(warehouses.length, 2);
     assert.ok(warehouses.every(label => label.includes('Кухня')));
     await page.click('#wh-household');
-    assert.match(await page.locator('#item-sum-0').innerText(), /7\s152,75\s*₽/);
+    assert.equal(await page.locator('#item-sum-0').inputValue(), '7152.75');
     assert.match(await page.locator('#total-val').innerText(), /7\s752,75\s*₽/);
 
     // 8. Save invoice via save button
@@ -454,7 +505,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     assert.strictEqual(updatedDomain.data.items[1].warehouse, 'household');
     assert.strictEqual(updatedDomain.data.items[1].unit, 'кор');
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -514,10 +565,10 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
   assert.strictEqual(ambBlockedSync.success, false, 'Sync must be blocked for ambiguous items requiring selection');
   assert.ok(ambBlockedSync.unmatched?.includes('Сыр'), 'Ambiguous "Сыр" must be flagged as unmatched');
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
 
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     const pageErrors: Error[] = [];
     page.on('pageerror', err => pageErrors.push(err));
     const targetUrl = `${webAppOrigin}/?invoiceId=${invoiceId}`;
@@ -634,7 +685,7 @@ test('Playwright E2E: Telegram Mini App interactive nomenclature matching, chips
     // 11. Assert NO JavaScript runtime errors occurred in the browser
     assert.strictEqual(pageErrors.length, 0, `Browser encountered runtime errors: ${pageErrors.map(e => e.message).join('; ')}`);
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -649,9 +700,9 @@ test('Playwright: moving a mixed invoice to one warehouse warns that it goes as 
     ]
   });
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#items-list .item-card');
 
@@ -662,7 +713,7 @@ test('Playwright: moving a mixed invoice to one warehouse warns that it goes as 
     assert.match(text, /Кухня/);
     assert.match(text, /одним документом/);
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -674,9 +725,9 @@ test('Playwright: a double tap on save sends one request', async () => {
     items: [{ name: 'Говядина шея', qty: 1, price: 600, sum: 600, unit: 'кг', warehouse: 'kitchen' }]
   });
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     let posts = 0;
     page.on('request', r => { if (r.method() === 'POST' && r.url().includes('/api/invoice/')) posts++; });
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
@@ -696,7 +747,7 @@ test('Playwright: a double tap on save sends one request', async () => {
     assert.equal(posts, 2);
     assert.equal(repo.getInvoiceData(invoiceId)!.supplier, 'Ещё одна ферма');
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -710,13 +761,13 @@ test('Playwright: a fractional step and immediate deletion are reflected in the 
       { name: 'Перчатки', qty: 1, price: 90, sum: 90, unit: 'уп', warehouse: 'household' }
     ]
   });
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#item-card-1');
     await page.locator('#item-card-0 .price-input').fill('8.12');
-    assert.match(await page.locator('#item-sum-0').innerText(), /1,02/);
+    assert.equal(await page.locator('#item-sum-0').inputValue(), '1.02');
     await page.locator('#item-card-0 .price-input').fill('80');
     await page.locator('#item-card-0 .stepper-btn').last().click();
     assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '1.125');
@@ -739,7 +790,7 @@ test('Playwright: a fractional step and immediate deletion are reflected in the 
     await page.evaluate(() => (window as any).saveInvoice());
     assert.deepEqual(repo.getInvoiceData(invoiceId)?.items.map(item => [item.name, item.sum]), [['Лук', 90], ['Картофель', 30]]);
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -758,9 +809,9 @@ test('Playwright: switching invoices protects unsaved edits and cannot save duri
   assert.equal(repo.recordIikoKitchenDraft(partial, partialToken, '0004'), true);
   assert.equal(repo.allowIikoRetry(partial, partialToken), true);
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     await page.goto(`${webAppOrigin}/?invoiceId=${first}`, { waitUntil: 'domcontentloaded' });
     const picker = page.locator('#invoice-picker');
     await picker.waitFor({ timeout: 5000 });
@@ -818,7 +869,7 @@ test('Playwright: switching invoices protects unsaved edits and cannot save duri
     await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Частично отправлена');
     assert.match(await page.locator('#iiko-document-status').innerText(), /0004.*работу с хозскладом в карточке Telegram/i);
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -847,9 +898,9 @@ test('Playwright: Mini App clears legacy known-* ids, prefers GOODS over PREPARE
     ]
   });
 
-  const browser = await launchBrowser();
+  const context = await browser.newContext();
   try {
-    const page = await openLocalPage(browser, workflow);
+    const page = await openLocalPage(context, workflow);
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#iiko-badge-0.matched');
 
@@ -878,7 +929,7 @@ test('Playwright: Mini App clears legacy known-* ids, prefers GOODS over PREPARE
     assert.equal(saved?.items[1].iiko_product_id, 'goods-cuc');
     assert.equal(saved?.items[2].iiko_product_id, 'goods-parm');
   } finally {
-    await browser.close();
+    await context.close();
   }
 });
 
@@ -894,10 +945,10 @@ test('Playwright: a queued invoice says so and offers to send now', async t => {
   const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
     total_written: 100, items: [{ name: 'Томаты', qty: 1, unit: 'кг', price: 100, sum: 100 }] },
     { userId: 123, chatId: 123 });
-  const browser = await launchBrowser();
-  t.after(() => browser.close());
+  const context = await browser.newContext();
+  t.after(() => context.close());
   const botToken = 'playwright-queue';
-  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
   await signInAsTelegramUser(page, botToken);
   await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
   await page.locator('#item-card-0').waitFor();
@@ -923,9 +974,9 @@ async function openSentInvoice(t: import('node:test').TestContext, botToken: str
     items: [{ name: 'Томаты', qty: 2, unit: 'кг', price: 100, sum: 200 }, { name: 'Лук', qty: 1, unit: 'кг', price: 50, sum: 50 }] },
     { userId: 123, chatId: 123 });
   await workflow.confirmAndSync(invoiceId);
-  const browser = await launchBrowser();
-  t.after(() => browser.close());
-  const page = await openLocalPage(browser, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
   await signInAsTelegramUser(page, botToken);
   return { repo, iiko, page, invoiceId, url: `${webAppOrigin}/?invoiceId=${invoiceId}` };
 }
@@ -968,6 +1019,7 @@ test('Playwright: cancelling an edit restores the invoice and a posted document 
   page.once('dialog', dialog => void dialog.accept());
   await page.getByRole('button', { name: 'Отмена' }).click();
   await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor();
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('#item-card-0 .stepper-input')?.value === '2');
   assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '2');
   assert.equal(repo.getInvoiceData(invoiceId)!.items[0].qty, 2);
 

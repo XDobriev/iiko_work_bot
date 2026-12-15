@@ -10,4 +10,4 @@ build:
 run:
   persistenceMount: /data
   containerPort: 3000
-  command: npm start
+  command: node --env-file-if-exists=/data/iiko-connect/proxy.env dist/index.js

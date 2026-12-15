@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { iikoRelay } from '../iiko/relay.js';
 import { AddressInfo } from 'node:net';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { config } from '../config.js';
-import { invoiceVersion } from '../db/invoices.repo.js';
+import { isCurrentVersion } from '../workflow/invoice-version.js';
 import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 
@@ -150,6 +151,16 @@ function resolveHtmlPath(): string | null {
   return null;
 }
 
+/** Правила сумм общие для сервера и Mini App: браузер загружает тот же файл. */
+function resolveAmountsPath(): string | null {
+  const candidates = [
+    path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'shared', 'amounts.js'),
+    path.resolve(process.cwd(), 'src', 'shared', 'amounts.js'),
+    path.resolve(process.cwd(), 'dist', 'shared', 'amounts.js')
+  ];
+  return candidates.find(candidate => fs.existsSync(candidate)) ?? null;
+}
+
 export interface WebAppServerOptions {
   onInvoiceUpdated?: (invoiceId: number, cardText: string, hasPhoto: boolean) => Promise<void> | void;
   onIikoResult?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['confirmAndSync']>>) => Promise<void> | void;
@@ -165,6 +176,7 @@ export function createWebAppRequestHandler(
   options?: WebAppServerOptions
 ) {
   const htmlPath = resolveHtmlPath();
+  const amountsPath = resolveAmountsPath();
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     // Enable CORS
@@ -200,6 +212,17 @@ export function createWebAppRequestHandler(
         res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Шаблон Telegram Mini App не найден на диске.');
       }
+      return;
+    }
+
+    if (pathname === '/amounts.js') {
+      if (!amountsPath) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Правила сумм не найдены на диске.');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+      await pipeline(fs.createReadStream(amountsPath), res);
       return;
     }
 
@@ -254,7 +277,7 @@ export function createWebAppRequestHandler(
         sendJson(res, 400, { success: false, message: 'Откройте актуальную версию накладной' });
         return;
       }
-      if (payload.version !== invoiceVersion(domain.invoice.raw_json)) {
+      if (!isCurrentVersion(domain.invoice.raw_json, payload.version)) {
         sendJson(res, 409, { success: false, stale: true, message: 'Накладная изменилась. Сверьте её заново.' });
         return;
       }
@@ -466,6 +489,7 @@ export function startWebAppServer(
   options?: WebAppServerOptions
 ): WebAppServerInstance {
   const server = http.createServer(createWebAppRequestHandler(workflow, options));
+  iikoRelay?.attach(server);
   const host = process.env.HOST || '0.0.0.0';
   if (port === 0) {
     server.listen(0, () => {

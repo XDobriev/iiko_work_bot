@@ -1,4 +1,5 @@
-import { CommitEditOutcome, InvoicesRepository, ProductMappingInput, SupplierRuleChange, invoiceVersion } from '../db/invoices.repo.js';
+import { CommitEditOutcome, InvoicesRepository, ProductMappingInput, SupplierRuleChange } from '../db/invoices.repo.js';
+import { isCurrentVersion } from './invoice-version.js';
 import type { InvoiceRecognizer } from '../gemini/recognizer.js';
 import {
   InvoiceData,
@@ -114,7 +115,7 @@ export class InvoiceMutationEngine {
   public applyCatalogEdit(invoiceId: number, version: string, data: InvoiceData, message: string, supplierRule?: SupplierRuleChange): EditInvoiceResult {
     const current = this.loadEditable(invoiceId);
     if ('success' in current) return current;
-    if (invoiceVersion(current.invoice.raw_json) !== version) return { success: false, message: BLOCK_MESSAGES.stale };
+    if (!isCurrentVersion(current.invoice.raw_json, version)) return { success: false, message: BLOCK_MESSAGES.stale };
     return this.persist(invoiceId, current, { ok: true, next: data, message, supplierRule });
   }
 

@@ -35,6 +35,8 @@ export const InvoiceItemSchema = z.object({
     const n = Number(val);
     return isNaN(n) ? 0 : Math.max(0, n);
   }, z.number().finite().nonnegative().default(0)),
+  // Only for the current editor request. Normalization consumes this before persistence.
+  amount_input: z.enum(['sum', 'price']).optional(),
   unit: z.string().optional(),
   warehouse: z.preprocess((val) => {
     if (!val) return undefined;
@@ -55,7 +57,10 @@ export const InvoiceItemSchema = z.object({
   package_conversion: PackageConversionSchema,
   package_suggestion: PackageConversionSchema,
   ocr_uncertain_fields: OcrItemFields
-});
+}).refine(item => item.amount_input !== 'sum' || (
+  item.qty > 0 && Number.isFinite(item.sum / item.qty) &&
+  Number.isSafeInteger(Math.round(item.sum * 100)) && Math.round(item.sum * 100) / 100 === item.sum
+), { path: ['sum'], message: 'Укажите положительное количество и сумму с точностью до копейки' });
 
 export type InvoiceItem = z.infer<typeof InvoiceItemSchema>;
 

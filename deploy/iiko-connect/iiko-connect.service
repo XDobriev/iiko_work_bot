@@ -1,0 +1,28 @@
+[Unit]
+Description=Outbound TLS relay for iikoWeb
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/iiko-connect
+LoadCredential=relay.token:/opt/iiko-connect/relay.token
+ExecStart=/opt/iiko-connect/venv/bin/python -I -B /opt/iiko-connect/proxy.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=64M
+CPUQuota=15%
+LimitNOFILE=128
+TasksMax=8
+
+[Install]
+WantedBy=multi-user.target

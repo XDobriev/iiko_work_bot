@@ -1,7 +1,8 @@
 import test, { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { getDatabase } from '../src/db/database.js';
-import { InvoicesRepository, invoiceVersion } from '../src/db/invoices.repo.js';
+import { InvoicesRepository } from '../src/db/invoices.repo.js';
+import { invoiceVersion } from '../src/workflow/invoice-version.js';
 import { SendQueue, SendQueueEvent } from '../src/workflow/send-queue.js';
 import type { SyncInvoiceResult } from '../src/iiko/invoice-sync.js';
 
@@ -26,7 +27,7 @@ function harness(t: TestContext, results: SyncInvoiceResult[]) {
 test('retries follow 30s, 1m, 2m, 5m and then every 10 minutes', async t => {
   const { repo, queue, invoiceId, state } = harness(t, []);
   for (const delay of [30_000, 60_000, 120_000, 300_000, 600_000, 600_000]) {
-    const entry = repo.getQueuedSend(invoiceId)!;
+    const entry = repo.queuedSends.get(invoiceId)!;
     assert.equal(entry.nextAttemptAt - state.now, delay);
     state.now = entry.nextAttemptAt - 1;
     const before = state.sent;
@@ -41,8 +42,8 @@ test('retries follow 30s, 1m, 2m, 5m and then every 10 minutes', async t => {
 test('the job expires after two hours and says so once', async t => {
   const { repo, queue, invoiceId, state, events } = harness(t, []);
   const queuedAt = state.now;
-  while (repo.getQueuedSend(invoiceId)) {
-    state.now = repo.getQueuedSend(invoiceId)!.nextAttemptAt;
+  while (repo.queuedSends.get(invoiceId)) {
+    state.now = repo.queuedSends.get(invoiceId)!.nextAttemptAt;
     await queue.runDue();
   }
   assert.ok(state.now - queuedAt <= 2 * 60 * 60 * 1000);
@@ -93,5 +94,5 @@ test('an unexpected send error keeps the job for the next attempt', async t => {
   const queue = new SendQueue(repo, async () => { throw new Error('disk'); }, () => false, () => state.now);
   state.now += 30_000;
   await queue.runDue();
-  assert.equal(repo.getQueuedSend(invoiceId)?.attempts, 2);
+  assert.equal(repo.queuedSends.get(invoiceId)?.attempts, 2);
 });

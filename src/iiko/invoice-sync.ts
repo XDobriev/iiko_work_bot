@@ -1,7 +1,8 @@
-import { InvoicesRepository, invoiceVersion } from '../db/invoices.repo.js';
+import { InvoicesRepository } from '../db/invoices.repo.js';
+import { isCurrentVersion } from '../workflow/invoice-version.js';
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
-import { currentPackageConversion, hasAmountConflict, lineSum, roundMoney } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, hasAmountConflict, isRoundedReceiptSum, lineSum, roundMoney } from '../workflow/invoice-rules.js';
 import {
   CatalogProduct,
   MatchStatus,
@@ -174,7 +175,7 @@ export class IikoInvoiceSync {
     this.lastProducts = [];
     this.transport.clearProductsCache?.();
     if (this.usesPersistentCache) {
-      this.repo.clearIikoReferenceCache();
+      this.repo.iikoReferences.clear();
     }
   }
 
@@ -184,7 +185,7 @@ export class IikoInvoiceSync {
   }
 
   private readCachedList<T>(kind: string): { data: T[]; updatedAt: string } | null {
-    const cached = this.repo.getIikoReferenceCache<unknown>(kind);
+    const cached = this.repo.iikoReferences.get<unknown>(kind);
     if (!cached || !Array.isArray(cached.data)) return null;
     return { data: cached.data as T[], updatedAt: cached.updatedAt };
   }
@@ -192,7 +193,7 @@ export class IikoInvoiceSync {
   private hydrateClientFromCache(): void {
     if (!this.usesPersistentCache || !(this.transport instanceof IikoClient)) return;
     const cachedSuppliers = this.readCachedList<IikoSupplier>('suppliers');
-    const cachedMeta = this.repo.getIikoReferenceCache<IikoStaticMeta>('static_meta');
+    const cachedMeta = this.repo.iikoReferences.get<IikoStaticMeta>('static_meta');
     const suppliersCachedAtMs = cachedSuppliers?.updatedAt ? Date.parse(cachedSuppliers.updatedAt) : undefined;
     const staticMetaCachedAtMs = cachedMeta?.updatedAt ? Date.parse(cachedMeta.updatedAt) : undefined;
     const storages = cachedMeta && Array.isArray(cachedMeta.data?.storages) ? cachedMeta.data.storages : undefined;
@@ -210,11 +211,11 @@ export class IikoInvoiceSync {
     if (!this.usesPersistentCache || !(this.transport instanceof IikoClient)) return;
     const meta = this.transport.getCachedStaticMeta();
     if (meta && meta.storages.length > 0 && meta.updatedAtMs) {
-      const prevMeta = this.repo.getIikoReferenceCache<IikoStaticMeta>('static_meta');
+      const prevMeta = this.repo.iikoReferences.get<IikoStaticMeta>('static_meta');
       const prevTs = prevMeta?.updatedAt ? Date.parse(prevMeta.updatedAt) : 0;
       if (!Number.isFinite(prevTs) || meta.updatedAtMs > prevTs) {
         const { updatedAtMs, ...payload } = meta;
-        this.repo.saveIikoReferenceCache('static_meta', payload, new Date(updatedAtMs).toISOString());
+        this.repo.iikoReferences.save('static_meta', payload, new Date(updatedAtMs).toISOString());
       }
     }
     const supSnap = this.transport.getCachedSuppliersSnapshot();
@@ -222,7 +223,7 @@ export class IikoInvoiceSync {
       const prevSup = this.readCachedList<IikoSupplier>('suppliers');
       const prevTs = prevSup?.updatedAt ? Date.parse(prevSup.updatedAt) : 0;
       if (!Number.isFinite(prevTs) || supSnap.updatedAtMs > prevTs) {
-        this.repo.saveIikoReferenceCache('suppliers', supSnap.suppliers, new Date(supSnap.updatedAtMs).toISOString());
+        this.repo.iikoReferences.save('suppliers', supSnap.suppliers, new Date(supSnap.updatedAtMs).toISOString());
       }
     }
   }
@@ -243,7 +244,7 @@ export class IikoInvoiceSync {
       ? this.readCachedList<{ id?: string; name: string }>('suppliers')
       : null;
     const prevFullUnits = this.usesPersistentCache
-      ? this.repo.getIikoReferenceCache<string>('products_units_full_at')
+      ? this.repo.iikoReferences.get<string>('products_units_full_at')
       : null;
 
     // Always collect known units as fallback so a failed product/ids call never wipes existing units.
@@ -286,9 +287,9 @@ export class IikoInvoiceSync {
             ? new Date(Date.now() - (PERSISTENT_FRESH_TTL_MS - PERSISTENT_PARTIAL_TTL_MS)).toISOString()
             : new Date().toISOString();
           productsUpdatedAt = effectiveTs;
-          this.repo.saveIikoReferenceCache('products', fresh, effectiveTs);
+          this.repo.iikoReferences.save('products', fresh, effectiveTs);
           if (requestFullUnits && !incomplete) {
-            this.repo.saveIikoReferenceCache('products_units_full_at', 'ok', effectiveTs);
+            this.repo.iikoReferences.save('products_units_full_at', 'ok', effectiveTs);
           }
           if (incomplete) {
             refreshFailed = true;
@@ -327,7 +328,7 @@ export class IikoInvoiceSync {
         }
         if (this.usesPersistentCache && fresh.length > 0) {
           suppliersUpdatedAt = new Date().toISOString();
-          this.repo.saveIikoReferenceCache('suppliers', fresh, suppliersUpdatedAt);
+          this.repo.iikoReferences.save('suppliers', fresh, suppliersUpdatedAt);
         }
       } catch (err) {
         refreshFailed = true;
@@ -506,7 +507,7 @@ export class IikoInvoiceSync {
         message: 'Предыдущая отправка требует проверки в iikoWeb.'
       };
     }
-    if (expectedVersion !== undefined && expectedVersion !== invoiceVersion(domain.invoice.raw_json)) {
+    if (expectedVersion !== undefined && !isCurrentVersion(domain.invoice.raw_json, expectedVersion)) {
       return { success: false, stale: true, message: 'Накладная изменилась. Сверьте актуальную карточку и подтвердите ещё раз.' };
     }
     if (domain.data.items.length === 0) {
@@ -520,7 +521,7 @@ export class IikoInvoiceSync {
     const conflict = domain.data.items.findIndex(item => (!savedKitchen || item.warehouse === 'household') && hasAmountConflict(item));
     if (conflict >= 0) {
       const item = domain.data.items[conflict];
-      return { success: false, message: `Проверьте сумму строки №${conflict + 1}. Указано ${lineSum(item)} ₽, по количеству и цене выходит ${roundMoney(item.qty * item.price)} ₽. Исправьте количество или цену.` };
+      return { success: false, message: `Проверьте сумму строки №${conflict + 1}. Указано ${lineSum(item)} ₽, по количеству и цене выходит ${roundMoney(item.qty * item.price)} ₽. Сверьте количество, цену и сумму.` };
     }
 
     // Only the real iiko catalog: the local stand-in has fake ids and would poison product_mappings.
@@ -543,8 +544,8 @@ export class IikoInvoiceSync {
           const effectiveTs = incomplete
             ? new Date(Date.now() - (PERSISTENT_FRESH_TTL_MS - PERSISTENT_PARTIAL_TTL_MS)).toISOString()
             : new Date().toISOString();
-          this.repo.saveIikoReferenceCache('products', products, effectiveTs);
-          if (!incomplete) this.repo.saveIikoReferenceCache('products_units_full_at', 'ok', effectiveTs);
+          this.repo.iikoReferences.save('products', products, effectiveTs);
+          if (!incomplete) this.repo.iikoReferences.save('products_units_full_at', 'ok', effectiveTs);
         }
       } catch (err: unknown) {
         return {
@@ -695,6 +696,9 @@ export class IikoInvoiceSync {
    * (only when a catalog is available at all — without one, the transport decides).
    */
   private plan(data: InvoiceData, products: CatalogProduct[], householdOnly: boolean): SyncPlan | { blocked: SyncInvoiceResult } {
+    // Keep the printed price in the invoice. iiko needs a consistent price even after unit conversion.
+    data = { ...data, items: data.items.map(item => isRoundedReceiptSum(item)
+      ? { ...item, price: item.sum / item.qty } : item) };
     const matcher = products.length > 0 ? new ProductCatalogMatcher(products, this.repo) : null;
     const unmatched: string[] = [];
     const unitWarnings: string[] = [];

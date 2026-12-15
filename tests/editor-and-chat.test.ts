@@ -113,7 +113,7 @@ test('resolveEditTarget prefers the replied card and limits the edit session to 
   assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 1, text: 'Накладная #424242' } }), null);
 
   // A direct reply targets the card, even when another session is open.
-  workflow.saveEditSession(1, { invoiceId: a, cardMessageId: 5, chatId: -100 });
+  workflow.editSessions.save(1, { invoiceId: a, cardMessageId: 5, chatId: -100 });
   assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 777 } }), b);
   assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100 }), a);
   assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -200 }), null);

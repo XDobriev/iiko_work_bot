@@ -21,4 +21,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npm test
+      - run: npx playwright install --with-deps --only-shell chromium
+      - name: Run all tests and verify one browser launch
+        shell: bash
+        run: |
+          set -o pipefail
+          DEBUG=pw:browser npm test 2>&1 | tee "$RUNNER_TEMP/iiko-tests.log"
+          test "$(grep -c '<launching>' "$RUNNER_TEMP/iiko-tests.log")" -eq 1

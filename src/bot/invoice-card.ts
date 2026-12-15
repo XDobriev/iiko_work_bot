@@ -1,6 +1,5 @@
 import { Api, Bot, InlineKeyboard } from 'grammy';
 import { config } from '../config.js';
-import { invoiceVersion } from '../db/invoices.repo.js';
 import type { InvoiceWorkflow, SentUpdateResult, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
 import type { SendQueueEvent } from '../workflow/send-queue.js';
 import { escapeHtml, clampTelegramHtml } from './formatter.js';
@@ -131,10 +130,10 @@ export function createQueuedKeyboard(invoiceId: number, hasPhoto = false, chatId
 export function iikoResultKeyboard(
   card: NonNullable<ReturnType<InvoiceWorkflow['getInvoiceCard']>>, result: SyncInvoiceResult, chatId?: number
 ): InlineKeyboard | undefined {
-  const { id, raw_json } = card.domain.invoice;
+  const { id } = card.domain.invoice;
   if (result.queued) return createQueuedKeyboard(id, card.hasPhoto, chatId);
   if (result.requiresReview && result.reviewToken) return createIikoReviewKeyboard(id, result.reviewToken, card.hasPhoto);
-  if (result.partial && !result.requiresReview) return createIikoResumeKeyboard(id, invoiceVersion(raw_json), card.hasPhoto, chatId);
+  if (result.partial && !result.requiresReview) return createIikoResumeKeyboard(id, card.version, card.hasPhoto, chatId);
   return createPhotoKeyboard(id, card.hasPhoto, chatId);
 }
 
@@ -168,10 +167,10 @@ export async function updateTelegramInvoiceCard(
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card) return false;
   if (['synced', 'rejected', 'needs_review'].includes(card.domain.invoice.status)) return false;
-  const { telegram_chat_id: chatId, card_message_id: messageId, iiko_kitchen_document: kitchen, raw_json: raw } = card.domain.invoice;
+  const { telegram_chat_id: chatId, card_message_id: messageId, iiko_kitchen_document: kitchen } = card.domain.invoice;
   if (!chatId || !messageId) return false;
 
-  const version = invoiceVersion(raw);
+  const { version } = card;
   const queued = workflow.sendQueue.has(invoiceId);
   const partial = kitchen ? renderSyncOutcome(card.cardText,
     { success: false, partial: true, documentNumbers: { kitchen } }) : undefined;

@@ -22,6 +22,11 @@ import {
   PackageConversionSchema
 } from '../types/index.js';
 import { classifyItemWarehouse, partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
+import { EditSessionStore } from './edit-sessions.store.js';
+import { IikoReferenceStore } from './iiko-reference.store.js';
+import { SendQueueStore } from './send-queue.store.js';
+import { TelegramInputStore } from './telegram-inputs.store.js';
+import { invoiceVersion, isCurrentVersion } from '../workflow/invoice-version.js';
 import { haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
 import { invoiceDateInMoscow, invoiceDateVariants, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 import type { FailureEvent, FailureKind, QualityRow } from '../workflow/quality-report.js';
@@ -77,18 +82,6 @@ export interface IikoDocumentRef {
   documentId: string;
 }
 
-/** A confirmed invoice waiting for iiko to become reachable. Times are epoch milliseconds. */
-export interface SendQueueEntry {
-  invoiceId: number;
-  version: string;
-  attempts: number;
-  queuedAt: number;
-  nextAttemptAt: number;
-}
-
-const SEND_QUEUE_COLUMNS = `invoice_id AS invoiceId, version, attempts,
-  queued_at AS queuedAt, next_attempt_at AS nextAttemptAt`;
-
 type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review' | 'partially_synced';
 
 export type CommitEditOutcome =
@@ -102,11 +95,6 @@ class WriteFailed extends Error {}
 
 function recoverWriteFailed(err: unknown): EditFailure | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
-}
-
-/** Version of an invoice for optimistic saves: a short hash of its stored raw_json. */
-export function invoiceVersion(rawJson?: string | null): string {
-  return crypto.createHash('sha1').update(rawJson ?? '').digest('hex').slice(0, 16);
 }
 
 function readRawInvoice(rawJson?: string | null): { notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
@@ -143,24 +131,6 @@ export interface RecognitionCorrection {
   supplier?: string;
 }
 
-export interface TelegramInvoiceInput {
-  chatId: number;
-  messageId: number;
-  userId?: number;
-  type: 'photo' | 'voice';
-  fileId: string;
-  caption?: string;
-}
-
-export interface TelegramInvoiceQueueEntry extends Omit<TelegramInvoiceInput, 'userId' | 'caption'> {
-  id: number;
-  userId: number | null;
-  caption: string | null;
-  failed: 0 | 1;
-}
-
-const telegramInputColumns = 'id, chat_id AS chatId, message_id AS messageId, user_id AS userId, type, file_id AS fileId, caption, failed';
-
 export interface DailyStats {
   date: string;
   totalInvoices: number;
@@ -173,9 +143,18 @@ export interface DailyStats {
 
 export class InvoicesRepository {
   private db: DatabaseSync;
+  /** Независимые агрегаты в той же базе: у них свои interface, repository в них не вмешивается. */
+  readonly editSessions: EditSessionStore;
+  readonly telegramInputs: TelegramInputStore;
+  readonly queuedSends: SendQueueStore;
+  readonly iikoReferences: IikoReferenceStore;
 
   constructor(customDb?: DatabaseSync) {
     this.db = customDb || getDatabase();
+    this.editSessions = new EditSessionStore(this.db);
+    this.telegramInputs = new TelegramInputStore(this.db);
+    this.queuedSends = new SendQueueStore(this.db);
+    this.iikoReferences = new IikoReferenceStore(this.db);
   }
 
   /**
@@ -327,7 +306,7 @@ export class InvoicesRepository {
       if (current.invoice.status !== 'confirmed' || !current.invoice.iiko_kitchen_document) {
         return { ok: false, reason: 'partially_synced' };
       }
-      if (invoiceVersion(current.invoice.raw_json) !== version) return { ok: false, reason: 'stale' };
+      if (!isCurrentVersion(current.invoice.raw_json, version)) return { ok: false, reason: 'stale' };
 
       const { kitchen, household, indices } = partitionItemsByWarehouse(current.data.items, current.data.warehouse);
       if (!kitchen.length || !household.length || !items.length || items.some(item => item.warehouse === 'kitchen')) {
@@ -337,7 +316,7 @@ export class InvoicesRepository {
         ...current.data,
         warehouse: 'household',
         items: items.map(item => ({ ...item, warehouse: 'household' }))
-      }).items;
+      }, { ...current.data, items: household }).items;
       let data = current.data;
       let updatedVersion = version;
       if (haveItemsChanged(household, edited) || edited.some((item, index) => lineSum(item) !== lineSum(household[index]))) {
@@ -703,32 +682,10 @@ export class InvoicesRepository {
     return row || null;
   }
 
-  addTelegramInvoiceInput(input: TelegramInvoiceInput): TelegramInvoiceQueueEntry {
-    this.db.prepare(`
-      INSERT INTO telegram_invoice_queue (chat_id, message_id, user_id, type, file_id, caption)
-      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (chat_id, message_id) DO NOTHING
-    `).run(input.chatId, input.messageId, input.userId ?? null, input.type, input.fileId, input.caption ?? null);
-    return this.getTelegramInvoiceInput(input.chatId, input.messageId)!;
-  }
 
-  getTelegramInvoiceInput(chatId: number, messageId: number): TelegramInvoiceQueueEntry | undefined {
-    return this.db.prepare(`
-      SELECT ${telegramInputColumns} FROM telegram_invoice_queue WHERE chat_id = ? AND message_id = ?
-    `).get(chatId, messageId) as TelegramInvoiceQueueEntry | undefined;
-  }
 
-  getPendingTelegramInvoiceInputs(): TelegramInvoiceQueueEntry[] {
-    return this.db.prepare(`SELECT ${telegramInputColumns} FROM telegram_invoice_queue WHERE failed = 0 ORDER BY id`)
-      .all() as unknown as TelegramInvoiceQueueEntry[];
-  }
 
-  removePendingTelegramInvoiceInput(id: number): void {
-    this.db.prepare('DELETE FROM telegram_invoice_queue WHERE id = ?').run(id);
-  }
 
-  markTelegramInvoiceInputFailed(id: number): void {
-    this.db.prepare("UPDATE telegram_invoice_queue SET failed = 1, caption = NULL, file_id = '' WHERE id = ?").run(id);
-  }
 
   getLatestInvoice(status?: InvoiceStatus): InvoiceDomainRecord | null {
     let row: { id: number } | undefined;
@@ -1258,26 +1215,9 @@ export class InvoicesRepository {
     return stmt.all(restaurantId, chatId ?? null, chatId ?? null, limit) as unknown as InvoiceRecord[];
   }
 
-  queueSend(entry: SendQueueEntry): void {
-    this.db.prepare(`
-      INSERT OR REPLACE INTO iiko_send_queue (invoice_id, version, attempts, queued_at, next_attempt_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(entry.invoiceId, entry.version, entry.attempts, entry.queuedAt, entry.nextAttemptAt);
-  }
 
-  getQueuedSend(invoiceId: number): SendQueueEntry | undefined {
-    const row = this.db.prepare(`SELECT ${SEND_QUEUE_COLUMNS} FROM iiko_send_queue WHERE invoice_id = ?`).get(invoiceId);
-    return row ? { ...(row as unknown as SendQueueEntry) } : undefined;
-  }
 
-  removeQueuedSend(invoiceId: number): boolean {
-    return this.db.prepare('DELETE FROM iiko_send_queue WHERE invoice_id = ?').run(invoiceId).changes > 0;
-  }
 
-  listQueuedSends(): SendQueueEntry[] {
-    const rows = this.db.prepare(`SELECT ${SEND_QUEUE_COLUMNS} FROM iiko_send_queue ORDER BY next_attempt_at, invoice_id`).all();
-    return rows.map(row => ({ ...(row as unknown as SendQueueEntry) }));
-  }
 
   getInvoiceWorkList(chatId: number, limit: number, offset: number) {
     const rows = this.db.prepare(`
@@ -1394,98 +1334,11 @@ export class InvoicesRepository {
     return csvLines.join('\r\n');
   }
 
-  // --- Bot Edit Sessions (Persistence) ---
 
-  saveEditSession(userId: number, session: {
-    invoiceId: number;
-    cardMessageId: number;
-    chatId: number;
-    editPromptMessageId?: number;
-  }): void {
-    const stmt = this.db.prepare(`
-      INSERT INTO bot_edit_sessions (user_id, invoice_id, card_message_id, chat_id, edit_prompt_message_id, updated_at)
-      VALUES (?, ?, ?, ?, ?, datetime('now', 'localtime'))
-      ON CONFLICT(user_id) DO UPDATE SET
-        invoice_id = excluded.invoice_id,
-        card_message_id = excluded.card_message_id,
-        chat_id = excluded.chat_id,
-        edit_prompt_message_id = excluded.edit_prompt_message_id,
-        updated_at = datetime('now', 'localtime')
-    `);
-    stmt.run(
-      userId,
-      session.invoiceId,
-      session.cardMessageId,
-      session.chatId,
-      session.editPromptMessageId ?? null
-    );
-  }
 
-  getEditSession(userId: number): {
-    invoiceId: number;
-    cardMessageId: number;
-    chatId: number;
-    editPromptMessageId?: number;
-  } | null {
-    const stmt = this.db.prepare(`
-      SELECT invoice_id, card_message_id, chat_id, edit_prompt_message_id
-      FROM bot_edit_sessions
-      WHERE user_id = ?
-    `);
-    const row = stmt.get(userId) as {
-      invoice_id: number;
-      card_message_id: number;
-      chat_id: number;
-      edit_prompt_message_id?: number | null;
-    } | undefined;
 
-    if (!row) return null;
-    return {
-      invoiceId: row.invoice_id,
-      cardMessageId: row.card_message_id,
-      chatId: row.chat_id,
-      editPromptMessageId: row.edit_prompt_message_id ?? undefined
-    };
-  }
 
-  deleteEditSession(userId: number): boolean {
-    const stmt = this.db.prepare('DELETE FROM bot_edit_sessions WHERE user_id = ?');
-    const res = stmt.run(userId);
-    return res.changes > 0;
-  }
 
-  // --- iiko Reference Cache (Persistence) ---
 
-  getIikoReferenceCache<T>(kind: string): { data: T; updatedAt: string } | null {
-    const stmt = this.db.prepare(`
-      SELECT payload_json, updated_at
-      FROM iiko_reference_cache
-      WHERE kind = ?
-    `);
-    const row = stmt.get(kind) as { payload_json: string; updated_at: string } | undefined;
-    if (!row) return null;
-    try {
-      return {
-        data: JSON.parse(row.payload_json) as T,
-        updatedAt: row.updated_at
-      };
-    } catch {
-      return null;
-    }
-  }
 
-  saveIikoReferenceCache(kind: string, data: unknown, updatedAt = new Date().toISOString()): void {
-    const stmt = this.db.prepare(`
-      INSERT INTO iiko_reference_cache (kind, payload_json, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(kind) DO UPDATE SET
-        payload_json = excluded.payload_json,
-        updated_at = excluded.updated_at
-    `);
-    stmt.run(kind, JSON.stringify(data), updatedAt);
-  }
-
-  clearIikoReferenceCache(): void {
-    this.db.prepare('DELETE FROM iiko_reference_cache').run();
-  }
 }

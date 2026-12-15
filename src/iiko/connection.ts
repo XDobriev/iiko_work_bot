@@ -1,3 +1,4 @@
+import { iikoRelay } from './relay.js';
 import type { Socket } from 'node:net';
 import { Agent, buildConnector, errors } from 'undici';
 
@@ -75,6 +76,6 @@ export function iikoDispatcher() {
     pipelining: 1,
     keepAliveTimeout: 30_000,
     keepAliveMaxTimeout: 60_000,
-    connect: iikoConnector()
+    connect: iikoRelay?.connect ?? iikoConnector()
   });
 }
