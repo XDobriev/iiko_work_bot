@@ -58,6 +58,47 @@ test('Mini App flags a handwritten amount conflict and can calculate the price f
   assert.equal(Math.round(item.price * 100), 60377);
 });
 
+test('Mini App accepts a line total, keeps division precision and recalculates both ways', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '09.06.2026', supplier: 'Ферма', warehouse: 'kitchen',
+    total_written: null, items: [{ name: 'Лук', qty: 1.25, unit: 'кг', price: 85, sum: 106 }] });
+  const context = await browser.newContext({ viewport: { width: 360, height: 760 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const sum = page.locator('.sum-input');
+  const price = page.locator('.price-input');
+  const qty = page.locator('.stepper-input');
+  assert.equal(await sum.inputValue(), '106');
+  assert.match(await page.locator('.amount-conflict').innerText(), /округл/i);
+  assert.equal(await page.locator('.amount-conflict button').count(), 0);
+  await sum.fill('106,50');
+  assert.equal(await price.inputValue(), '85.2');
+  assert.match(await page.locator('#total-val').innerText(), /106,5/);
+  await qty.fill('24');
+  await sum.fill('1 240');
+  await page.evaluate(() => (window as any).saveInvoice());
+  const item = repo.getInvoiceData(invoiceId)!.items[0];
+  assert.equal(item.sum, 1240);
+  assert.equal(item.price, 1240 / 24);
+  await page.reload();
+  assert.equal(await sum.inputValue(), '1240');
+  await price.fill('50');
+  assert.equal(await sum.inputValue(), '1200');
+  await sum.fill('12,345');
+  await page.evaluate(() => (window as any).saveInvoice());
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].sum, 1240);
+  await sum.fill('106');
+  await qty.fill('0');
+  await page.evaluate(() => (window as any).saveInvoice());
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].qty, 24);
+  await qty.fill('1.25');
+  assert.equal(await price.inputValue(), '84.8');
+});
+
 test('Mini App requests permission for a common glove product, keeps both sizes and previews the split', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
@@ -423,7 +464,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     // b) Change item 1 price
     const priceInput0 = (await page.$$('.item-card .price-input'))[0];
     await priceInput0.fill('650.25');
-    assert.match(await page.locator('#item-sum-0').innerText(), /6\s502,5\s*₽/);
+    assert.equal(await page.locator('#item-sum-0').inputValue(), '6502.5');
 
     // c) Increment item 1 quantity via stepper '+'
     const stepperBtnPlus = (await page.$$('.item-card .stepper-btn'))[1]; // second button is '+' of card 0
@@ -441,7 +482,7 @@ test('Playwright E2E: Telegram Mini App renders warehouse badges, edits items, a
     assert.equal(warehouses.length, 2);
     assert.ok(warehouses.every(label => label.includes('Кухня')));
     await page.click('#wh-household');
-    assert.match(await page.locator('#item-sum-0').innerText(), /7\s152,75\s*₽/);
+    assert.equal(await page.locator('#item-sum-0').inputValue(), '7152.75');
     assert.match(await page.locator('#total-val').innerText(), /7\s752,75\s*₽/);
 
     // 8. Save invoice via save button
@@ -726,7 +767,7 @@ test('Playwright: a fractional step and immediate deletion are reflected in the 
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#item-card-1');
     await page.locator('#item-card-0 .price-input').fill('8.12');
-    assert.match(await page.locator('#item-sum-0').innerText(), /1,02/);
+    assert.equal(await page.locator('#item-sum-0').inputValue(), '1.02');
     await page.locator('#item-card-0 .price-input').fill('80');
     await page.locator('#item-card-0 .stepper-btn').last().click();
     assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '1.125');

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getDatabase } from '../src/db/database.js';
-import { InvoicesRepository, invoiceVersion } from '../src/db/invoices.repo.js';
+import { InvoicesRepository } from '../src/db/invoices.repo.js';
+import { invoiceVersion } from '../src/workflow/invoice-version.js';
 import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { InMemoryIikoTransport, InMemoryIikoTransportOptions } from '../src/iiko/transport.js';
 import { InvoiceData } from '../src/types/index.js';

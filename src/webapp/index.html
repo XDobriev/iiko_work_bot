@@ -534,7 +534,7 @@
     /* Stepper & Inputs */
     .item-card-body {
       display: grid;
-      grid-template-columns: 1.2fr 0.9fr 1.1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
       align-items: center;
     }
@@ -568,6 +568,7 @@
     }
 
     .stepper-input {
+      min-width: 0;
       border: none;
       background: transparent;
       text-align: center;
@@ -621,7 +622,8 @@
       align-items: center;
     }
 
-    .price-input {
+    .price-input, .sum-input {
+      min-width: 0;
       padding-right: 20px;
       font-size: 13px;
       font-weight: 600;
@@ -642,16 +644,17 @@
       pointer-events: none;
     }
 
-    .line-sum-box {
-      text-align: right;
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--btn-color);
-      font-family: var(--mono-font);
-      font-variant-numeric: tabular-nums;
-      padding: 6px 2px;
-      white-space: nowrap;
+    .amount-field {
+      display: grid;
+      gap: 4px;
+      min-width: 0;
+      color: var(--hint-color);
+      font-size: 12px;
     }
+    .amount-field .price-input-wrapper { min-width: 0; }
+    .sum-input { color: var(--btn-color); }
+    .sum-input:invalid { border-color: var(--accent-house); }
+    .amount-conflict.rounding { color: var(--hint-color); font-size: 12px; }
 
     /* Add Item Button */
     .btn-add-item {
@@ -821,7 +824,8 @@
       position: fixed;
       top: calc(20px + env(safe-area-inset-top, 0px));
       left: 50%;
-      transform: translateX(-50%) translateY(-100px);
+      transform: translate(-50%, calc(-100% - 24px - env(safe-area-inset-top, 0px)));
+      width: max-content;
       background: #17171a;
       border: 1px solid var(--border-color);
       color: #ffffff;
@@ -1494,7 +1498,10 @@
       if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || roundMoney(price * qty) !== sum) return false;
       Object.assign(item, { qty, unit, price, sum });
       card.querySelector('.stepper-input').value = qty;
-      card.querySelector('.price-input').value = price;
+      card.querySelector('.price-input').value = displayPrice(price);
+      const sumInput = card.querySelector('.sum-input');
+      sumInput.value = sum;
+      sumInput.setCustomValidity('');
       const select = card.querySelector('.unit-select');
       if (![...select.options].some(o => o.value === unit)) select.add(new Option(unit, unit));
       select.value = unit;
@@ -1644,31 +1651,30 @@
       }, 2500);
     }
 
-    const moneyFormatter = new Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 2 });
-    function roundMoney(amount) {
-      return Number(moneyFormatter.format(amount));
+    // Правила сумм общие с сервером: тот же файл /amounts.js (src/shared/amounts.js).
+    let roundMoney, lineSum, isRoundedReceiptSum, hasAmountConflict, invoiceTotal;
+    const amountsReady = import('./amounts.js').then(rules => {
+      ({ roundMoney, lineSum, isRoundedReceiptSum, hasAmountConflict, invoiceTotal } = rules);
+    });
+
+    // Keep the full unit price in the model. The displayed quotient can be recurring.
+    function displayPrice(price) {
+      return Number(price.toFixed(6)) || price;
     }
 
-    // Synchronize all input values from the DOM back into invoiceData.items
+    // Amounts are already updated by input events. Never read a shortened price back.
     function syncItemsFromDom() {
       const cards = document.querySelectorAll('.item-card');
       cards.forEach((card, index) => {
         if (!invoiceData.items[index]) return;
 
         const nameInput = card.querySelector('.item-name-input');
-        const qtyInput = card.querySelector('.stepper-input');
         const unitSelect = card.querySelector('.unit-select');
-        const priceInput = card.querySelector('.price-input');
         const mappingInput = card.querySelector('.mapping-input');
         const mappingCheckbox = card.querySelector('.mapping-checkbox');
 
-        const { qty, price } = invoiceData.items[index];
         if (nameInput) invoiceData.items[index].name = nameInput.value.trim();
-        if (qtyInput) invoiceData.items[index].qty = parseFloat(qtyInput.value) || 0;
         if (unitSelect) invoiceData.items[index].unit = unitSelect.value;
-        if (priceInput) invoiceData.items[index].price = parseFloat(priceInput.value) || 0;
-        const row = invoiceData.items[index];
-        if (row.qty !== qty || row.price !== price) row.sum = roundMoney(row.qty * row.price);
 
         if (!invoiceData.items[index].warehouse) {
           invoiceData.items[index].warehouse = isHouseholdName(invoiceData.items[index].name) ? 'household' : (invoiceData.warehouse || 'kitchen');
@@ -1777,7 +1783,7 @@
 
         const qtyVal = Number(item.qty) || 0;
         const priceVal = Number(item.price) || 0;
-        const sumVal = roundMoney(item.sum || qtyVal * priceVal);
+        const sumVal = lineSum(item);
         const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
         const suggestedPack = item.package_suggestion;
         const packageHint = suggestedPack && suggestedPack.productId === item.iiko_product_id && suggestedPack.supplier === invoiceData.supplier
@@ -1815,21 +1821,27 @@
           <div class="item-card-body">
             <div class="stepper-container">
               <button type="button" class="stepper-btn" onclick="stepQty(${index}, -1)">−</button>
-              <input type="number" step="any" min="0" class="stepper-input" value="${qtyVal}" 
+              <input type="number" inputmode="decimal" step="any" min="0" class="stepper-input" aria-label="Количество" value="${qtyVal}"
                 oninput="onItemQtyInput(${index}, this.value)">
               <button type="button" class="stepper-btn" onclick="stepQty(${index}, 1)">+</button>
             </div>
             <select class="unit-select" onchange="onItemUnitChange(${index}, this.value)">
               ${unitOptions}
             </select>
-            <div class="price-input-wrapper">
-              <input type="number" step="any" min="0" class="price-input" value="${priceVal}" 
-                placeholder="Цена" oninput="onItemPriceInput(${index}, this.value)">
-              <span class="currency-sign">₽</span>
-            </div>
-            <div class="line-sum-box" id="item-sum-${index}">
-              = ${sumVal.toLocaleString('ru-RU')} ₽
-            </div>
+            <label class="amount-field">Цена за единицу
+              <span class="price-input-wrapper">
+                <input type="number" inputmode="decimal" step="any" min="0" class="price-input" value="${displayPrice(priceVal)}"
+                  placeholder="Цена" oninput="onItemPriceInput(${index}, this.value)">
+                <span class="currency-sign">₽</span>
+              </span>
+            </label>
+            <label class="amount-field">Сумма строки
+              <span class="price-input-wrapper">
+                <input type="text" inputmode="decimal" class="sum-input" id="item-sum-${index}" value="${sumVal}"
+                  placeholder="Сумма" oninput="onItemSumInput(${index}, this)">
+                <span class="currency-sign">₽</span>
+              </span>
+            </label>
           </div>
           <div class="amount-conflict" hidden></div>
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
@@ -1876,7 +1888,8 @@
       const num = parseFloat(val) || 0;
       invoiceData.items[index].qty = num;
       delete invoiceData.items[index].package_conversion;
-      updateLineSum(index);
+      if (invoiceData.items[index].amount_input === 'sum') updatePriceFromSum(index);
+      else updateLineSum(index);
       renderCatalogUnit(index);
     }
 
@@ -1906,6 +1919,43 @@
       renderCatalogUnit(index);
     }
 
+    function onItemSumInput(index, input) {
+      markDirty();
+      const value = input.value.trim().replace(',', '.');
+      const sum = Number(value.replace(/\s/g, ''));
+      const valid = /^(?:\d+|\d{1,3}(?:\s\d{3})+)(?:\.\d{0,2})?$/.test(value) && Number.isSafeInteger(Math.round(sum * 100));
+      input.setCustomValidity(valid ? '' : 'Введите сумму в рублях, например 106,25');
+      if (!valid) return;
+      const item = invoiceData.items[index];
+      item.sum = sum;
+      item.amount_input = 'sum';
+      if (item.supplier_price?.filled) item.supplier_price.filled = false;
+      updatePriceFromSum(index);
+      renderCatalogUnit(index);
+    }
+
+    function updatePriceFromSum(index) {
+      const item = invoiceData.items[index];
+      item.price = item.qty > 0 ? item.sum / item.qty : 0;
+      document.querySelector(`#item-card-${index} .price-input`).value = item.qty > 0 ? displayPrice(item.price) : '';
+      calculateTotals();
+    }
+
+    function validAmounts() {
+      for (const [index, item] of invoiceData.items.entries()) {
+        const card = document.getElementById(`item-card-${index}`);
+        const invalid = card.querySelector('.item-card-body input:invalid');
+        const missingQty = item.amount_input === 'sum' && !(item.qty > 0 && Number.isFinite(item.price));
+        if (!invalid && !missingQty) continue;
+        const input = invalid || card.querySelector('.stepper-input');
+        input.focus();
+        input.scrollIntoView({ block: 'center' });
+        showToast(`Строка №${index + 1}. ${input.validationMessage || 'Укажите количество больше нуля'}`, '⚠️');
+        return false;
+      }
+      return true;
+    }
+
     function updateWrittenTotal(value) {
       invoiceData.total_written = Number.isFinite(value) ? roundMoney(value) : null;
       markDirty();
@@ -1914,12 +1964,12 @@
 
     function updateLineSum(index) {
       const item = invoiceData.items[index];
+      item.amount_input = 'price';
       const sum = roundMoney((Number(item.qty) || 0) * (Number(item.price) || 0));
       item.sum = sum;
       const sumEl = document.getElementById(`item-sum-${index}`);
-      if (sumEl) {
-        sumEl.innerText = `= ${sum.toLocaleString('ru-RU')} ₽`;
-      }
+      sumEl.value = sum;
+      sumEl.setCustomValidity('');
       calculateTotals();
     }
 
@@ -1953,11 +2003,22 @@
     function showAmountConflict(item, index) {
       const note = document.querySelector(`#item-card-${index} .amount-conflict`);
       const calculated = roundMoney(item.qty * item.price);
-      const conflict = item.sum > 0 && calculated !== roundMoney(item.sum);
-      if (!note) return conflict;
-      note.hidden = !conflict;
+      const rounded = isRoundedReceiptSum(item);
+      const differs = rounded || hasAmountConflict(item);
+      if (!note) return differs && !rounded;
+      note.hidden = !differs;
+      note.classList.toggle('rounding', rounded);
       note.replaceChildren();
-      if (!conflict) return false;
+      if (item.amount_input === 'sum' && !(item.qty > 0)) {
+        note.hidden = false;
+        note.textContent = 'Укажите количество больше нуля, чтобы рассчитать цену.';
+        return true;
+      }
+      if (!differs) return false;
+      if (rounded) {
+        note.textContent = `Сумма округлена до ${item.sum.toLocaleString('ru-RU')} ₽. Для iiko цена будет рассчитана по сумме.`;
+        return false;
+      }
       note.append(`Указано ${item.sum.toLocaleString('ru-RU')} ₽, по количеству и цене выходит ${calculated.toLocaleString('ru-RU')} ₽. `);
       if (!isReadOnly && item.qty > 0) {
         const button = document.createElement('button');
@@ -1965,6 +2026,7 @@
         button.textContent = 'Цена по сумме';
         button.onclick = () => {
           if (updateAmounts(index, item.qty, item.unit || '', item.sum)) {
+            item.amount_input = 'sum';
             delete item.supplier_price;
             renderItems();
           }
@@ -1975,13 +2037,11 @@
     }
 
     function calculateTotals() {
-      let total = 0;
       let kitchenTotal = 0;
       let houseTotal = 0;
 
       invoiceData.items.forEach(it => {
-        const s = it.sum || (Number(it.qty) || 0) * (Number(it.price) || 0);
-        total += s;
+        const s = lineSum(it);
         if (it.warehouse === 'household') {
           houseTotal += s;
         } else {
@@ -1989,7 +2049,7 @@
         }
       });
 
-      const totalVal = roundMoney(total);
+      const totalVal = invoiceTotal(invoiceData);
       offerGloveRule();
       const issues = document.getElementById('review-links');
       issues.replaceChildren();
@@ -2108,6 +2168,13 @@
 
     async function sendReviewedInvoice() {
       if (document.getElementById('send-iiko').disabled || !invoiceId) return;
+      const conflict = document.querySelector('.amount-conflict:not([hidden]):not(.rounding)');
+      if (conflict) {
+        conflict.scrollIntoView({ block: 'center' });
+        const number = conflict.closest('.item-card').querySelector('.item-num').textContent;
+        showToast(`Строка ${number}. Сверьте сумму с накладной`, '⚠️');
+        return;
+      }
       const id = invoiceId;
       let reload = false;
       isSending = true;
@@ -2147,6 +2214,7 @@
         showToast('Накладная не выбрана', '⚠️');
         return;
       }
+      if (!validAmounts()) return;
       isSaving = true;
       document.querySelector('.container').inert = true;
       try {
@@ -2355,10 +2423,11 @@
 
     async function applyIikoEdit() {
       if (!iikoEditing || isLoading || isSending || !sentCheck?.canEdit) return;
+      if (!validAmounts()) return;
       const id = invoiceId;
       const mappings = collectEditorData();
       const numbers = sentCheck.documents.map(doc => `№${doc.number}`).join(', ');
-      const total = roundMoney(invoiceData.items.reduce((sum, item) => sum + (item.sum || item.qty * item.price || 0), 0));
+      const total = invoiceTotal(invoiceData);
       const warning = sentCheck.documents.some(doc => doc.differences.length)
         ? ' Сейчас документ в iiko отличается от накладной в боте, эти отличия пропадут.' : '';
       // Telegram limits confirmation text to 256 characters.
@@ -2704,10 +2773,16 @@
 
     // Initial load
     const requestedInvoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
-    void loadInvoiceData(requestedInvoiceId);
-    void loadEditorReferences();
-    document.addEventListener('visibilitychange', refreshRecentInvoices);
-    setInterval(refreshRecentInvoices, 5000);
+    amountsReady.then(() => {
+      void loadInvoiceData(requestedInvoiceId);
+      void loadEditorReferences();
+      document.addEventListener('visibilitychange', refreshRecentInvoices);
+      setInterval(refreshRecentInvoices, 5000);
+    }, err => {
+      console.warn('Не удалось загрузить правила сумм:', err);
+      renderInvoiceStatus('unavailable');
+      showToast('Не удалось загрузить редактор. Откройте его снова.', '⚠️');
+    });
   </script>
 </body>
 </html>

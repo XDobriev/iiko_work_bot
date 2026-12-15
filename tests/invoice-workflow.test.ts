@@ -114,7 +114,7 @@ test('cached container hints follow the exact product on the Telegram card witho
   const workflow = new InvoiceWorkflow({ repo, iiko: new IikoClient() });
   const product = { id: 'cream', name: 'Сметана', unit: 'кг',
     containers: [{ id: 'bucket', name: 'Ведро <А> & Б', count: 2.5 }] };
-  repo.saveIikoReferenceCache('products', [product, { ...product, id: 'other', containers: [] }]);
+  repo.iikoReferences.save('products', [product, { ...product, id: 'other', containers: [] }]);
   const { invoiceId } = repo.saveInvoice({ date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen',
     total_written: 760, items: [{ name: 'Сметана', iiko_product_id: product.id, iiko_product_name: product.name,
       qty: 2, price: 380, sum: 760, unit: 'шт' }] });
@@ -609,7 +609,7 @@ test('InvoiceWorkflow persists and restores edit sessions across restarts via SQ
   const { invoiceId } = repo.saveInvoice(initialInvoice);
 
   const userId = 777123;
-  workflow.saveEditSession(userId, {
+  workflow.editSessions.save(userId, {
     invoiceId,
     cardMessageId: 4400,
     chatId: -100123456,
@@ -617,7 +617,7 @@ test('InvoiceWorkflow persists and restores edit sessions across restarts via SQ
   });
 
   // Verify stored session in initial workflow
-  const session1 = workflow.getEditSession(userId);
+  const session1 = workflow.editSessions.get(userId);
   assert.ok(session1);
   assert.equal(session1.invoiceId, invoiceId);
   assert.equal(session1.cardMessageId, 4400);
@@ -631,7 +631,7 @@ test('InvoiceWorkflow persists and restores edit sessions across restarts via SQ
   });
 
   // Session must survive process restart
-  const restoredSession = restartedWorkflow.getEditSession(userId);
+  const restoredSession = restartedWorkflow.editSessions.get(userId);
   assert.ok(restoredSession);
   assert.equal(restoredSession.invoiceId, invoiceId);
   assert.equal(restoredSession.cardMessageId, 4400);
@@ -643,7 +643,7 @@ test('InvoiceWorkflow persists and restores edit sessions across restarts via SQ
   assert.equal(editRes.data?.items[0].price, 85);
 
   // Delete session
-  const deleted = restartedWorkflow.deleteEditSession(userId);
+  const deleted = restartedWorkflow.editSessions.delete(userId);
   assert.equal(deleted, true);
-  assert.equal(restartedWorkflow.getEditSession(userId), null);
+  assert.equal(restartedWorkflow.editSessions.get(userId), null);
 });

@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
-import { InvoicesRepository, ProductMappingInput, SaveInvoiceMeta, SupplierItemKey, SupplierItemRule, invoiceVersion } from '../db/invoices.repo.js';
+import { InvoicesRepository, ProductMappingInput, SaveInvoiceMeta, SupplierItemKey, SupplierItemRule } from '../db/invoices.repo.js';
+import { invoiceVersion, isCurrentVersion } from './invoice-version.js';
 import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
 import { InMemoryIikoTransport, IikoTransport } from '../iiko/transport.js';
@@ -59,6 +60,8 @@ export interface InvoiceCard {
   cardText: string;
   editableText: string;
   hasPhoto: boolean;
+  /** Версия накладной в момент чтения карточки: её же нужно возвращать при правке и отправке. */
+  version: string;
 }
 
 /** Reference data the Mini App editor needs for autocomplete and matching. */
@@ -163,9 +166,12 @@ export class InvoiceWorkflow {
     return this.repo;
   }
 
-  get telegramIntake(): Pick<InvoicesRepository, 'addTelegramInvoiceInput' | 'getTelegramInvoiceInput'
-    | 'getPendingTelegramInvoiceInputs' | 'removePendingTelegramInvoiceInput' | 'markTelegramInvoiceInputFailed'> {
-    return this.repo;
+  get telegramInputs(): InvoicesRepository['telegramInputs'] {
+    return this.repo.telegramInputs;
+  }
+
+  get editSessions(): InvoicesRepository['editSessions'] {
+    return this.repo.editSessions;
   }
 
   isSyncInProgress(invoiceId: number): boolean {
@@ -473,7 +479,7 @@ export class InvoiceWorkflow {
   async describeSupplierRule(invoiceId: number, index: number, version: string): Promise<string> {
     const domain = this.repo.getInvoice(invoiceId);
     const item = domain?.data.items[index];
-    if (!domain || !item || invoiceVersion(domain.invoice.raw_json) !== version) return 'Откройте свежую карточку и выберите строку заново.';
+    if (!domain || !item || !isCurrentVersion(domain.invoice.raw_json, version)) return 'Откройте свежую карточку и выберите строку заново.';
     const { key } = this.supplierLine(invoiceId, domain.data, item);
     const stored = this.repo.findSupplierRule(key);
     const learned = learnedSupplierRule(key, collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(key.supplier)), this.repo.getSupplierLearningReset(key), domain.data.date);
@@ -503,7 +509,7 @@ export class InvoiceWorkflow {
     | { forget: true; packageOnly?: boolean }): Promise<EditInvoiceResult> {
     const domain = this.repo.getInvoice(invoiceId);
     const current = domain?.data.items[index];
-    if (!domain || !current || invoiceVersion(domain.invoice.raw_json) !== version) {
+    if (!domain || !current || !isCurrentVersion(domain.invoice.raw_json, version)) {
       return { success: false, message: 'Накладная изменилась. Откройте свежую карточку и выберите строку заново.' };
     }
     const { key, sourceQty } = this.supplierLine(invoiceId, domain.data, current);
@@ -613,8 +619,7 @@ export class InvoiceWorkflow {
     // Version check and write run synchronously (no await in between), so nothing can slip in.
     const current = this.repo.getInvoice(invoiceId);
     if (!current) return { success: false, notFound: true, message: 'Накладная не найдена в базе' };
-    const currentVersion = invoiceVersion(current.invoice.raw_json);
-    if (typeof body.version === 'string' && body.version !== currentVersion) {
+    if (typeof body.version === 'string' && !isCurrentVersion(current.invoice.raw_json, body.version)) {
       return {
         success: false,
         stale: true,
@@ -627,7 +632,7 @@ export class InvoiceWorkflow {
       return { success: false, stale: true, message: 'Откройте актуальную версию редактора хозсклада.' };
     }
     const res = householdOnly
-      ? this.mutationEngine.applyHouseholdData(invoiceId, currentVersion, parsed.data.items, mappings)
+      ? this.mutationEngine.applyHouseholdData(invoiceId, invoiceVersion(current.invoice.raw_json), parsed.data.items, mappings)
       : this.mutationEngine.applyData(invoiceId, parsed.data, mappings);
     if (!res.success) return { success: false, message: res.message, ...('stale' in res && res.stale ? { stale: true } : {}) };
     return {
@@ -756,7 +761,7 @@ export class InvoiceWorkflow {
     if (result.inProgress) return result;
     if (!result.retryable) {
       // A press on an outdated card says nothing about the queued version.
-      if (!result.stale) this.repo.removeQueuedSend(invoiceId);
+      if (!result.stale) this.repo.queuedSends.remove(invoiceId);
       return result;
     }
     const domain = this.repo.getInvoice(invoiceId);
@@ -833,7 +838,8 @@ export class InvoiceWorkflow {
       comparison,
       cardText: this.presenter.formatCard(invoiceId, domain.data, comparison, { sent: domain.invoice.status === 'synced' }),
       editableText: this.presenter.formatEditable(domain.data),
-      hasPhoto: this.hasPhoto(domain)
+      hasPhoto: this.hasPhoto(domain),
+      version: invoiceVersion(domain.invoice.raw_json)
     };
   }
 
@@ -855,23 +861,6 @@ export class InvoiceWorkflow {
     return Boolean(domain.invoice.photo_file_id || this.getPhotoPath(domain.invoice.id));
   }
 
-  saveEditSession(userId: number, session: {
-    invoiceId: number;
-    cardMessageId: number;
-    chatId: number;
-    editPromptMessageId?: number;
-  }): void {
-    this.repo.saveEditSession(userId, session);
-  }
-
-  getEditSession(userId: number) {
-    return this.repo.getEditSession(userId);
-  }
-
-  deleteEditSession(userId: number): boolean {
-    return this.repo.deleteEditSession(userId);
-  }
-
   /**
    * Replies target the referenced card or edit prompt. A session is only a fallback in its own chat.
    */
@@ -889,7 +878,7 @@ export class InvoiceWorkflow {
       if (invoice && (!invoice.telegram_chat_id || invoice.telegram_chat_id === input.chatId)) return invoice.id;
     }
 
-    const session = this.repo.getEditSession(input.userId);
+    const session = this.repo.editSessions.get(input.userId);
     return session?.chatId === input.chatId ? session.invoiceId : null;
   }
 
@@ -903,10 +892,6 @@ export class InvoiceWorkflow {
 
   getInvoiceVersion(invoiceId: number): string | null {
     return this.repo.getInvoiceVersion(invoiceId);
-  }
-
-  getLatestInvoice(status?: InvoiceStatus): InvoiceDomainRecord | null {
-    return this.repo.getLatestInvoice(status);
   }
 }
 

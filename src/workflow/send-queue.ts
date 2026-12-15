@@ -1,4 +1,5 @@
-import type { InvoicesRepository, SendQueueEntry } from '../db/invoices.repo.js';
+import type { InvoicesRepository } from '../db/invoices.repo.js';
+import type { SendQueueEntry } from '../db/send-queue.store.js';
 import type { SyncInvoiceResult } from '../iiko/invoice-sync.js';
 
 const RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000];
@@ -31,17 +32,17 @@ export class SendQueue {
 
   add(invoiceId: number, version: string): void {
     const now = this.now();
-    this.repo.queueSend({ invoiceId, version, attempts: 1, queuedAt: now, nextAttemptAt: now + nextDelay(1) });
+    this.repo.queuedSends.add({ invoiceId, version, attempts: 1, queuedAt: now, nextAttemptAt: now + nextDelay(1) });
     this.schedule();
   }
 
   has(invoiceId: number): boolean {
-    return Boolean(this.repo.getQueuedSend(invoiceId));
+    return Boolean(this.repo.queuedSends.get(invoiceId));
   }
 
   /** A running attempt cannot be interrupted. */
   cancel(invoiceId: number): boolean {
-    return !this.isSending(invoiceId) && this.repo.removeQueuedSend(invoiceId);
+    return !this.isSending(invoiceId) && this.repo.queuedSends.remove(invoiceId);
   }
 
   start(listener: Listener): void {
@@ -55,8 +56,8 @@ export class SendQueue {
   }
 
   async runDue(): Promise<void> {
-    for (const { invoiceId } of this.repo.listQueuedSends()) {
-      const entry = this.repo.getQueuedSend(invoiceId);
+    for (const { invoiceId } of this.repo.queuedSends.list()) {
+      const entry = this.repo.queuedSends.get(invoiceId);
       if (!entry || entry.nextAttemptAt > this.now() || this.isSending(invoiceId)) continue;
       await this.attempt(entry);
     }
@@ -65,7 +66,7 @@ export class SendQueue {
   private schedule(): void {
     clearTimeout(this.timer);
     if (!this.listener) return;
-    const [next] = this.repo.listQueuedSends();
+    const [next] = this.repo.queuedSends.list();
     if (!next) return;
     // The floor keeps a due job that is being sent right now from spinning the timer.
     this.timer = setTimeout(() => void this.tick(), Math.max(1000, next.nextAttemptAt - this.now()));
@@ -90,12 +91,12 @@ export class SendQueue {
     const deadline = entry.queuedAt + SEND_QUEUE_TTL_MS;
     const domain = this.repo.getInvoice(invoiceId);
     if (!domain) {
-      this.repo.removeQueuedSend(invoiceId);
+      this.repo.queuedSends.remove(invoiceId);
       return;
     }
     if (domain.invoice.status === 'needs_review') {
       // The process stopped in the middle of an attempt: the draft may already exist.
-      this.repo.removeQueuedSend(invoiceId);
+      this.repo.queuedSends.remove(invoiceId);
       this.repo.recordEvent('send_uncertain', invoiceId);
       await this.notify({ kind: 'interrupted', invoiceId, reviewToken: domain.invoice.iiko_attempt_token || undefined });
       return;
@@ -116,19 +117,19 @@ export class SendQueue {
     if (result.inProgress) return;
 
     if (!result.retryable) {
-      this.repo.removeQueuedSend(invoiceId);
+      this.repo.queuedSends.remove(invoiceId);
       await this.notify({ kind: 'result', invoiceId, result });
       return;
     }
 
-    if (!this.repo.getQueuedSend(invoiceId)) return;
+    if (!this.repo.queuedSends.get(invoiceId)) return;
     const attempts = entry.attempts + 1;
     const nextAttemptAt = this.now() + nextDelay(attempts);
     if (nextAttemptAt > deadline) {
       await this.expire(invoiceId);
       return;
     }
-    this.repo.queueSend({ ...entry, attempts, nextAttemptAt });
+    this.repo.queuedSends.add({ ...entry, attempts, nextAttemptAt });
     // The kitchen draft appeared during this attempt: the card must show its number.
     if (result.partial && !kitchenBefore) {
       await this.notify({ kind: 'result', invoiceId, result: { ...result, queued: true } });
@@ -136,7 +137,7 @@ export class SendQueue {
   }
 
   private async expire(invoiceId: number): Promise<void> {
-    this.repo.removeQueuedSend(invoiceId);
+    this.repo.queuedSends.remove(invoiceId);
     this.repo.recordEvent('send_expired', invoiceId);
     await this.notify({ kind: 'expired', invoiceId });
   }
