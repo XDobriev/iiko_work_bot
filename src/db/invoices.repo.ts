@@ -337,7 +337,7 @@ export class InvoicesRepository {
         ...current.data,
         warehouse: 'household',
         items: items.map(item => ({ ...item, warehouse: 'household' }))
-      }).items;
+      }, { ...current.data, items: household }).items;
       let data = current.data;
       let updatedVersion = version;
       if (haveItemsChanged(household, edited) || edited.some((item, index) => lineSum(item) !== lineSum(household[index]))) {

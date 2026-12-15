@@ -28,6 +28,50 @@ test('editing a supplier number keeps the handwritten amount until the line is c
   assert.equal(repo.getInvoiceData(invoiceId)!.items[0].sum, 3200);
 });
 
+test('an explicit total overrides the photo even when the unit price stays the same', t => {
+  const { repo, workflow, data } = setup(t);
+  const { invoiceId } = repo.saveInvoice(data, { recognitionSource: data });
+  const save = (qty: number, sum: number) => workflow.saveFromEditor(invoiceId, {
+    version: repo.getInvoiceVersion(invoiceId)!,
+    data: { ...data, items: [{ ...data.items[0], qty, sum, amount_input: 'sum' }] }
+  });
+  assert.equal(save(0, 3180).success, false);
+  assert.equal(save(5.3, 3180).success, true);
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].sum, 3180);
+  assert.equal(save(24, 1240).success, true);
+  const item = repo.getInvoiceData(invoiceId)!.items[0];
+  assert.equal(item.price, 1240 / 24);
+  assert.equal(item.sum, 1240);
+  assert.doesNotMatch(repo.getInvoice(invoiceId)!.invoice.raw_json!, /amount_input/);
+});
+
+test('whole-ruble rounding on the receipt preserves the written sum in the draft', async t => {
+  const { repo, workflow, data, iiko } = setup(t);
+  Object.assign(data.items[0], { qty: 0.75, price: 70, sum: 52 });
+  data.items.push({ name: 'Мясо', qty: 1.25, unit: 'кг', price: 85, sum: 106 });
+  const { invoiceId } = repo.saveInvoice(data, { recognitionSource: data });
+  const edited = workflow.saveFromEditor(invoiceId, { version: repo.getInvoiceVersion(invoiceId)!,
+    data: { ...data, supplier_invoice_number: '74' } });
+  assert.ok(edited.success);
+  assert.deepEqual(repo.getInvoiceData(invoiceId)!.items.map(i => [i.price, i.sum]), [[70, 52], [85, 106]]);
+  const result = await workflow.confirmAndSync(invoiceId, repo.getInvoiceVersion(invoiceId)!);
+  assert.ok(result.success, result.message);
+  assert.deepEqual(iiko.drafts[0].lines.map(i => [i.price, i.sum, i.source?.price]),
+    [[52 / 0.75, 52, 52 / 0.75], [84.8, 106, 84.8]]);
+});
+
+test('only whole rubles within half a ruble can be treated as receipt rounding', async t => {
+  const { repo, workflow, data, iiko } = setup(t);
+  for (const [price, sum] of [[52.51, 52], [52.5, 52.49], [0, 52], [51.49, 52]]) {
+    Object.assign(data.items[0], { qty: 1, price, sum });
+    const { invoiceId } = repo.saveInvoice(data, { recognitionSource: data });
+    const result = await workflow.confirmAndSync(invoiceId, repo.getInvoiceVersion(invoiceId)!);
+    assert.equal(result.success, false);
+    assert.match(result.message || '', /сумму строки/);
+  }
+  assert.equal(iiko.drafts.length, 0);
+});
+
 test('a conflicting handwritten amount cannot reach iiko before a correction', async t => {
   const { repo, workflow, data, iiko } = setup(t);
   const { invoiceId } = repo.saveInvoice(data, { recognitionSource: data });

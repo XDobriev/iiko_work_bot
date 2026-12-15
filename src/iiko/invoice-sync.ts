@@ -1,7 +1,7 @@
 import { InvoicesRepository, invoiceVersion } from '../db/invoices.repo.js';
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
-import { currentPackageConversion, hasAmountConflict, lineSum, roundMoney } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, hasAmountConflict, isRoundedReceiptSum, lineSum, roundMoney } from '../workflow/invoice-rules.js';
 import {
   CatalogProduct,
   MatchStatus,
@@ -520,7 +520,7 @@ export class IikoInvoiceSync {
     const conflict = domain.data.items.findIndex(item => (!savedKitchen || item.warehouse === 'household') && hasAmountConflict(item));
     if (conflict >= 0) {
       const item = domain.data.items[conflict];
-      return { success: false, message: `Проверьте сумму строки №${conflict + 1}. Указано ${lineSum(item)} ₽, по количеству и цене выходит ${roundMoney(item.qty * item.price)} ₽. Исправьте количество или цену.` };
+      return { success: false, message: `Проверьте сумму строки №${conflict + 1}. Указано ${lineSum(item)} ₽, по количеству и цене выходит ${roundMoney(item.qty * item.price)} ₽. Сверьте количество, цену и сумму.` };
     }
 
     // Only the real iiko catalog: the local stand-in has fake ids and would poison product_mappings.
@@ -695,6 +695,9 @@ export class IikoInvoiceSync {
    * (only when a catalog is available at all — without one, the transport decides).
    */
   private plan(data: InvoiceData, products: CatalogProduct[], householdOnly: boolean): SyncPlan | { blocked: SyncInvoiceResult } {
+    // Keep the printed price in the invoice. iiko needs a consistent price even after unit conversion.
+    data = { ...data, items: data.items.map(item => isRoundedReceiptSum(item)
+      ? { ...item, price: item.sum / item.qty } : item) };
     const matcher = products.length > 0 ? new ProductCatalogMatcher(products, this.repo) : null;
     const unmatched: string[] = [];
     const unitWarnings: string[] = [];

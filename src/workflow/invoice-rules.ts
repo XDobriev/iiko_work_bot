@@ -19,8 +19,15 @@ export function lineSum(item: Pick<InvoiceItem, 'qty' | 'price' | 'sum'>): numbe
   return roundMoney(item.sum || (item.qty || 0) * (item.price || 0));
 }
 
+/** Suppliers may round the extended amount to whole rubles, including half down. */
+export function isRoundedReceiptSum(item: InvoiceItem): boolean {
+  if (!(item.qty > 0 && item.price > 0 && item.sum > 0 && Number.isInteger(item.sum))) return false;
+  const difference = Math.abs(item.sum - roundMoney(item.qty * item.price));
+  return difference > 0 && difference <= 0.5;
+}
+
 export function hasAmountConflict(item: InvoiceItem): boolean {
-  return item.sum > 0 && lineSum(item) !== roundMoney(item.qty * item.price);
+  return item.sum > 0 && lineSum(item) !== roundMoney(item.qty * item.price) && !isRoundedReceiptSum(item);
 }
 
 /** Calculated total of all lines, rounded to kopecks. */
@@ -61,13 +68,14 @@ export function removePreviousSupplierRules(data: InvoiceData, previousSupplier:
 /** Enforces schema invariants: non-negative qty/price, recomputed sums, warehouse and unit per line. */
 export function normalizeInvoiceData(data: InvoiceData, previous?: InvoiceData): InvoiceData {
   const fallbackWh: WarehouseType = data.warehouse || 'kitchen';
-  const items = (data.items || []).map((item, index) => {
+  const items = (data.items || []).map(({ amount_input, ...item }, index) => {
     const qty = typeof item.qty === 'number' && !isNaN(item.qty) ? Math.max(0, item.qty) : 0;
-    const price = typeof item.price === 'number' && !isNaN(item.price) ? Math.max(0, item.price) : 0;
+    const price = amount_input === 'sum' && qty > 0 ? roundMoney(item.sum) / qty
+      : typeof item.price === 'number' && !isNaN(item.price) ? Math.max(0, item.price) : 0;
     // A header or mapping edit must not silently resolve contradictory figures on paper.
     const old = previous?.items.length === data.items.length ? previous.items[index]
       : previous?.items.find(row => row.name === item.name && row.qty === qty && row.price === price);
-    const keepSum = old && old.qty === qty && old.price === price && hasAmountConflict(old);
+    const keepSum = !amount_input && old && old.qty === qty && old.price === price && old.sum > 0;
     return {
       ...item,
       qty,
@@ -96,6 +104,7 @@ export function haveItemsChanged(a: InvoiceItem[], b: InvoiceItem[]): boolean {
       itemA.name !== itemB.name ||
       itemA.qty !== itemB.qty ||
       itemA.price !== itemB.price ||
+      lineSum(itemA) !== lineSum(itemB) ||
       (itemA.warehouse || 'kitchen') !== (itemB.warehouse || 'kitchen') ||
       itemA.unit !== itemB.unit ||
       (itemA.iiko_product_name || '') !== (itemB.iiko_product_name || '') ||
