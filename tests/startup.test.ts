@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { setImmediate } from 'node:timers/promises';
 import { Api, Bot } from 'grammy';
 import { config } from '../src/config.js';
-import { InvoicesRepository } from '../src/db/invoices.repo.js';
+import { TelegramInputStore } from '../src/db/telegram-inputs.store.js';
 import { GeminiAutopilot, rankModels, type AutopilotPlan } from '../src/gemini/model-selection.js';
 
 test('Telegram starts while Gemini is warming up and stays available if the Mini App port is occupied', async t => {
@@ -43,7 +43,7 @@ test('Telegram starts while Gemini is warming up and stays available if the Mini
   t.mock.method(GeminiAutopilot.getInstance(), 'refresh', () =>
     new Promise<AutopilotPlan>(resolve => { finishWarmup = resolve; })
   );
-  const pendingInvoices = t.mock.method(InvoicesRepository.prototype, 'getPendingTelegramInvoiceInputs');
+  const pendingInvoices = t.mock.method(TelegramInputStore.prototype, 'pending');
   t.mock.method(Api.prototype, 'setMyCommands', async () => true);
   const polling = t.mock.method(Bot.prototype, 'start', async (options?: Parameters<Bot['start']>[0]) => {
     await options?.onStart?.({ username: 'test_bot' } as Bot['botInfo']);

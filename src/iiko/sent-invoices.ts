@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import { InvoicesRepository, IikoDocumentRef, ProductMappingInput, invoiceVersion } from '../db/invoices.repo.js';
+import { InvoicesRepository, IikoDocumentRef, ProductMappingInput } from '../db/invoices.repo.js';
+import { isCurrentVersion } from '../workflow/invoice-version.js';
 import { InvoiceData, WarehouseType } from '../types/index.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 import { normalizeInvoiceDate } from '../workflow/invoice-date.js';
@@ -161,7 +162,7 @@ export class SentInvoices {
     const domain = this.repo.getInvoice(invoiceId);
     if (!domain || domain.invoice.status !== 'synced') return refuse('Изменить в iiko можно только отправленную накладную.');
     const rawJson = domain.invoice.raw_json;
-    if (versions.version !== invoiceVersion(rawJson)) return refuse('Накладная изменилась. Откройте её заново.', true);
+    if (!isCurrentVersion(rawJson, versions.version)) return refuse('Накладная изменилась. Откройте её заново.', true);
     const { transport } = this;
     if (!transport.getDocument || !transport.previewDraft || !transport.updateDraft) return refuse('Изменение документов iiko недоступно.');
 

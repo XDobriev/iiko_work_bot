@@ -343,9 +343,9 @@ test('Telegram lists unfinished invoices from the current chat, opens cards and 
   repo.updateInvoiceStatus(done, 'synced', '0018');
   const drafts = Array.from({ length: 9 }, (_, i) => repo.saveInvoice({ ...intakeInvoice, supplier: `Поставка ${i}` },
     { chatId: groupChat.id }).invoiceId);
-  repo.addTelegramInvoiceInput({ type: 'photo', chatId: groupChat.id, messageId: 20, fileId: 'already saved' });
-  repo.addTelegramInvoiceInput({ type: 'voice', chatId: groupChat.id, messageId: 21, fileId: 'queued' });
-  repo.addTelegramInvoiceInput({ type: 'voice', chatId: privateChat.id, messageId: 22, fileId: 'other queued' });
+  repo.telegramInputs.add({ type: 'photo', chatId: groupChat.id, messageId: 20, fileId: 'already saved' });
+  repo.telegramInputs.add({ type: 'voice', chatId: groupChat.id, messageId: 21, fileId: 'queued' });
+  repo.telegramInputs.add({ type: 'voice', chatId: privateChat.id, messageId: 22, fileId: 'other queued' });
 
   const messages: Array<{ text: string; reply_markup?: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } }> = [];
   bot.api.config.use(async (_prev, method, payload) => {
@@ -424,16 +424,16 @@ test('Telegram starts a new invoice without carrying over the edit session in th
     if (method === 'sendMessage' && 'text' in payload && typeof payload.text === 'string') replies.push(payload.text);
     return { ok: true, result: { message_id: 50 + replies.length } } as any;
   });
-  workflow.saveEditSession(user.id, { invoiceId, cardMessageId: 50, chatId: groupChat.id });
+  workflow.editSessions.save(user.id, { invoiceId, cardMessageId: 50, chatId: groupChat.id });
   await bot.handleUpdate({ update_id: 1, message: { message_id: 1, date: 0, from: user, chat: privateChat, text: '/new',
     entities: [{ type: 'bot_command', offset: 0, length: 4 }] } });
-  assert.equal(workflow.getEditSession(user.id)?.chatId, groupChat.id);
+  assert.equal(workflow.editSessions.get(user.id)?.chatId, groupChat.id);
   assert.match(replies.at(-1) || '', /Отправьте фото.*голосом/s);
 
   await bot.handleUpdate({ update_id: 2, callback_query: { id: 'new-invoice', from: user, chat_instance: 'group',
     data: 'new_invoice', message: { message_id: 51, date: 0, from: botInfo, chat: groupChat, text: 'Начало работы' }
   } });
-  assert.equal(workflow.getEditSession(user.id), null);
+  assert.equal(workflow.editSessions.get(user.id), null);
   assert.match(replies.at(-1) || '', /Отправьте фото.*голосом/s);
 });
 
@@ -496,13 +496,13 @@ test('Telegram session handles edit, undo, finish, warehouse switch and rejectio
   };
 
   await click('edit');
-  assert.equal(workflow.getEditSession(from.id)?.invoiceId, invoiceId);
+  assert.equal(workflow.editSessions.get(from.id)?.invoiceId, invoiceId);
   await bot.handleUpdate({ update_id: ++updateId, message: { message_id: 52, date: 0, from, chat, text: '1: 2 * 75' } });
   assert.equal(repo.getInvoiceData(invoiceId)?.items[0].sum, 150);
   await click('undo', 51);
   assert.equal(repo.getInvoiceData(invoiceId)?.items[0].sum, 100);
   await click('finish_edit', 51);
-  assert.equal(workflow.getEditSession(from.id), null);
+  assert.equal(workflow.editSessions.get(from.id), null);
   await click('toggle_wh');
   assert.equal(repo.getInvoiceData(invoiceId)?.items[0].warehouse, 'household');
   await click('reject');
@@ -520,7 +520,7 @@ test('Telegram confirms a voice edit even when the progress message cannot be de
   }));
   const { bot, repo, workflow, invoiceId } = setup(recognizer);
   workflow.updateInvoiceTelegramMessage(invoiceId, privateChat.id, 50);
-  workflow.saveEditSession(user.id, { invoiceId, cardMessageId: 50, chatId: privateChat.id });
+  workflow.editSessions.save(user.id, { invoiceId, cardMessageId: 50, chatId: privateChat.id });
   const calls: Array<{ method: string; payload: Record<string, any> }> = [];
   bot.api.config.use(async (_prev, method, payload) => {
     calls.push({ method, payload });
@@ -549,7 +549,7 @@ test('Telegram retries delivery of the saved card without recognizing a repeated
   const { bot, repo, workflow, invoiceId } = setup(recognizer);
   const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
   const chat = { ...privateChat, id: from.id };
-  workflow.saveEditSession(from.id, { invoiceId, cardMessageId: 50, chatId: groupChat.id });
+  workflow.editSessions.save(from.id, { invoiceId, cardMessageId: 50, chatId: groupChat.id });
   let cards = 0;
   const firstCard = gate();
   const failFirstCard = gate();
@@ -581,7 +581,7 @@ test('Telegram retries delivery of the saved card without recognizing a repeated
   failFirstCard.release();
   await firstAttempt;
   assert.equal(cards, 1);
-  assert.equal(repo.getPendingTelegramInvoiceInputs().length, 1);
+  assert.equal(repo.telegramInputs.pending().length, 1);
   await bot.handleUpdate({ update_id: 2, message });
   await bot.resumePendingInvoices();
 
@@ -590,8 +590,8 @@ test('Telegram retries delivery of the saved card without recognizing a repeated
   const saved = repo.getRecentInvoices().filter(invoice => invoice.telegram_message_id === message.message_id);
   assert.equal(saved.length, 1);
   assert.equal(saved[0].card_message_id, 51);
-  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
-  assert.equal(workflow.getEditSession(from.id)?.invoiceId, invoiceId);
+  assert.deepEqual(repo.telegramInputs.pending(), []);
+  assert.equal(workflow.editSessions.get(from.id)?.invoiceId, invoiceId);
 
   await bot.handleUpdate({
     update_id: 3,
@@ -661,7 +661,7 @@ test('Telegram handles commands and accepts distinct invoices while the first ph
 
     assert.ok(replies.some(reply => /Голосовые сообщения/.test(reply)));
     assert.ok(replies.some(reply => /добавлена в очередь/.test(reply)));
-    assert.equal(repo.getPendingTelegramInvoiceInputs().length, 2);
+    assert.equal(repo.telegramInputs.pending().length, 2);
     assert.equal(photoRecognition.mock.callCount(), 0);
     assert.equal(voiceRecognition.mock.callCount(), 0);
   } finally {
@@ -676,7 +676,7 @@ test('Telegram handles commands and accepts distinct invoices while the first ph
   assert.equal(voiceRecognition.mock.callCount(), 1);
   assert.ok(repo.findInvoiceByTelegramInput(chat.id, photo.message_id)?.card_message_id);
   assert.ok(repo.findInvoiceByTelegramInput(chat.id, voice.message_id)?.card_message_id);
-  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+  assert.deepEqual(repo.telegramInputs.pending(), []);
   assert.equal(confirmations.length, 2);
 
   for (const [index, confirmation] of confirmations.entries()) {
@@ -696,10 +696,10 @@ test('Telegram restores queued media and undelivered cards after reopening SQLit
   const db = getDatabase(filePath);
   const repo = new InvoicesRepository(db);
   const input = { chatId, userId: chatId, type: 'photo' as const, messageId: 5, fileId: 'photo' };
-  repo.addTelegramInvoiceInput(input);
-  repo.addTelegramInvoiceInput(input);
-  repo.addTelegramInvoiceInput({ ...input, type: 'voice', messageId: 6, fileId: 'voice' });
-  repo.addTelegramInvoiceInput({ ...input, messageId: 7, fileId: 'already delivered' });
+  repo.telegramInputs.add(input);
+  repo.telegramInputs.add(input);
+  repo.telegramInputs.add({ ...input, type: 'voice', messageId: 6, fileId: 'voice' });
+  repo.telegramInputs.add({ ...input, messageId: 7, fileId: 'already delivered' });
   const saved = repo.saveInvoice(intakeInvoice, { chatId, userId: chatId, messageId: 6 });
   repo.saveInvoice(intakeInvoice, { chatId, userId: chatId, messageId: 7, cardMessageId: 49 });
   db.close();
@@ -729,7 +729,7 @@ test('Telegram restores queued media and undelivered cards after reopening SQLit
   assert.equal(restartedRepo.getRecentInvoices().filter(invoice => invoice.telegram_message_id === input.messageId).length, 1);
   assert.ok(restartedRepo.getInvoice(saved.invoiceId)?.invoice.card_message_id);
   assert.equal(restartedRepo.findInvoiceByTelegramInput(chatId, 7)?.card_message_id, 49);
-  assert.deepEqual(restartedRepo.getPendingTelegramInvoiceInputs(), []);
+  assert.deepEqual(restartedRepo.telegramInputs.pending(), []);
 });
 
 test('Telegram retries a temporary media failure from SQLite without requiring a new message', async t => {
@@ -759,7 +759,7 @@ test('Telegram retries a temporary media failure from SQLite without requiring a
   firstDownload.release();
   await firstAttempt;
   assert.equal(recognize.mock.callCount(), 0);
-  assert.equal(repo.getPendingTelegramInvoiceInputs().length, 1);
+  assert.equal(repo.telegramInputs.pending().length, 1);
 
   t.mock.timers.tick(60_000);
   await new Promise<void>(resolve => { setImmediate(resolve); });
@@ -767,7 +767,7 @@ test('Telegram retries a temporary media failure from SQLite without requiring a
   await bot.resumePendingInvoices();
   assert.equal(recognize.mock.callCount(), 1);
   assert.equal(repo.findInvoiceByTelegramInput(chat.id, 5)?.card_message_id, 52);
-  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+  assert.deepEqual(repo.telegramInputs.pending(), []);
 });
 
 test('Telegram coalesces /invoice with a pending background card delivery', async t => {
@@ -775,7 +775,7 @@ test('Telegram coalesces /invoice with a pending background card delivery', asyn
   const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
   const chat = { ...privateChat, id: from.id };
   const { invoiceId } = repo.saveInvoice(intakeInvoice, { chatId: chat.id, userId: from.id, messageId: 5 });
-  repo.addTelegramInvoiceInput({ type: 'voice', chatId: chat.id, userId: from.id, messageId: 5, fileId: 'voice' });
+  repo.telegramInputs.add({ type: 'voice', chatId: chat.id, userId: from.id, messageId: 5, fileId: 'voice' });
   const started = gate();
   const telegram = gate();
   let deliveries = 0;
@@ -799,7 +799,7 @@ test('Telegram coalesces /invoice with a pending background card delivery', asyn
     await Promise.all([open, recovery]);
   }
   assert.equal(repo.getInvoice(invoiceId)?.invoice.card_message_id, 51);
-  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+  assert.deepEqual(repo.telegramInputs.pending(), []);
 });
 
 test('Telegram replay of a permanently failed attachment does not restart its job', async t => {
@@ -823,7 +823,7 @@ test('Telegram replay of a permanently failed attachment does not restart its jo
   const task = bot.resumePendingInvoices();
   denied.release();
   await task;
-  assert.deepEqual(repo.getPendingTelegramInvoiceInputs(), []);
+  assert.deepEqual(repo.telegramInputs.pending(), []);
 
   await bot.handleUpdate({ update_id: 2, message });
   await bot.resumePendingInvoices();

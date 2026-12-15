@@ -8,32 +8,8 @@ import { classifyItemWarehouse } from './warehouse-classifier.js';
  * No I/O here — persistence happens in InvoicesRepository.commitEdit.
  */
 
-const moneyFormatter = new Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 2 });
-
-export function roundMoney(amount: number): number {
-  return Number(moneyFormatter.format(amount));
-}
-
-/** Sum of a single line: the stored sum when present, otherwise qty × price. */
-export function lineSum(item: Pick<InvoiceItem, 'qty' | 'price' | 'sum'>): number {
-  return roundMoney(item.sum || (item.qty || 0) * (item.price || 0));
-}
-
-/** Suppliers may round the extended amount to whole rubles, including half down. */
-export function isRoundedReceiptSum(item: InvoiceItem): boolean {
-  if (!(item.qty > 0 && item.price > 0 && item.sum > 0 && Number.isInteger(item.sum))) return false;
-  const difference = Math.abs(item.sum - roundMoney(item.qty * item.price));
-  return difference > 0 && difference <= 0.5;
-}
-
-export function hasAmountConflict(item: InvoiceItem): boolean {
-  return item.sum > 0 && lineSum(item) !== roundMoney(item.qty * item.price) && !isRoundedReceiptSum(item);
-}
-
-/** Calculated total of all lines, rounded to kopecks. */
-export function invoiceTotal(data: Pick<InvoiceData, 'items'>): number {
-  return roundMoney((data.items || []).reduce((acc, it) => acc + lineSum(it), 0));
-}
+export { roundMoney, lineSum, isRoundedReceiptSum, hasAmountConflict, invoiceTotal } from '../shared/amounts.js';
+import { lineSum, roundMoney } from '../shared/amounts.js';
 
 export function currentPackageConversion(item: InvoiceItem, supplier: string) {
   const conversion = item.package_conversion;

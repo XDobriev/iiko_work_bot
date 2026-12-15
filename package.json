@@ -5,7 +5,7 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc && node -e \"import('node:fs').then(fs => { fs.mkdirSync('dist/webapp', {recursive: true}); fs.copyFileSync('src/webapp/index.html', 'dist/webapp/index.html'); })\"",
+    "build": "tsc && node -e \"import('node:fs').then(fs => { fs.mkdirSync('dist/webapp', {recursive: true}); fs.copyFileSync('src/webapp/index.html', 'dist/webapp/index.html'); fs.mkdirSync('dist/shared', {recursive: true}); fs.copyFileSync('src/shared/amounts.js', 'dist/shared/amounts.js'); })\"",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
     "test": "tsx --require ./tests/helpers/test-environment.cjs --test --test-concurrency=1 tests/*.test.ts",

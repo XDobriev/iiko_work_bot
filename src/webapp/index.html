@@ -1651,10 +1651,11 @@
       }, 2500);
     }
 
-    const moneyFormatter = new Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 2 });
-    function roundMoney(amount) {
-      return Number(moneyFormatter.format(amount));
-    }
+    // Правила сумм общие с сервером: тот же файл /amounts.js (src/shared/amounts.js).
+    let roundMoney, lineSum, isRoundedReceiptSum, hasAmountConflict, invoiceTotal;
+    const amountsReady = import('./amounts.js').then(rules => {
+      ({ roundMoney, lineSum, isRoundedReceiptSum, hasAmountConflict, invoiceTotal } = rules);
+    });
 
     // Keep the full unit price in the model. The displayed quotient can be recurring.
     function displayPrice(price) {
@@ -1782,7 +1783,7 @@
 
         const qtyVal = Number(item.qty) || 0;
         const priceVal = Number(item.price) || 0;
-        const sumVal = roundMoney(item.sum || qtyVal * priceVal);
+        const sumVal = lineSum(item);
         const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
         const suggestedPack = item.package_suggestion;
         const packageHint = suggestedPack && suggestedPack.productId === item.iiko_product_id && suggestedPack.supplier === invoiceData.supplier
@@ -2002,9 +2003,8 @@
     function showAmountConflict(item, index) {
       const note = document.querySelector(`#item-card-${index} .amount-conflict`);
       const calculated = roundMoney(item.qty * item.price);
-      const differs = item.sum > 0 && calculated !== roundMoney(item.sum);
-      const rounded = differs && item.qty > 0 && item.price > 0 && Number.isInteger(item.sum)
-        && Math.abs(calculated - item.sum) <= 0.5;
+      const rounded = isRoundedReceiptSum(item);
+      const differs = rounded || hasAmountConflict(item);
       if (!note) return differs && !rounded;
       note.hidden = !differs;
       note.classList.toggle('rounding', rounded);
@@ -2037,13 +2037,11 @@
     }
 
     function calculateTotals() {
-      let total = 0;
       let kitchenTotal = 0;
       let houseTotal = 0;
 
       invoiceData.items.forEach(it => {
-        const s = it.sum || (Number(it.qty) || 0) * (Number(it.price) || 0);
-        total += s;
+        const s = lineSum(it);
         if (it.warehouse === 'household') {
           houseTotal += s;
         } else {
@@ -2051,7 +2049,7 @@
         }
       });
 
-      const totalVal = roundMoney(total);
+      const totalVal = invoiceTotal(invoiceData);
       offerGloveRule();
       const issues = document.getElementById('review-links');
       issues.replaceChildren();
@@ -2429,7 +2427,7 @@
       const id = invoiceId;
       const mappings = collectEditorData();
       const numbers = sentCheck.documents.map(doc => `№${doc.number}`).join(', ');
-      const total = roundMoney(invoiceData.items.reduce((sum, item) => sum + (item.sum || item.qty * item.price || 0), 0));
+      const total = invoiceTotal(invoiceData);
       const warning = sentCheck.documents.some(doc => doc.differences.length)
         ? ' Сейчас документ в iiko отличается от накладной в боте, эти отличия пропадут.' : '';
       // Telegram limits confirmation text to 256 characters.
@@ -2775,10 +2773,16 @@
 
     // Initial load
     const requestedInvoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
-    void loadInvoiceData(requestedInvoiceId);
-    void loadEditorReferences();
-    document.addEventListener('visibilitychange', refreshRecentInvoices);
-    setInterval(refreshRecentInvoices, 5000);
+    amountsReady.then(() => {
+      void loadInvoiceData(requestedInvoiceId);
+      void loadEditorReferences();
+      document.addEventListener('visibilitychange', refreshRecentInvoices);
+      setInterval(refreshRecentInvoices, 5000);
+    }, err => {
+      console.warn('Не удалось загрузить правила сумм:', err);
+      renderInvoiceStatus('unavailable');
+      showToast('Не удалось загрузить редактор. Откройте его снова.', '⚠️');
+    });
   </script>
 </body>
 </html>

@@ -4,9 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config, backupAdminId } from '../config.js';
 import { getDatabase } from '../db/database.js';
-import { invoiceVersion, type TelegramInvoiceInput, type TelegramInvoiceQueueEntry } from '../db/invoices.repo.js';
+import { isCurrentVersion } from '../workflow/invoice-version.js';
+import type { TelegramInvoiceInput, TelegramInvoiceQueueEntry } from '../db/telegram-inputs.store.js';
 import { DailyBackup } from '../db/backup.js';
-import { InvoiceWorkflow, InvoiceReports, type InvoiceCard } from '../workflow/invoice-workflow.js';
+import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
 import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
 import { clampTelegramHtml, formatDailyStats, formatQualityReport, escapeHtml } from './formatter.js';
 import { ModelUsageStat } from '../types/index.js';
@@ -14,17 +15,11 @@ import {
   createEditKeyboard,
   createInvoiceEditorKeyboard,
   createInvoiceKeyboard,
-  createIikoResumeKeyboard,
-  createIikoReviewKeyboard,
   createPhotoKeyboard,
-  createQueuedKeyboard,
-  queuedCardText,
   downloadTelegramFile,
   editAppliedText,
   editPromptText,
-  iikoResultKeyboard,
   privateWebAppUrl,
-  renderSyncOutcome,
   updateTelegramInvoiceCard,
   withEditableBlock
 } from './invoice-card.js';
@@ -36,6 +31,14 @@ import {
 } from '../gemini/model-selection.js';
 import { InvoiceQueue, InvoiceProcessingError } from './invoice-queue.js';
 import type { EditInvoiceResult } from '../workflow/invoice-workflow.js';
+import {
+  deliverCardOnce,
+  openSavedInvoice,
+  presentSyncOutcome,
+  refreshCardOrReopen,
+  safeReact,
+  sendSavedInvoiceCard
+} from './card-delivery.js';
 
 export interface EditSession {
   invoiceId: number;
@@ -79,14 +82,6 @@ function parseCatalogEdit(text: string): CatalogEditCommand | undefined {
 
 export { createInvoiceKeyboard, createEditKeyboard, updateTelegramInvoiceCard };
 
-async function safeReact(ctx: Context, emoji: string): Promise<void> {
-  try {
-    await ctx.react(emoji as any);
-  } catch {
-    // Silently ignore if reactions are disabled in chat
-  }
-}
-
 async function safeBotReact(bot: Bot, chatId: number, messageId: number, emoji: string): Promise<void> {
   try {
     await bot.api.setMessageReaction(chatId, messageId, [{ type: 'emoji', emoji: emoji as any }]);
@@ -117,51 +112,6 @@ function resolveEditTarget(workflow: InvoiceWorkflow, ctx: Context): number | nu
       text: reply.from?.id === ctx.me.id ? reply.text || reply.caption : undefined
     } : undefined
   });
-}
-
-const cardDeliveries = new WeakMap<InvoiceWorkflow, Map<number, Promise<void>>>();
-
-function deliverCardOnce(workflow: InvoiceWorkflow, invoiceId: number, send: () => Promise<void>): Promise<void> {
-  let deliveries = cardDeliveries.get(workflow);
-  if (!deliveries) {
-    deliveries = new Map();
-    cardDeliveries.set(workflow, deliveries);
-  }
-  const active = deliveries.get(invoiceId);
-  if (active) return active;
-
-  const work = Promise.resolve().then(send).finally(() => deliveries.delete(invoiceId));
-  deliveries.set(invoiceId, work);
-  return work;
-}
-
-async function openSavedInvoice(ctx: Context, workflow: InvoiceWorkflow, number: string): Promise<void> {
-  const invoiceId = /^\d+$/.test(number) ? Number(number) : NaN;
-  if (!Number.isSafeInteger(invoiceId) || invoiceId < 1) {
-    await ctx.reply('Укажите номер накладной, например /invoice 42.');
-    return;
-  }
-
-  const card = workflow.getInvoiceCard(invoiceId);
-  const chat = ctx.chat;
-  if (!card || !chat) {
-    await ctx.reply('Накладная в этом чате не найдена.');
-    return;
-  }
-  const invoice = card.domain.invoice;
-  const sameChat = invoice.telegram_chat_id === chat.id;
-  const unbound = !invoice.telegram_chat_id && chat.type === 'private'
-    && (!invoice.telegram_user_id || invoice.telegram_user_id === ctx.from?.id);
-  if (!sameChat && !unbound) {
-    await ctx.reply('Накладная в этом чате не найдена.');
-    return;
-  }
-
-  if (workflow.isSyncInProgress(invoiceId)) {
-    await ctx.reply('Накладная отправляется в iiko. Дождитесь результата.');
-    return;
-  }
-  await deliverCardOnce(workflow, invoiceId, () => sendSavedInvoiceCard(ctx.api, workflow, chat.id, card, ctx.reply.bind(ctx)));
 }
 
 const WORK_PAGE_SIZE = 8;
@@ -233,58 +183,6 @@ async function showSentInvoices(ctx: Context, workflow: InvoiceWorkflow, page?: 
   }
 }
 
-async function sendSavedInvoiceCard(
-  api: Bot['api'], workflow: InvoiceWorkflow, chatId: number, card: InvoiceCard,
-  reply: Context['reply'] = (text, other, signal) => api.sendMessage(chatId, text, other, signal)
-): Promise<void> {
-  const invoice = card.domain.invoice;
-  const invoiceId = invoice.id;
-  if (invoice.status === 'rejected' || invoice.status === 'synced') {
-    const status = invoice.status === 'rejected'
-      ? '❌ <b>Отклонена</b>'
-      : `✅ <b>Документ в iiko:</b> ${escapeHtml(invoice.iiko_document_id || 'создан')}`;
-    await reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
-      parse_mode: 'HTML', reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto, chatId)
-    });
-    return;
-  }
-
-  const needsReview = invoice.status === 'needs_review';
-  const kitchen = invoice.iiko_kitchen_document || undefined;
-  const document = invoice.iiko_document_id || undefined;
-  const queued = workflow.sendQueue.has(invoiceId);
-  const review = needsReview || kitchen
-    ? renderSyncOutcome(card.cardText, {
-      success: false,
-      requiresReview: needsReview,
-      partial: Boolean(kitchen),
-      documentNumber: document,
-      documentNumbers: kitchen ? { kitchen, household: document } : undefined
-    })
-    : undefined;
-  const message = await reply(queued ? queuedCardText(card.cardText, kitchen) : review?.cardText || card.cardText, {
-    parse_mode: 'HTML',
-    reply_markup: queued
-      ? createQueuedKeyboard(invoiceId, card.hasPhoto, chatId)
-      : needsReview
-        ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto) : undefined)
-        : kitchen
-          ? createIikoResumeKeyboard(invoiceId, invoiceVersion(invoice.raw_json), card.hasPhoto, chatId)
-          : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId),
-            invoiceVersion(invoice.raw_json), chatId)
-  });
-  workflow.updateInvoiceTelegramMessage(invoiceId, chatId, message.message_id);
-  const latest = workflow.getInvoiceCard(invoiceId);
-  if (latest?.domain.invoice.raw_json !== invoice.raw_json) {
-    await updateTelegramInvoiceCard({ api }, workflow, invoiceId);
-  }
-  if (invoice.card_message_id && invoice.card_message_id !== message.message_id) {
-    await api.editMessageReplyMarkup(chatId, invoice.card_message_id, {
-      reply_markup: new InlineKeyboard()
-    }).catch(() => {});
-  }
-}
-
 // --- Callback action handlers ---
 
 async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
@@ -345,9 +243,9 @@ async function handleConfirm(
   }
 
   const { status, raw_json } = card.domain.invoice;
-  if ((status === 'pending' || status === 'confirmed') && expectedVersion !== invoiceVersion(raw_json)) {
+  if ((status === 'pending' || status === 'confirmed') && (expectedVersion === undefined || !isCurrentVersion(raw_json, expectedVersion))) {
     await ctx.answerCallbackQuery({ text: 'Накладная изменилась. Сверьте актуальную карточку и подтвердите ещё раз.' });
-    if (!await updateTelegramInvoiceCard(ctx, workflow, invoiceId)) await openSavedInvoice(ctx, workflow, String(invoiceId));
+    await refreshCardOrReopen(ctx, workflow, invoiceId);
     return;
   }
 
@@ -358,53 +256,7 @@ async function handleConfirm(
   if (result.success || result.partial || result.alreadySynced || result.rejected || result.requiresReview || result.queued) {
     finishInvoiceSession(ctx, workflow, invoiceId);
   }
-  const current = workflow.getInvoiceCard(invoiceId) || card;
-  const view = renderSyncOutcome(current.cardText, result);
-  await safeReact(ctx, view.react);
-
-  if (view.cardText) {
-    const replyMarkup = iikoResultKeyboard(current, result, ctx.chat?.id);
-    try {
-      await ctx.editMessageText(view.cardText, { parse_mode: 'HTML', reply_markup: replyMarkup });
-    } catch {
-      // The card could not be edited (too old or deleted): send the same result as a new message
-      try {
-        await ctx.reply(view.cardText, { parse_mode: 'HTML', reply_markup: replyMarkup });
-      } catch {
-        if (view.queued) {
-          await ctx.reply(`🕓 Накладная #${invoiceId} в очереди на отправку.`, { reply_markup: replyMarkup });
-          return;
-        }
-        if (view.reviewButton) {
-          await ctx.reply('Проверьте наличие черновика в iikoWeb. Возобновить отправку можно только после проверки.', {
-            reply_markup: replyMarkup
-          });
-          return;
-        }
-        const doc = result.documentNumber || result.documentNumbers?.kitchen || '—';
-        const status = result.success
-          ? `✅ <b>Накладная #${invoiceId} создана в iiko.</b>`
-          : `⚠️ <b>Накладная #${invoiceId} частично создана в iiko.</b>`;
-        await ctx.reply(`${status}\nНомер накладной: <code>${escapeHtml(doc)}</code>`, {
-          parse_mode: 'HTML', reply_markup: replyMarkup
-        });
-      }
-    }
-  } else if (!view.leaveMarkup) {
-    if (view.keepButtons) {
-      if (!await updateTelegramInvoiceCard(ctx, workflow, invoiceId)) {
-        await openSavedInvoice(ctx, workflow, String(invoiceId)).catch(() => {});
-      }
-    } else {
-      await ctx.editMessageReplyMarkup({
-        reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto, ctx.chat?.id) || new InlineKeyboard()
-      }).catch(() => {});
-    }
-  }
-
-  if (view.reply) {
-    await ctx.reply(view.reply, { parse_mode: 'HTML' });
-  }
+  await presentSyncOutcome(ctx, workflow, card, result);
 }
 
 async function showSyncProgress(ctx: Context, invoiceId: number): Promise<void> {
@@ -461,7 +313,7 @@ async function handleIikoReview(ctx: Context, bot: Bot, workflow: InvoiceWorkflo
   await ctx.answerCallbackQuery({ text: kitchen
     ? 'Можно повторить отправку хозсклада из карточки.'
     : 'Повтор разрешён. Нажмите «Создать в iiko», чтобы отправить накладную.' });
-  if (!await updateTelegramInvoiceCard(bot, workflow, invoiceId)) await openSavedInvoice(ctx, workflow, String(invoiceId));
+  await refreshCardOrReopen(ctx, workflow, invoiceId, bot);
 }
 
 async function requestIikoDocumentNumber(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, token: string) {
@@ -546,7 +398,7 @@ async function handleEditStart(
   };
 
   const userId = ctx.from?.id || 0;
-  workflow.saveEditSession(userId, session);
+  workflow.editSessions.save(userId, session);
 
   await safeReact(ctx, '✍️');
   await ctx.answerCallbackQuery({ text: 'Режим редактирования открыт' });
@@ -560,7 +412,7 @@ async function handleDeletePicker(ctx: Context, workflow: InvoiceWorkflow, invoi
   }
 
   const kb = new InlineKeyboard();
-  const version = invoiceVersion(card.domain.invoice.raw_json);
+  const { version } = card;
   card.domain.data.items.forEach((item, idx) => {
     kb.text(`🗑 #${idx + 1} ${item.name.slice(0, 16)} (${item.qty} * ${item.price})`, `del_item:${invoiceId}:${idx}:${version}`).row();
   });
@@ -588,7 +440,7 @@ async function handleDeleteItem(
     await ctx.answerCallbackQuery({ text: 'Накладная не найдена' });
     return;
   }
-  if (version !== invoiceVersion(card.domain.invoice.raw_json)) {
+  if (version === undefined || !isCurrentVersion(card.domain.invoice.raw_json, version)) {
     await handleDeletePicker(ctx, workflow, invoiceId, 'Список устарел. Выберите строку в обновлённом списке.');
     return;
   }
@@ -635,9 +487,9 @@ async function handleEditRefresh(ctx: Context, workflow: InvoiceWorkflow, invoic
 
 function finishInvoiceSession(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): void {
   const userId = ctx.from?.id || 0;
-  const session = workflow.getEditSession(userId);
+  const session = workflow.editSessions.get(userId);
   if (session?.invoiceId === invoiceId && session.chatId === ctx.chat?.id) {
-    workflow.deleteEditSession(userId);
+    workflow.editSessions.delete(userId);
   }
 }
 
@@ -800,7 +652,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     })
   });
 
-  const intake = workflow.telegramIntake;
+  const intake = workflow.telegramInputs;
   const pendingWork = new Map<number, Promise<void>>();
   const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
@@ -835,11 +687,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         } catch (err) {
           if (!(err instanceof InvoiceProcessingError && err.notified && !err.retryable)) throw err;
           if (workflow.findInvoiceByTelegramInput(chatId, messageId)) throw err;
-          intake.markTelegramInvoiceInputFailed(input.id);
+          intake.markFailed(input.id);
           return;
         }
       }
-      intake.removePendingTelegramInvoiceInput(input.id);
+      intake.remove(input.id);
     }).catch(err => {
       console.warn(`[InvoiceQueue] Задание #${input.id} сохранено для восстановления:`, err);
       if (retryOnFailure) {
@@ -854,13 +706,13 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   }
 
   async function resumePendingInvoices(): Promise<void> {
-    await Promise.all(intake.getPendingTelegramInvoiceInputs().map(input => schedulePendingInvoice(input)));
+    await Promise.all(intake.pending().map(input => schedulePendingInvoice(input)));
   }
 
   async function acceptInvoiceInput(ctx: Context, input: TelegramInvoiceInput): Promise<void> {
     let pending: TelegramInvoiceQueueEntry;
     try {
-      pending = intake.addTelegramInvoiceInput(input);
+      pending = intake.add(input);
     } catch (err) {
       console.error('[InvoiceQueue] Не удалось сохранить новое задание:', err);
       await ctx.reply('Не удалось добавить накладную в очередь. Отправьте её ещё раз.');
@@ -868,8 +720,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     }
     if (pending.failed) return;
     void schedulePendingInvoice(pending);
-    if (input.type === 'photo' && input.userId && workflow.getEditSession(input.userId)?.chatId === input.chatId) {
-      workflow.deleteEditSession(input.userId);
+    if (input.type === 'photo' && input.userId && workflow.editSessions.get(input.userId)?.chatId === input.chatId) {
+      workflow.editSessions.delete(input.userId);
     }
   }
 
@@ -882,7 +734,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     if (activeInputs.has(key)) return;
     activeInputs.add(key);
     try {
-      const pending = intake.getTelegramInvoiceInput(chatId, messageId);
+      const pending = intake.get(chatId, messageId);
       if (pending) {
         if (!pending.failed) void schedulePendingInvoice(pending);
         return;
@@ -940,7 +792,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     const chatId = ctx.chat?.id;
     if (!chatId) return;
     const userId = ctx.from?.id;
-    if (userId && workflow.getEditSession(userId)?.chatId === chatId) workflow.deleteEditSession(userId);
+    if (userId && workflow.editSessions.get(userId)?.chatId === chatId) workflow.editSessions.delete(userId);
     await ctx.reply('Отправьте фото накладной или продиктуйте голосом поставщика, позиции, количество и цены.');
   }
 
@@ -1410,7 +1262,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         await ctx.reply('Строка накладной не найдена в этом чате. Проверьте номер в карточке.');
         return;
       }
-      const version = invoiceVersion(domain.invoice.raw_json);
+      const version = card.version;
       if (catalogEdit.kind === 'memory') {
         await ctx.reply(await workflow.describeSupplierRule(invoiceId, catalogEdit.index, version));
         return;

@@ -1147,7 +1147,7 @@ test('IikoInvoiceSync preserves known units and backdates SQLite TTL when produc
   assert.equal(partial.products[0].unit, 'кг', 'existing unit must never be wiped on product/ids failure');
   assert.equal(partial.refreshFailed, true);
 
-  const stored = repo.getIikoReferenceCache<Array<{ id: string; unit?: string }>>('products');
+  const stored = repo.iikoReferences.get<Array<{ id: string; unit?: string }>>('products');
   assert.equal(stored?.data[0].unit, 'кг');
   const ageMs = Date.now() - Date.parse(stored!.updatedAt);
   assert.ok(ageMs > 5 * 60 * 60 * 1000, 'partial enrichment must backdate updatedAt for 5-min retry, not 6h');
@@ -1203,8 +1203,8 @@ test('IikoInvoiceSync hydrates static_meta/suppliers across restarts and refresh
   assert.equal(counts['GET /api/documents/storage/list'], 1);
 
   // Backdate products snapshot by 10 minutes (> 5m SYNC_STALE_RETRY_MS) and restart with a new IikoClient
-  const prevProducts = repo.getIikoReferenceCache('products')!;
-  repo.saveIikoReferenceCache('products', prevProducts.data, new Date(Date.now() - 10 * 60 * 1000).toISOString());
+  const prevProducts = repo.iikoReferences.get('products')!;
+  repo.iikoReferences.save('products', prevProducts.data, new Date(Date.now() - 10 * 60 * 1000).toISOString());
   catalogVersion = 2;
 
   const sync2 = new IikoInvoiceSync(new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' }), repo);
@@ -1242,7 +1242,7 @@ test('IikoInvoiceSync fails fast on suppliers when products fail and returns par
   assert.equal(paths.filter(p => p === '/api/auth/login').length, 1, 'must not retry login a second time for suppliers after products failed');
 
   // Seed partial cache (only products present): getReferences() must return immediately without blocking
-  repo.saveIikoReferenceCache('products', [{ id: 'p1', name: '|Т| Сахар', unit: 'кг', type: 'GOODS' }]);
+  repo.iikoReferences.save('products', [{ id: 'p1', name: '|Т| Сахар', unit: 'кг', type: 'GOODS' }]);
   const partial = await sync.getReferences();
   assert.equal(partial.fromCache, true);
   assert.equal(partial.products.length, 1);
