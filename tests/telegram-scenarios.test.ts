@@ -321,7 +321,7 @@ test('Telegram onboarding, reports, model overview and access control work throu
   assert.match(start.payload.text, /создаст черновик/);
   assert.deepEqual(start.payload.reply_markup.inline_keyboard.flat().map((button: any) => button.callback_data),
     ['new_invoice', 'work_open']);
-  assert.match((await command('/help')).payload.text, /Голосовые сообщения/);
+  assert.match((await command('/help')).payload.text, /наговорите накладную голосом/);
   assert.match((await command('/today')).payload.text, /Общая сумма закупок/);
   const history = await command('/history');
   assert.match(history.payload.text, /Ферма этого чата/);
@@ -506,6 +506,8 @@ test('Telegram session handles edit, undo, finish, warehouse switch and rejectio
   await click('toggle_wh');
   assert.equal(repo.getInvoiceData(invoiceId)?.items[0].warehouse, 'household');
   await click('reject');
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'pending', 'the first tap only asks');
+  await click('reject_yes');
   assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'rejected');
 });
 
@@ -659,7 +661,7 @@ test('Telegram handles commands and accepts distinct invoices while the first ph
     await bot.handleUpdate({ update_id: 4, message: { message_id: 7, date: 0, from, chat, text: '/help',
       entities: [{ type: 'bot_command', offset: 0, length: 5 }] } });
 
-    assert.ok(replies.some(reply => /Голосовые сообщения/.test(reply)));
+    assert.ok(replies.some(reply => /наговорите накладную голосом/.test(reply)));
     assert.ok(replies.some(reply => /добавлена в очередь/.test(reply)));
     assert.equal(repo.telegramInputs.pending().length, 2);
     assert.equal(photoRecognition.mock.callCount(), 0);

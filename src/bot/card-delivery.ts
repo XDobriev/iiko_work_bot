@@ -8,6 +8,7 @@ import {
   createInvoiceKeyboard,
   createPhotoKeyboard,
   createQueuedKeyboard,
+  createRejectedKeyboard,
   iikoResultKeyboard,
   privateWebAppUrl,
   queuedCardText,
@@ -85,7 +86,10 @@ export async function sendSavedInvoiceCard(
       ? '❌ <b>Отклонена</b>'
       : `✅ <b>Документ в iiko:</b> ${escapeHtml(invoice.iiko_document_id || 'создан')}`;
     await reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
-      parse_mode: 'HTML', reply_markup: createPhotoKeyboard(invoiceId, card.hasPhoto, chatId)
+      parse_mode: 'HTML',
+      reply_markup: invoice.status === 'rejected'
+        ? createRejectedKeyboard(invoiceId, card.hasPhoto)
+        : createPhotoKeyboard(invoiceId, card.hasPhoto, chatId)
     });
     return;
   }

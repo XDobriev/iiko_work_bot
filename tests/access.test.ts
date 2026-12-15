@@ -59,7 +59,7 @@ test('without a list of users the bot answers nobody but still tells them their 
 
 test('a listed user is served and others are refused', async t => {
   const workflow = setup(t, [123]);
-  assert.match((await say(workflow, '/today'))[0], /Отчет|отчет/);
+  assert.match((await say(workflow, '/today'))[0], /Сводка за/);
   assert.match((await say(workflow, '/today', 456))[0], /Доступ ограничен/);
 });
 

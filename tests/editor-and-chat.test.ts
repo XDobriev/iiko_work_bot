@@ -124,7 +124,7 @@ test('resolveEditTarget prefers the replied card and limits the edit session to 
 test('Telegram editing keeps long invoice templates out of copyable text', () => {
   const longInvoice = Array.from({ length: 160 }, (_, index) =>
     `${index + 1}. Позиция с длинным названием: 1 кг * 20`).join('\n');
-  for (const text of [editPromptText(7, longInvoice), editAppliedText(7, 'Готово', longInvoice)]) {
+  for (const text of [editPromptText(7, longInvoice), editAppliedText(7, 'Готово', longInvoice, false)]) {
     assert.ok(text.length <= 4096);
     assert.match(text, /Полный список позиций доступен в Mini App/);
     assert.doesNotMatch(text, /<pre><code>/);

@@ -101,6 +101,17 @@ export function createPhotoKeyboard(invoiceId: number, hasPhoto?: boolean, chatI
   return kb;
 }
 
+/** A rejected invoice can only be looked at: the original photo, nothing to review or send. */
+export function createRejectedKeyboard(invoiceId: number, hasPhoto?: boolean): InlineKeyboard | undefined {
+  return hasPhoto ? new InlineKeyboard().text('🖼 Фото', `view_photo:${invoiceId}`) : undefined;
+}
+
+export function createRejectConfirmKeyboard(invoiceId: number): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('Да, отклонить', `reject_yes:${invoiceId}`)
+    .text('Не отклонять', `reject_no:${invoiceId}`);
+}
+
 export function createIikoReviewKeyboard(invoiceId: number, token: string, hasPhoto = false): InlineKeyboard {
   const keyboard = new InlineKeyboard()
     .text('Черновика нет', `retry_reviewed:${invoiceId}:${token}`)
@@ -253,14 +264,12 @@ export function withEditableBlock(intro: string, editableText: string, label: st
 export function editPromptText(invoiceId: number, editableText: string): string {
   return withEditableBlock(
     `✏️ <b>Редактирование накладной #${invoiceId}</b>\n\n` +
-      'Можно написать или наговорить правку.\n' +
-      '<code>1: 10 кг = 5200</code> — количество и сумма.\n' +
-      '<code>товар 1: Куриное филе</code> — поиск в iiko.\n' +
-      '<code>тара 1</code> — единица и тара товара из iiko.\n' +
-      '<code>фасовка 1: 10 кг</code> — вес одной упаковки.\n' +
-      'Начните команду с «запомнить», чтобы использовать правило для этого поставщика в следующих фото.\n' +
-      '<code>память 1</code> — посмотреть запомненное правило.\n' +
-      '<code>забыть фасовку 1</code> или <code>забыть товар 1</code> — убрать правило.',
+      'Напишите или наговорите правку:\n' +
+      '<code>1: 10 кг * 45</code> — количество и цена строки 1\n' +
+      '<code>удалить 2</code> — убрать строку 2\n' +
+      '<code>+ Чеснок 2 кг по 300</code> — добавить строку\n' +
+      '<code>поставщик: …</code>, <code>дата: …</code>, <code>склад: хоз</code>\n' +
+      'Выбор товара iiko и фасовка — в /help.',
     editableText,
     '📋 <i>Нажмите на текст ниже, чтобы скопировать и отредактировать:</i>'
   );
@@ -271,7 +280,10 @@ export function editAppliedText(invoiceId: number, message: string, editableText
   const status = cardUpdated
     ? `⬆️ <b>Карточка накладной #${invoiceId} выше обновлена!</b>`
     : 'Правка сохранена.';
-  return withEditableBlock(`✅ ${escapeHtml(message)}\n\n${status}`, editableText, 'Текущий состав');
+  // The card above already shows the result; the full text is only needed when the card could not be updated.
+  return cardUpdated
+    ? `✅ ${escapeHtml(message)}\n\n${status}`
+    : withEditableBlock(`✅ ${escapeHtml(message)}\n\n${status}`, editableText, 'Текущий состав');
 }
 
 export interface SyncOutcomeView {
@@ -364,11 +376,19 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
     };
   }
 
+  if (result.problems?.length) {
+    return {
+      react: '⚠️',
+      keepButtons: true,
+      reply: `⚠️ <b>Накладная не отправлена. Исправьте:</b>\n${result.problems.map(p => `• ${escapeHtml(p)}`).join('\n')}\n\n<i>Нажмите «Сверить и исправить» под карточкой (или «Правка в чате») и отправьте ещё раз.</i>`
+    };
+  }
+
   if (result.unmatched?.length) {
     return {
       react: '⚠️',
       keepButtons: true,
-      reply: `⚠️ <b>Создание в iiko заблокировано:</b>\n\n${escapeHtml(result.message || 'Обнаружены несопоставленные позиции')}\n\n<i>Откройте редактор через /app в личном чате с ботом. Выберите товары, сохраните правки и повторите отправку.</i>`
+      reply: `⚠️ <b>Создание в iiko заблокировано:</b>\n\n${escapeHtml(result.message || 'Обнаружены несопоставленные позиции')}\n\n<i>Нажмите «Сверить и исправить» под карточкой, выберите товары iiko и отправьте ещё раз.</i>`
     };
   }
 
