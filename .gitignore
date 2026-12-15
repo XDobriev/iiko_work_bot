@@ -38,3 +38,6 @@ cloudflared.exe
 # Local agent notes
 *.handoff.md
 
+
+# Playwright artifacts
+test-results/
