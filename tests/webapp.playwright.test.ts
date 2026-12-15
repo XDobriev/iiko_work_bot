@@ -1055,17 +1055,21 @@ test('Playwright: Mini App on a phone has readable text, 44px review targets, no
   await page.screenshot({ path: path.join(dir, 'mini-app-top.png') });
   await page.screenshot({ path: path.join(dir, 'mini-app-full.png'), fullPage: true });
 
-  const measured = await page.evaluate(() => {
-    const size = (selector: string) => [...document.querySelectorAll(selector)]
-      .map(el => parseFloat(getComputedStyle(el).fontSize));
-    const reviewed = [...document.querySelectorAll('.item-reviewed')].map(el => el.getBoundingClientRect().height);
+  const measured = await page.evaluate(`(() => {
+    const sizes = selector => [...document.querySelectorAll(selector)].map(el => parseFloat(getComputedStyle(el).fontSize));
+    const clipped = [...document.querySelectorAll('.iiko-match-badge')].filter(el => el.scrollWidth > el.clientWidth + 1).length;
     return {
       fonts: Object.fromEntries(['.brand-title', '.badge-status', '.form-label', '.item-num', '.item-wh-badge']
-        .map(selector => [selector, size(selector)])),
-      reviewed,
-      overflow: document.documentElement.scrollWidth - window.innerWidth
+        .map(selector => [selector, sizes(selector)])),
+      reviewed: [...document.querySelectorAll('.item-reviewed')].map(el => el.getBoundingClientRect().height),
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      clipped,
+      boxes: ['.unmatched-warning-box', '.written-warning'].map(selector => {
+        const el = document.querySelector(selector);
+        return [selector, el ? getComputedStyle(el).display : 'missing'];
+      })
     };
-  });
+  })()`) as { fonts: Record<string, number[]>; reviewed: number[]; overflow: number; clipped: number; boxes: string[][] };
   for (const [selector, sizes] of Object.entries(measured.fonts)) {
     assert.ok(sizes.length > 0, `${selector} is on the page`);
     assert.ok(sizes.every(s => s >= 12), `${selector} is at least 12px, got ${sizes}`);
@@ -1073,4 +1077,8 @@ test('Playwright: Mini App on a phone has readable text, 44px review targets, no
   assert.ok(measured.reviewed.length >= 3, 'every line has a review checkbox');
   assert.ok(measured.reviewed.every(h => h >= 44), `review targets are at least 44px, got ${measured.reviewed}`);
   assert.ok(measured.overflow <= 0, `no sideways scroll, overflow ${measured.overflow}px`);
+  assert.equal(measured.clipped, 0, 'the iiko match status is not cut off');
+  for (const [selector, display] of measured.boxes) {
+    assert.equal(display, 'block', `${selector} flows as one text block, not as flex columns`);
+  }
 });

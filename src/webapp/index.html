@@ -414,12 +414,9 @@
     .iiko-match-badge {
       font-size: 12px;
       font-weight: 600;
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .iiko-match-badge.matched {
@@ -484,9 +481,7 @@
       font-size: 13px;
       font-weight: 600;
       margin-top: 8px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
+      line-height: 1.4;
     }
 
     .btn-toggle-mapping {
@@ -725,9 +720,7 @@
       border-radius: 8px;
       font-size: 12px;
       margin-top: 8px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
+      line-height: 1.4;
     }
 
     .written-match {
