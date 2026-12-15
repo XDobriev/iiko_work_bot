@@ -836,7 +836,7 @@ export class InvoiceWorkflow {
     return {
       domain,
       comparison,
-      cardText: this.presenter.formatCard(invoiceId, domain.data, comparison, { sent: domain.invoice.status === 'synced' }),
+      cardText: this.presenter.formatCard(invoiceId, domain.data, comparison, { sent: domain.invoice.status === 'synced' || domain.invoice.status === 'rejected' }),
       editableText: this.presenter.formatEditable(domain.data),
       hasPhoto: this.hasPhoto(domain),
       version: invoiceVersion(domain.invoice.raw_json)

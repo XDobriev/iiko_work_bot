@@ -1,6 +1,6 @@
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { classifyItemWarehouse, isHouseholdItemName, normalizeClassifierText } from './warehouse-classifier.js';
-import { invoiceDateInMoscow, normalizeInvoiceDate } from './invoice-date.js';
+import { normalizeInvoiceDate } from './invoice-date.js';
 import { roundMoney } from './invoice-rules.js';
 
 export interface ParseEditResult {
@@ -11,6 +11,8 @@ export interface ParseEditResult {
 }
 
 const dateCommand = /^дата\s*[:\-–]\s*(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})$/i;
+/** «2 кг по 300» is how people say «2 кг * 300». */
+const pricePhrase = (text: string) => text.replace(/\s+по\s+(?=\d)/gi, ' * ');
 const numberCommand = /^номер(?: накладной| поставщика)?\s*:\s*№?\s*(.*)$/i;
 
 /**
@@ -206,7 +208,7 @@ export function formatEditableInvoice(data: InvoiceData): string {
   const lines: string[] = [];
   lines.push(`Поставщик: ${data.supplier || 'Не указан'}`);
   if (data.supplier_invoice_number) lines.push(`Номер накладной: ${data.supplier_invoice_number}`);
-  lines.push(`Дата: ${data.date || invoiceDateInMoscow()}`);
+  lines.push(`Дата: ${data.date || 'ДД.ММ.ГГГГ'}`);
   lines.push(`Склад: ${data.warehouse === 'household' ? 'Хоз' : 'Кухня'}`);
 
   data.items.forEach((item, index) => {
@@ -385,7 +387,7 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     // 1c. Add command: "+ Томаты 4*6.5кг * 150" or "+ Оливки 1бан = 180" or "добавить Сыр 1.2кг * 500"
     const addMatch = single.match(/^(?:\+|\bдобавить\b)\s*(.*)$/i);
     if (addMatch) {
-      const rest = addMatch[1].trim();
+      const rest = pricePhrase(addMatch[1].trim());
 
       // Case A: "= totalSum"
       const equalIdx = rest.lastIndexOf('=');
@@ -473,7 +475,7 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
         };
       }
 
-      const rest = lineIdxMatch[2].trim();
+      const rest = pricePhrase(lineIdxMatch[2].trim());
 
       // Case A: "= totalSum" (e.g. "1: 380г = 180" or "1: 18.5кг = 7400")
       const equalIdx = rest.lastIndexOf('=');
@@ -589,6 +591,8 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
       updated.supplier = sMatch[1].trim();
       continue;
     }
+    // An invoice without a date is copied out with a placeholder; left as is, the date stays unset
+    if (/^дата\s*[:\-–]\s*(?:дд\.мм\.гггг)?$/i.test(line)) continue;
     const dMatch = line.match(dateCommand);
     if (dMatch) {
       if (!normalizeInvoiceDate(dMatch[1])) {

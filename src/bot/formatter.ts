@@ -204,7 +204,7 @@ export function formatInvoiceMessage(
 
   const head = [
     `📋 <b>Накладная #${invoiceId}</b> · <b>${money(total)} ₽</b>`,
-    `🚛 ${escapeHtml(data.supplier || 'Поставщик не указан')}`,
+    `🚛 ${data.supplier && data.supplier !== 'Не указан' ? escapeHtml(data.supplier) : 'Поставщик не указан'}`,
     `📅 ${escapeHtml(data.date || 'дата не указана')}`
       + (data.supplier_invoice_number ? ` · № поставщика <code>${escapeHtml(data.supplier_invoice_number)}</code>` : ''),
     mixed ? '🍽 Склад Кухня + 🏠 Хоз склад (два черновика)' : household ? '🏠 Хоз склад' : '🍽 Склад Кухня'
@@ -307,12 +307,13 @@ export function formatQualityReport(report: QualityReport): string {
 }
 
 export function formatDailyStats(stats: DailyStats): string {
+  const day = escapeHtml(stats.date.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3.$2.$1'));
   if (stats.totalInvoices === 0) {
-    return `📊 <b>Отчет за ${escapeHtml(stats.date)}:</b>\n\nЗа сегодня накладных ещё не поступало.`;
+    return `📊 <b>Сводка за ${day}:</b>\n\nЗа сегодня накладных ещё не поступало.`;
   }
 
   const lines = [
-    `📊 <b>Сводный отчет за ${escapeHtml(stats.date)}:</b>`,
+    `📊 <b>Сводка за ${day}:</b>`,
     '',
     `🧾 Всего накладных: <b>${stats.totalInvoices}</b>`,
     `💰 Общая сумма закупок: <b>${stats.totalSpend.toLocaleString('ru-RU')} ₽</b>`,

@@ -97,7 +97,7 @@ function recoverWriteFailed(err: unknown): EditFailure | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
 }
 
-function readRawInvoice(rawJson?: string | null): { notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
+function readRawInvoice(rawJson?: string | null): { date?: unknown; notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
   if (!rawJson) return undefined;
   try {
     const parsed = JSON.parse(rawJson);
@@ -227,7 +227,8 @@ export class InvoicesRepository {
     const headerFields = OcrInvoiceFields.parse(raw?.ocr_uncertain_fields);
 
     const data: InvoiceData = {
-      date: invoice.date || '',
+      // The column stores today's date when the invoice has none (sorting, reports). The card must not pass it off as read.
+      date: raw?.date === '' ? '' : invoice.date || '',
       supplier: invoice.supplier || 'Не указан',
       warehouse: invoice.warehouse || 'kitchen',
       items: items.map((it, index) => ({

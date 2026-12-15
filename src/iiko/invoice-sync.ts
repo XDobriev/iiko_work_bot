@@ -1,5 +1,6 @@
 import { InvoicesRepository } from '../db/invoices.repo.js';
 import { isCurrentVersion } from '../workflow/invoice-version.js';
+import { normalizeInvoiceDate } from '../workflow/invoice-date.js';
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 import { currentPackageConversion, hasAmountConflict, isRoundedReceiptSum, lineSum, roundMoney } from '../workflow/invoice-rules.js';
@@ -30,6 +31,24 @@ export interface NomenclatureAnalysisResult {
   unmatchedNames: string[];
 }
 
+const MAX_PROBLEM_ROWS = 5;
+
+/** Everything a person must fix before iiko can take the invoice, collected in one pass. */
+function readinessProblems(data: InvoiceData): string[] {
+  const problems: string[] = [];
+  if (!data.supplier?.trim() || data.supplier.trim() === 'Не указан') problems.push('не указан поставщик');
+  if (!data.date?.trim()) problems.push('не указана дата');
+  else if (!normalizeInvoiceDate(data.date)) problems.push(`дата «${data.date}» не читается, нужен вид ДД.ММ.ГГГГ`);
+  const rows = data.items.flatMap((item, index) =>
+    !Number.isFinite(item.qty) || item.qty <= 0 ? [`№${index + 1} «${item.name}»`] : []);
+  if (rows.length) {
+    const shown = rows.slice(0, MAX_PROBLEM_ROWS).join(', ');
+    const more = rows.length > MAX_PROBLEM_ROWS ? ` и ещё ${rows.length - MAX_PROBLEM_ROWS}` : '';
+    problems.push(`нет количества в ${rows.length === 1 ? 'строке' : 'строках'} ${shown}${more}`);
+  }
+  return problems;
+}
+
 export interface SyncInvoiceResult {
   success: boolean;
   /** Total time on the bot, including time queued behind other iiko operations. */
@@ -52,6 +71,8 @@ export interface SyncInvoiceResult {
   /** Set by the workflow: the invoice now waits in the send queue. */
   queued?: boolean;
   unmatched?: string[];
+  /** Everything to fix before the invoice can be sent, one short phrase each. */
+  problems?: string[];
   unitWarnings?: string[];
   message?: string;
 }
@@ -513,9 +534,9 @@ export class IikoInvoiceSync {
     if (domain.data.items.length === 0) {
       return { success: false, message: 'В накладной нет позиций. Добавьте хотя бы одну строку перед отправкой в iiko.' };
     }
-    const invalidQuantity = domain.data.items.find(item => !Number.isFinite(item.qty) || item.qty <= 0);
-    if (invalidQuantity) {
-      return { success: false, message: `Укажите количество больше нуля для позиции «${invalidQuantity.name}».` };
+    const problems = readinessProblems(domain.data);
+    if (problems.length) {
+      return { success: false, problems, message: `Перед отправкой исправьте: ${problems.join('; ')}.` };
     }
 
     const conflict = domain.data.items.findIndex(item => (!savedKitchen || item.warehouse === 'household') && hasAmountConflict(item));

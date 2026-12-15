@@ -16,6 +16,8 @@ import {
   createInvoiceEditorKeyboard,
   createInvoiceKeyboard,
   createPhotoKeyboard,
+  createRejectConfirmKeyboard,
+  createRejectedKeyboard,
   downloadTelegramFile,
   editAppliedText,
   editPromptText,
@@ -276,24 +278,40 @@ async function handleCancelSend(ctx: Context, bot: Bot, workflow: InvoiceWorkflo
   await updateTelegramInvoiceCard(bot, workflow, invoiceId);
 }
 
+/** One tap must not lose an invoice: ask first, the card text stays as it was. */
+async function handleRejectAsk(ctx: Context, invoiceId: number): Promise<void> {
+  await ctx.answerCallbackQuery({ text: 'Отклонить накладную? Вернуть её потом нельзя.' });
+  await ctx.editMessageReplyMarkup({ reply_markup: createRejectConfirmKeyboard(invoiceId) }).catch(() => {});
+}
+
+async function handleRejectCancel(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
+  await ctx.answerCallbackQuery({ text: 'Накладная осталась в работе' });
+  const card = workflow.getInvoiceCard(invoiceId);
+  if (!card || !['pending', 'confirmed'].includes(card.domain.invoice.status)) return;
+  await ctx.editMessageReplyMarkup({
+    reply_markup: createInvoiceKeyboard(
+      invoiceId, card.hasPhoto, privateWebAppUrl(ctx.chat?.id), workflow.canUndo(invoiceId), card.version, ctx.chat?.id)
+  }).catch(() => {});
+}
+
 async function handleReject(
   ctx: Context,
   workflow: InvoiceWorkflow,
   invoiceId: number
 ): Promise<void> {
-  const card = workflow.getInvoiceCard(invoiceId);
   const rejectRes = workflow.rejectInvoice(invoiceId);
   if (!rejectRes.success) {
     await ctx.answerCallbackQuery({ text: rejectRes.error || 'Ошибка отклонения накладной' });
     return;
   }
+  const card = workflow.getInvoiceCard(invoiceId);
 
   finishInvoiceSession(ctx, workflow, invoiceId);
   await safeReact(ctx, '🗑');
   await ctx.answerCallbackQuery({ text: 'Накладная отклонена' });
 
   const baseText = card ? card.cardText : (ctx.callbackQuery?.message?.text ? escapeHtml(ctx.callbackQuery.message.text) : '');
-  const replyMarkup = createPhotoKeyboard(invoiceId, card?.hasPhoto, ctx.chat?.id);
+  const replyMarkup = createRejectedKeyboard(invoiceId, card?.hasPhoto);
   try {
     await ctx.editMessageText(`${clampTelegramHtml(baseText, 3500)}\n\n❌ <b>Накладная отклонена.</b>`, {
       parse_mode: 'HTML',
@@ -856,18 +874,26 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   // /help command
   bot.command('help', async (ctx) => {
     await ctx.reply(
-      'ℹ️ <b>Справка по возможностям:</b>\n\n' +
-      '• <b>В работе:</b> /work покажет очередь и карточки, которые ждут действий в этом чате.\n' +
-      '• <b>Отправленные:</b> /sent покажет накладные в iiko. Черновик можно сверить и изменить в Mini App.\n' +
-      '• <b>Качество и сбои:</b> /stats покажет, что чаще всего приходится править и что не отправилось.\n' +
-      '• <b>Фото накладных:</b> отправляйте по одной или пачкой — каждая накладная обрабатывается отдельно.\n' +
-      '• <b>Голосовые сообщения:</b> можно надиктовать голосом («Бойня, 10 кг говядины по 600 рублей на кухню»).\n' +
-      '• <b>Начать новую накладную:</b> /new завершает текущую правку в этом чате.\n' +
-      '• <b>Подбор моделей:</b> команда /models отображает используемые модели под фото/голос/эскалацию и их отклик.\n' +
-      '• <b>Mini App (WebApp):</b> удобный сенсорный редактор с пересчетом сумм и кнопочными степперами.\n' +
-      '• <b>Смена склада:</b> кнопка <i>[🔄 Склад]</i> в один клик переключает Кухня ⇄ Хоз склад.\n' +
-      '• <b>Сверка цен:</b> предупреждения о росте цен по сравнению с прошлыми поставками.\n' +
-      '• <b>Архив фото:</b> кнопка <i>[🖼 Фото]</i> позволяет в любой момент посмотреть оригинал чека.',
+      'ℹ️ <b>Что умеет бот</b>\n\n' +
+      '<b>Накладная</b>\n' +
+      '• Пришлите фото (можно файлом) или наговорите накладную голосом: «Бойня, 10 кг говядины по 600 на кухню». Фото можно слать пачкой, каждое разбирается отдельно.\n' +
+      '• Проверьте карточку и нажмите «Создать в iiko». Бот создаёт только черновик, проводит его человек в iikoWeb.\n' +
+      '• 🔄 Склад переключает Кухня ⇄ Хоз, 🖼 Фото показывает оригинал.\n\n' +
+      '<b>Правка текстом или голосом</b> (кнопка «Правка в чате»)\n' +
+      '• <code>1: 10 кг * 45</code> — количество и цена строки 1\n' +
+      '• <code>удалить 2</code> — убрать строку\n' +
+      '• <code>+ Чеснок 2 кг по 300</code> — добавить строку\n' +
+      '• <code>поставщик: Ферма</code>, <code>дата: 14.12.2026</code>, <code>склад: хоз</code>\n' +
+      '• Товар iiko и фасовка: <code>товар 1: Куриное филе</code>, <code>тара 1</code>, <code>фасовка 1: 10 кг</code>. С приставкой «запомнить» правило сохранится для этого поставщика, <code>память 1</code> покажет его, <code>забыть фасовку 1</code> уберёт.\n\n' +
+      '<b>Команды</b>\n' +
+      '/work — накладные в работе\n' +
+      '/sent — отправленные в iiko\n' +
+      '/history — последние накладные\n' +
+      '/today — сводка за сегодня\n' +
+      '/stats — что чаще всего приходится править\n' +
+      '/export — выгрузка в CSV для Excel\n' +
+      '/app — Mini App, сенсорный редактор\n' +
+      '/new — начать новую накладную',
       { parse_mode: 'HTML' }
     );
   });
@@ -1028,6 +1054,24 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     caption: ctx.message.caption?.trim()
   })));
 
+  // A photo forwarded or sent "as a file" arrives as a document, not as a photo
+  bot.on('message:document', ctx => receiveOnce(ctx, async () => {
+    const document = ctx.message.document;
+    const isImage = document.mime_type?.startsWith('image/') || /\.(jpe?g|png|webp|heic)$/i.test(document.file_name ?? '');
+    if (!isImage) {
+      await ctx.reply('Это не изображение. Пришлите накладную фотографией или файлом-картинкой (JPG, PNG), либо надиктуйте её голосом.');
+      return;
+    }
+    await acceptInvoiceInput(ctx, {
+      type: 'photo',
+      chatId: ctx.chat.id,
+      userId: ctx.from?.id,
+      messageId: ctx.message.message_id,
+      fileId: document.file_id,
+      caption: ctx.message.caption?.trim()
+    });
+  }));
+
   // Voice handler
   bot.on('message:voice', ctx => receiveOnce(ctx, async () => {
     const editInvoiceId = resolveEditTarget(workflow, ctx);
@@ -1052,7 +1096,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
             `<i>Попробуйте наговорить ещё раз или отправьте текстовую команду (например: <code>1: 15 * 600</code>).</i>`,
             {
               parse_mode: 'HTML',
-              reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId), privateWebAppUrl(ctx.chat?.id))
+              reply_markup: createEditKeyboard(editInvoiceId, false, privateWebAppUrl(ctx.chat?.id))
             }
           );
           return;
@@ -1183,6 +1227,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         case 'cancel_send':
           return await handleCancelSend(ctx, bot, workflow, invoiceId);
         case 'reject':
+          return await handleRejectAsk(ctx, invoiceId);
+        case 'reject_no':
+          return await handleRejectCancel(ctx, workflow, invoiceId);
+        case 'reject_yes':
           return await handleReject(ctx, workflow, invoiceId);
         case 'edit':
           return await handleEditStart(ctx, workflow, invoiceId);
@@ -1328,7 +1376,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         `⚠️ <b>Не удалось применить правку:</b>\n\n${escapeHtml(res.message)}`,
         {
           parse_mode: 'HTML',
-          reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
+          reply_markup: createEditKeyboard(invoiceId, false, privateWebAppUrl(ctx.chat?.id))
         }
       );
       return;
@@ -1344,6 +1392,18 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id), cardUpdated)
       }
     );
+  });
+
+  // Whatever no handler took: say so in a private chat, stay quiet in groups
+  bot.on('message', async ctx => {
+    if (ctx.chat.type !== 'private') return;
+    const text = ctx.message.text?.trim();
+    const answer = text?.startsWith('/')
+      ? 'Не знаю такой команды. Список команд — /help.'
+      : text
+        ? 'Не понял сообщение. Пришлите фото накладной или голосовое сообщение. Что умеет бот — /help.'
+        : 'Такое сообщение бот не разбирает. Пришлите фото накладной или голосовое сообщение. Что умеет бот — /help.';
+    await ctx.reply(answer);
   });
 
   bot.catch((err) => {

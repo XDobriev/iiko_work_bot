@@ -173,7 +173,6 @@ async function main() {
           { command: 'stats', description: '📈 Качество распознавания и сбои' },
           { command: 'history', description: '📋 Последние накладные' },
           { command: 'invoice', description: '🔎 Открыть накладную по номеру' },
-          { command: 'models', description: '🤖 Статус моделей Gemini' },
           { command: 'export', description: '📥 Выгрузка накладных в CSV' },
           { command: 'help', description: 'ℹ️ Справка и форматы' }
         ]);
