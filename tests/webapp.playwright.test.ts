@@ -1028,3 +1028,49 @@ test('Playwright: cancelling an edit restores the invoice and a posted document 
   await page.locator('#iiko-state', { hasText: 'проведён' }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Изменить накладную' }).isVisible(), false);
 });
+
+test('Playwright: Mini App on a phone has readable text, 44px review targets, no sideways scroll, and saves screenshots', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ demo: true, products: [
+    { id: 'beef-1', name: 'Говядина шея', unit: 'кг' }, { id: 'gloves-1', name: 'Перчатки нитриловые', unit: 'уп' }
+  ] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({ date: '15.11.2026', supplier: 'Фермерское Хозяйство', warehouse: 'kitchen',
+    total_written: 6600, items: [
+      { name: 'Говядина шея', qty: 10, price: 600, sum: 6000, unit: 'кг', warehouse: 'kitchen' },
+      { name: 'Перчатки нитриловые', qty: 2, price: 300, sum: 600, unit: 'кор', warehouse: 'household' },
+      { name: 'Сельдерей???', qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }] },
+    { userId: 123, chatId: 123 });
+  const context = await browser.newContext({ viewport: { width: 360, height: 780 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+  t.after(() => context.close());
+  const botToken = 'playwright-phone';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#items-list .item-card').first().waitFor();
+
+  const dir = process.env.UX_SCREENSHOT_DIR ?? path.join('test-results', 'ux');
+  await page.screenshot({ path: path.join(dir, 'mini-app-top.png') });
+  await page.screenshot({ path: path.join(dir, 'mini-app-full.png'), fullPage: true });
+
+  const measured = await page.evaluate(() => {
+    const size = (selector: string) => [...document.querySelectorAll(selector)]
+      .map(el => parseFloat(getComputedStyle(el).fontSize));
+    const reviewed = [...document.querySelectorAll('.item-reviewed')].map(el => el.getBoundingClientRect().height);
+    return {
+      fonts: Object.fromEntries(['.brand-title', '.badge-status', '.form-label', '.item-num', '.item-wh-badge']
+        .map(selector => [selector, size(selector)])),
+      reviewed,
+      overflow: document.documentElement.scrollWidth - window.innerWidth
+    };
+  });
+  for (const [selector, sizes] of Object.entries(measured.fonts)) {
+    assert.ok(sizes.length > 0, `${selector} is on the page`);
+    assert.ok(sizes.every(s => s >= 12), `${selector} is at least 12px, got ${sizes}`);
+  }
+  assert.ok(measured.reviewed.length >= 3, 'every line has a review checkbox');
+  assert.ok(measured.reviewed.every(h => h >= 44), `review targets are at least 44px, got ${measured.reviewed}`);
+  assert.ok(measured.overflow <= 0, `no sideways scroll, overflow ${measured.overflow}px`);
+});

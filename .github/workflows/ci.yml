@@ -28,3 +28,11 @@ jobs:
           set -o pipefail
           DEBUG=pw:browser npm test 2>&1 | tee "$RUNNER_TEMP/iiko-tests.log"
           test "$(grep -c '<launching>' "$RUNNER_TEMP/iiko-tests.log")" -eq 1
+      - name: Upload Mini App screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mini-app-screenshots
+          path: test-results/ux/
+          if-no-files-found: ignore
+          retention-days: 7
