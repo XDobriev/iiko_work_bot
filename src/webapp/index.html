@@ -156,8 +156,10 @@
 
     .brand-bar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
       margin-bottom: 6px;
     }
 
@@ -1670,8 +1672,17 @@
     let invoiceHasPhoto = false;
     let cabinetMappingsData = null;
     let cabinetSentChecks = {};
+    let cabinetLoaded = false;
+    let cabinetSignature = '';
     const cabinetThumbUrls = new Map();
+    const cabinetThumbInFlight = new Set();
     let cabinetThumbObserver = null;
+
+    function revokeCabinetThumb(id) {
+      const oldUrl = cabinetThumbUrls.get(id);
+      if (oldUrl) URL.revokeObjectURL(oldUrl);
+      cabinetThumbUrls.delete(id);
+    }
 
     function isHouseholdNeedsName(str) {
       const norm = normalizeName(str);
@@ -1716,11 +1727,13 @@
       if (!matches.length) {
         list.innerHTML = '<div class="autocomplete-empty">Поставщик не найден в справочнике iiko</div>';
       } else {
+        const moreHint = !normalizeName(input.value) && supplierNames.length > matches.length
+          ? `<div class="autocomplete-empty">Показаны первые ${matches.length} из ${supplierNames.length} — введите название для поиска</div>` : '';
         list.innerHTML = matches.map(name => `
           <button type="button" class="autocomplete-item" role="option" data-supplier="${escapeHtml(name)}">
             <span>${escapeHtml(name)}</span>
           </button>
-        `).join('');
+        `).join('') + moreHint;
       }
       list.hidden = false;
     }
@@ -1737,6 +1750,8 @@
       if (!matches.length) {
         list.innerHTML = '<div class="autocomplete-empty">Ничего не найдено в номенклатуре iiko</div>';
       } else {
+        const moreHint = !normalizeName(input.value) && catalogProducts.length > matches.length
+          ? `<div class="autocomplete-empty">Показаны первые ${matches.length} из ${catalogProducts.length} — введите название для поиска</div>` : '';
         list.innerHTML = matches.map(p => {
           const metaParts = [productTypeLabel(p.type), p.unit].filter(Boolean);
           return `
@@ -1746,7 +1761,7 @@
               ${metaParts.length ? `<span class="autocomplete-meta">${escapeHtml(metaParts.join(' · '))}</span>` : ''}
             </button>
           `;
-        }).join('');
+        }).join('') + moreHint;
       }
       list.hidden = false;
     }
@@ -2058,6 +2073,11 @@
       invoiceData.items[index].iikoMapping = chosenName;
       invoiceData.items[index].iiko_product_name = chosenName;
       invoiceData.items[index].iiko_product_id = found?.id || (id && !isStandInId(id) ? id : undefined);
+      if (found?.type === 'SERVICE' && !found.unit && /^(кг|г|гр|л|мл)$/i.test(invoiceData.items[index].unit || '')) {
+        invoiceData.items[index].unit = 'шт';
+        const unitSel = document.querySelector(`#item-card-${index} .unit-select`);
+        if (unitSel) unitSel.value = 'шт';
+      }
       markDirty(index);
       updateItemMatcherBox(index);
       calculateTotals();
@@ -2205,7 +2225,15 @@
         updateAmounts(index, pack.sourceQty, pack.sourceUnit, item.sum);
         delete item.package_conversion;
       }
-      if (!product?.unit) return;
+      if (!product?.unit) {
+        if (product?.type === 'SERVICE') {
+          const isMetric = /^(кг|г|гр|л|мл)$/i.test(item.unit || '');
+          panel.innerHTML = `<b>Услуга iiko</b>` + (isMetric && !isReadOnly
+            ? `<small>У услуги в iiko не указана весовая единица — лучше указать «шт».</small><button type="button" onclick="onItemUnitChange(${index}, 'шт'); renderItems();">Перевести в шт</button>`
+            : '');
+        }
+        return;
+      }
       const unit = product.unit;
       const base = escapeHtml(unit);
       if (!isReadOnly && !item.unit && !item.ocr_uncertain_fields?.includes('unit')) {
@@ -2313,6 +2341,7 @@
         } catch (e) {}
       }
       renderReview();
+      renderReadinessChecklist();
     }
 
     function clearDirty(keepReviewed = false) {
@@ -2364,7 +2393,7 @@
         box.hidden = false;
         box.innerHTML = `
           <span>⚠️ Возможный дубль накладной <b>#${dupId}</b>${dupDate} (тот же поставщик и похожий состав).</span>
-          <button type="button" onclick="openInvoiceFromCabinet(${dupId})">Открыть #${dupId}</button>
+          <button type="button" onclick="switchInvoice(${dupId})">Открыть #${dupId}</button>
         `;
       } else {
         box.hidden = true;
@@ -2372,10 +2401,14 @@
       }
     }
 
-    function priceHistoryHtmlForItem(item, index) {
-      if (statusArgs[0] === 'synced' || !invoiceComparison?.priceComparisons) return '';
-      const cmp = invoiceComparison.priceComparisons[index]
-        || invoiceComparison.priceComparisons.find(c => normalizeName(c.name) === normalizeName(item.name));
+    function priceHistoryHtmlForItem(item, index, activeStatus) {
+      const currentStatus = activeStatus || statusArgs[0];
+      if (currentStatus === 'synced' || !invoiceComparison?.priceComparisons) return '';
+      const normItem = normalizeName(item.name);
+      const atIndex = invoiceComparison.priceComparisons[index];
+      const cmp = (atIndex && normalizeName(atIndex.name) === normItem)
+        ? atIndex
+        : invoiceComparison.priceComparisons.find(c => normalizeName(c.name) === normItem);
       if (!cmp) return '';
       if (cmp.isAnomaly && cmp.anomalyMessage) {
         return `<p class="price-history-note anomaly">🚨 ${escapeHtml(cmp.anomalyMessage)}</p>`;
@@ -2596,7 +2629,7 @@
             </label>
           </div>
           <div class="amount-conflict" hidden></div>
-          ${priceHistoryHtmlForItem(item, index)}
+          ${priceHistoryHtmlForItem(item, index, status || statusArgs[0])}
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
           ${packageHint ? `<p class="ocr-review-note package-hint">${escapeHtml(packageHint)}</p>` : ''}
           ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly || iikoEditing ? 'hidden' : ''}>
@@ -2614,6 +2647,7 @@
       renderNotesPreview();
       calculateTotals();
       renderReview();
+      renderReadinessChecklist();
     }
 
     function onItemNameInput(index, val) {
@@ -2924,6 +2958,11 @@
           const an = analyzeItemMatch(item.name, explicit, item.iiko_product_id, item.ocr_uncertain_fields?.includes('name'));
           if (an.status !== 'matched') {
             problems.push({ label: `№${index + 1}: выбрать товар iiko`, target: `#item-card-${index}` });
+          } else {
+            const matchedProd = catalogById.get(an.matchedId || item.iiko_product_id);
+            if (matchedProd?.type === 'SERVICE' && !matchedProd.unit && /^(кг|г|гр|л|мл)$/i.test(item.unit || '')) {
+              problems.push({ label: `№${index + 1}: указать шт для услуги`, target: `#item-card-${index}` });
+            }
           }
         }
       });
@@ -2989,6 +3028,7 @@
       if (checked) reviewedItems.add(index);
       else reviewedItems.delete(index);
       renderReview();
+      renderReadinessChecklist();
     }
 
     async function sendReviewedInvoice() {
@@ -3149,14 +3189,17 @@
     const DOCUMENT_WAREHOUSES = { kitchen: 'Кухня', household: 'Хоз' };
 
     function askConfirm(question) {
+      const safeQuestion = String(question || '').length > 250
+        ? `${String(question).slice(0, 249)}…`
+        : String(question || '');
       return new Promise(resolve => {
         if (tg?.initData && typeof tg.showConfirm === 'function') {
           try {
-            tg.showConfirm(question, resolve);
+            tg.showConfirm(safeQuestion, resolve);
             return;
           } catch {}
         }
-        resolve(window.confirm(question));
+        resolve(window.confirm(safeQuestion));
       });
     }
 
@@ -3445,6 +3488,7 @@
       } else {
         status.textContent = 'Сверьте с фото и выберите поставщика из iiko';
       }
+      renderReadinessChecklist();
     }
 
     async function loadEditorReferences(forceRefresh = false) {
@@ -3559,44 +3603,55 @@
     function buildRotatedPhotoBase64() {
       const image = document.getElementById('invoice-photo');
       if (!image || !image.naturalWidth || !image.naturalHeight || !photoRotation) return null;
+      const maxDim = 2048;
+      const scale = Math.min(1, maxDim / Math.max(image.naturalWidth, image.naturalHeight));
+      const drawW = Math.max(1, Math.round(image.naturalWidth * scale));
+      const drawH = Math.max(1, Math.round(image.naturalHeight * scale));
       const canvas = document.createElement('canvas');
       const swap = photoRotation === 90 || photoRotation === 270;
-      canvas.width = swap ? image.naturalHeight : image.naturalWidth;
-      canvas.height = swap ? image.naturalWidth : image.naturalHeight;
+      canvas.width = swap ? drawH : drawW;
+      canvas.height = swap ? drawW : drawH;
       const ctx = canvas.getContext('2d');
       if (!ctx) return null;
       ctx.translate(canvas.width / 2, canvas.height / 2);
       ctx.rotate((photoRotation * Math.PI) / 180);
-      ctx.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2);
-      return canvas.toDataURL('image/jpeg', 0.92);
+      ctx.drawImage(image, -drawW / 2, -drawH / 2, drawW, drawH);
+      return canvas.toDataURL('image/jpeg', 0.85);
     }
 
     async function reprocessInvoicePhoto() {
       if (!invoiceId || isLoading || isSaving || isSending || isReadOnly) return;
       const msg = photoRotation
-        ? `Сохранить поворот (${photoRotation}°) и распознать накладную #${invoiceId} заново? Текущие правки будут заменены (можно отменить в чате).`
+        ? `Сохранить поворот (${photoRotation}°) и распознать накладную #${invoiceId} заново? Текущие правки будут заменены.`
         : `Распознать фото накладной #${invoiceId} заново усиленной моделью? Текущие правки будут заменены.`;
       if (!await askConfirm(msg)) return;
       const id = invoiceId;
       isSending = true;
+      let shouldReload = false;
       const container = document.querySelector('.container');
       container.inert = true;
       const btn = document.getElementById('photo-reprocess');
       if (btn) btn.textContent = '⏳ Распознаём…';
       try {
         const imageBase64 = photoRotation ? buildRotatedPhotoBase64() : null;
+        const body = {
+          ...(invoiceVersion ? { version: invoiceVersion } : {}),
+          ...(imageBase64 ? { imageBase64 } : {})
+        };
         const res = await apiFetch(`/api/invoice/${id}/reprocess`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(imageBase64 ? { imageBase64 } : {})
+          body: JSON.stringify(body)
         });
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.success) {
+          shouldReload = true;
           photoRotations.set(id, 0);
-          cabinetThumbUrls.delete(id);
+          revokeCabinetThumb(id);
           showToast('Накладная распознана заново!', '✅');
           haptic('success');
         } else {
+          if (res.status === 409 && json.stale) shouldReload = true;
           showToast(json.message || 'Не удалось перераспознать накладную', '⚠️');
         }
       } catch {
@@ -3604,8 +3659,9 @@
       } finally {
         isSending = false;
         container.inert = false;
+        if (!shouldReload) applyPhotoTransform();
       }
-      await loadInvoiceData(id);
+      if (shouldReload) await loadInvoiceData(id);
     }
 
     async function rejectCurrentInvoice() {
@@ -3715,7 +3771,10 @@
         const res = await apiFetch(`/api/invoice/${targetId}/merge`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sourceInvoiceId: sourceId })
+          body: JSON.stringify({
+            sourceInvoiceId: sourceId,
+            ...(invoiceVersion ? { version: invoiceVersion } : {})
+          })
         });
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.success) {
@@ -3751,6 +3810,9 @@
 
     window.addEventListener('resize', () => {
       if (photoRotation === 90 || photoRotation === 270) applyPhotoTransform();
+    });
+    document.getElementById('photo-review')?.addEventListener('toggle', () => {
+      if (document.getElementById('photo-review')?.open && photoRotation) applyPhotoTransform();
     });
 
     async function loadInvoicePhoto(id, hasPhoto) {
@@ -3879,7 +3941,16 @@
 
     async function checkSentStatusesInCabinet() {
       const btn = document.getElementById('btn-check-sent-batch');
-      const sentIds = (cabinetInvoices || []).filter(i => i.status === 'synced').slice(0, 15).map(i => i.id);
+      const query = normalizeName(cabinetSearch);
+      const sentIds = (cabinetInvoices || [])
+        .filter(inv => {
+          if (inv.status !== 'synced') return false;
+          if (!query) return true;
+          const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''}`);
+          return query.split(' ').every(tok => hay.includes(tok));
+        })
+        .slice(0, 15)
+        .map(i => i.id);
       if (!sentIds.length || !btn || btn.disabled) return;
       btn.disabled = true;
       btn.textContent = '⏳ Сверяем с iiko…';
@@ -3892,6 +3963,7 @@
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.success && json.results) {
           cabinetSentChecks = { ...cabinetSentChecks, ...json.results };
+          cabinetSignature = '';
           renderCabinet();
           showToast(`Сверено накладных: ${Object.keys(json.results).length}`, '✅');
         } else {
@@ -3922,30 +3994,33 @@
     }
 
     async function loadCabinetThumb(imgEl, id) {
-      if (cabinetThumbUrls.has(id)) {
-        const cached = cabinetThumbUrls.get(id);
-        if (cached) imgEl.src = cached;
+      const cached = cabinetThumbUrls.get(id);
+      if (cached) {
+        if (imgEl.isConnected) imgEl.src = cached;
         return;
       }
-      cabinetThumbUrls.set(id, '');
+      if (cabinetThumbInFlight.has(id)) return;
+      cabinetThumbInFlight.add(id);
       try {
         const res = await apiFetch(`/api/invoice/${id}/photo`);
         if (!res.ok) {
-          imgEl.hidden = true;
+          if (imgEl.isConnected) imgEl.hidden = true;
           return;
         }
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
-        if (cabinetThumbUrls.size > 60) {
+        if (cabinetThumbUrls.size >= 60) {
           const oldestKey = cabinetThumbUrls.keys().next().value;
-          const oldestUrl = cabinetThumbUrls.get(oldestKey);
-          if (oldestUrl) URL.revokeObjectURL(oldestUrl);
-          cabinetThumbUrls.delete(oldestKey);
+          if (oldestKey !== undefined) revokeCabinetThumb(oldestKey);
         }
         cabinetThumbUrls.set(id, url);
-        if (imgEl.isConnected) imgEl.src = url;
+        document.querySelectorAll(`#cabinet-list img.cabinet-thumb[data-thumb-id="${id}"]`).forEach(el => {
+          el.src = url;
+        });
       } catch {
-        imgEl.hidden = true;
+        if (imgEl.isConnected) imgEl.hidden = true;
+      } finally {
+        cabinetThumbInFlight.delete(id);
       }
     }
 
@@ -4030,7 +4105,7 @@
       list.innerHTML = blocks.join('');
     }
 
-    function renderCabinet() {
+    function renderCabinet(forceRender = false) {
       const list = document.getElementById('cabinet-list');
       const countEl = document.getElementById('cabinet-count');
       const queueBanner = document.getElementById('cabinet-queue-banner');
@@ -4060,12 +4135,23 @@
       }
 
       if (sentActions) {
-        sentActions.hidden = !(cabinetFilter === 'synced' && counts.synced > 0);
+        sentActions.hidden = !(tg?.initData && cabinetFilter === 'synced' && counts.synced > 0);
       }
 
       const query = normalizeName(cabinetSearch);
+      const nextSig = cabinetFilter === 'mappings'
+        ? JSON.stringify(['mappings', query, cabinetMappingsData])
+        : JSON.stringify([cabinetFilter, query, cabinetLoaded, recognitionQueueCount, all, cabinetSentChecks]);
+      if (!forceRender && nextSig === cabinetSignature) return;
+      cabinetSignature = nextSig;
+
       if (cabinetFilter === 'mappings') {
         renderCabinetMappings(list, query);
+        return;
+      }
+
+      if (!cabinetLoaded && !all.length) {
+        list.innerHTML = '<div class="cabinet-empty">Загружаем накладные…</div>';
         return;
       }
 
@@ -4211,6 +4297,7 @@
         if (isLoading) return;
         const invoices = payload.invoices || [];
         recognitionQueueCount = Number(payload.recognitionQueueCount) || 0;
+        cabinetLoaded = true;
         cabinetInvoices = invoices;
         if (currentView === 'cabinet') renderCabinet();
         if (invoiceId) renderRecentInvoices(invoices);

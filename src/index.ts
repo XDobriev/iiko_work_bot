@@ -84,7 +84,7 @@ async function main() {
           && (snapshot.catalogProducts.every(p => p.containers === undefined) || !workflow.hasCatalogTypesV2())) {
           snapshot = await workflow.editorReferences(80, { forceRefresh: true, waitForRefresh: true });
         }
-        if (snapshot.catalogProducts.length > 0 && !snapshot.refreshFailed) {
+        if (!referenceWarmupStopped && snapshot.catalogProducts.length > 0 && !snapshot.refreshFailed) {
           workflow.markCatalogTypesV2();
         }
         const { suppliers, catalogProducts, referencesUpdatedAt, refreshFailed } = snapshot;

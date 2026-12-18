@@ -887,13 +887,16 @@ export class IikoClient implements IikoTransport {
       const { header, items, unitWarnings } = prepared;
       const sameDay = String(current.dateIncoming).slice(0, 10) === header.dateIncoming.slice(0, 10);
       const kept = Object.fromEntries(KEPT_ON_UPDATE.map(key => [key, current[key] ?? null]));
+      const comment = draft.data.notes?.trim() || !current.comment || String(current.comment).startsWith(DOCUMENT_MARK)
+        ? header.comment
+        : current.comment;
 
       // Saving the whole line list replaces the lines; repeating it cannot create a second document.
       writeStarted = true;
       await this.request(`/api/documents/save/${id}`, {
         method: 'POST',
         body: {
-          ...header, ...kept, items, fromExternalService: false,
+          ...header, ...kept, comment, items, fromExternalService: false,
           dateIncoming: sameDay ? current.dateIncoming : header.dateIncoming
         }
       });

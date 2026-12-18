@@ -985,8 +985,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       const services = refs.catalogProducts.filter(p => p.type === 'SERVICE').length;
       const withTare = refs.catalogProducts.filter(p => p.containers?.length).length;
       const issueLine = refs.refreshIssue ? `\n⚠️ <i>${escapeHtml(refs.refreshIssue)}</i>` : '';
+      const header = refs.refreshFailed
+        ? '⚠️ <b>Не удалось полностью обновить справочники iiko (показан кэш)</b>'
+        : '✅ <b>Справочники iiko обновлены</b>';
       const text =
-        `${refs.refreshFailed ? '⚠️' : '✅'} <b>Справочники iiko обновлены</b>\n\n` +
+        `${header}\n\n` +
         `• Поставщиков: <b>${refs.suppliers.length}</b>\n` +
         `• Номенклатура всего: <b>${refs.catalogProducts.length}</b>\n` +
         `  — Товары: ${goods}\n` +
