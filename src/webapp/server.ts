@@ -163,6 +163,7 @@ function resolveAmountsPath(): string | null {
 
 export interface WebAppServerOptions {
   onInvoiceUpdated?: (invoiceId: number, cardText: string, hasPhoto: boolean) => Promise<void> | void;
+  onInvoiceRejected?: (invoiceId: number) => Promise<void> | void;
   onIikoResult?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['confirmAndSync']>>) => Promise<void> | void;
   downloadInvoicePhoto?: (fileId: string) => Promise<Buffer>;
   onIikoUpdated?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['updateSentInvoice']>>) => Promise<void> | void;
@@ -181,7 +182,7 @@ export function createWebAppRequestHandler(
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     // Enable CORS
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Telegram-Init-Data');
 
     if (req.method === 'OPTIONS') {
@@ -194,6 +195,14 @@ export function createWebAppRequestHandler(
     const pathname = parsedUrl.pathname;
     const invoiceConfirmation = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/confirm$/);
     const sentDocuments = (req.method === 'GET' || req.method === 'POST') && pathname.match(/^\/api\/invoice\/(\d+)\/iiko$/);
+    const rejectMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/reject$/);
+    const reprocessMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/reprocess$/);
+    const mergeMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/merge$/);
+    const deleteMappingRoute = req.method === 'DELETE' && pathname === '/api/mappings';
+    const batchSentCheckRoute = req.method === 'POST' && pathname === '/api/invoices/check-sent';
+    const requiresStrictAuth = Boolean(
+      invoiceConfirmation || sentDocuments || rejectMatch || reprocessMatch || mergeMatch || deleteMappingRoute || batchSentCheckRoute
+    );
     const allowedIds = options?.allowedUserIds ?? config.telegram.allowedUserIds;
 
     // 1. Health check
@@ -233,7 +242,7 @@ export function createWebAppRequestHandler(
       const requireAuth = options?.requireAuth ?? false;
       const initData = extractTelegramInitData(req, parsedUrl);
 
-      if (requireAuth || initData || invoiceConfirmation || sentDocuments) {
+      if (requireAuth || initData || requiresStrictAuth) {
         if (!initData) {
           res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ success: false, message: 'Необходима авторизация Telegram WebApp (отсутствует initData)' }));
@@ -386,7 +395,13 @@ export function createWebAppRequestHandler(
 
     // 4. GET /api/invoices/recent
     if (pathname === '/api/invoices/recent' && req.method === 'GET') {
-      sendJson(res, 200, { success: true, invoices: workflow.getRecentInvoicesWithData(20) });
+      const requestedLimit = parseInt(parsedUrl.searchParams.get('limit') || '', 10);
+      const limit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.min(500, requestedLimit) : 100;
+      sendJson(res, 200, {
+        success: true,
+        invoices: workflow.getRecentInvoicesWithData(limit),
+        recognitionQueueCount: workflow.telegramInputs.pending().length
+      });
       return;
     }
 
@@ -461,6 +476,162 @@ export function createWebAppRequestHandler(
       } catch (err: any) {
         sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: err.message || 'Ошибка сохранения сопоставления' });
       }
+      return;
+    }
+
+    // 9. GET /api/mappings & DELETE /api/mappings (product mappings + supplier packing rules)
+    if (pathname === '/api/mappings' && req.method === 'GET') {
+      sendJson(res, 200, { success: true, ...workflow.getAllMappingsAndRules() });
+      return;
+    }
+    if (pathname === '/api/mappings' && req.method === 'DELETE') {
+      try {
+        const body = JSON.parse(await readRequestBody(req));
+        if (body.kind === 'supplier_rule') {
+          if (!body.supplier || !body.item) {
+            sendJson(res, 400, { success: false, message: 'Укажите поставщика и позицию правила' });
+            return;
+          }
+          const deleted = workflow.deleteSupplierRule(
+            { supplier: String(body.supplier), item: String(body.item), sourceUnit: String(body.sourceUnit || '') },
+            Boolean(body.packageOnly)
+          );
+          sendJson(res, deleted ? 200 : 404, { success: deleted, message: deleted ? 'Правило удалено' : 'Правило не найдено' });
+          return;
+        }
+        if (!body.rawName) {
+          sendJson(res, 400, { success: false, message: 'Укажите rawName для удаления сопоставления' });
+          return;
+        }
+        const deleted = workflow.deleteProductMapping(String(body.rawName));
+        sendJson(res, deleted ? 200 : 404, { success: deleted, message: deleted ? 'Сопоставление удалено' : 'Сопоставление не найдено' });
+      } catch (err: any) {
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: err.message || 'Ошибка удаления сопоставления' });
+      }
+      return;
+    }
+
+    // 10. POST /api/invoice/:id/reject — reject invoice from Mini App
+    if (rejectMatch) {
+      const invoiceId = Number(rejectMatch[1]);
+      const result = workflow.rejectInvoice(invoiceId);
+      if (!result.success) {
+        sendJson(res, 409, { success: false, message: result.error || 'Не удалось отклонить накладную' });
+        return;
+      }
+      try {
+        await options?.onInvoiceRejected?.(invoiceId);
+      } catch (err) {
+        console.warn('[WebApp] Не удалось обновить отклонённую карточку в Telegram:', err);
+      }
+      sendJson(res, 200, { success: true, message: 'Накладная отклонена' });
+      return;
+    }
+
+    // 11. POST /api/invoice/:id/reprocess — re-run OCR (optionally with rotated image from canvas)
+    if (reprocessMatch) {
+      const invoiceId = Number(reprocessMatch[1]);
+      let photoBuffer: Buffer | undefined;
+      let expectedVersion: string | undefined;
+      try {
+        const raw = await readRequestBody(req);
+        if (raw.trim()) {
+          const body = JSON.parse(raw);
+          if (typeof body?.version === 'string' && body.version.trim()) {
+            expectedVersion = body.version.trim();
+          }
+          if (typeof body?.imageBase64 === 'string' && body.imageBase64.trim()) {
+            const clean = body.imageBase64.replace(/^data:image\/[a-z+]+;base64,/i, '');
+            photoBuffer = Buffer.from(clean, 'base64');
+            if (!photoBuffer.length) photoBuffer = undefined;
+          }
+        }
+      } catch (err) {
+        if (err instanceof RequestBodyTooLarge) {
+          sendJson(res, 413, { success: false, message: err.message });
+          return;
+        }
+        sendJson(res, 400, { success: false, message: 'Не удалось прочитать изображение для распознавания' });
+        return;
+      }
+      try {
+        const result = await workflow.reprocessPhotoInvoice(invoiceId, {
+          photoBuffer,
+          expectedVersion,
+          downloadPhoto: options?.downloadInvoicePhoto
+        });
+        if (!result.success) {
+          sendJson(res, 409, { success: false, stale: result.stale, message: result.message });
+          return;
+        }
+        if (options?.onInvoiceUpdated) {
+          try {
+            await options.onInvoiceUpdated(invoiceId, result.cardText || '', Boolean(result.hasPhoto));
+          } catch (err) {
+            console.warn('[WebApp] Не удалось обновить карточку после перераспознавания:', err);
+          }
+        }
+        sendJson(res, 200, { success: true, message: result.message, data: result.data, version: result.version });
+      } catch (err: any) {
+        sendJson(res, 502, { success: false, message: err?.message || 'Не удалось распознать накладную заново' });
+      }
+      return;
+    }
+
+    // 12. POST /api/invoice/:id/merge — combine another pending invoice into this one
+    if (mergeMatch) {
+      const targetId = Number(mergeMatch[1]);
+      let sourceId: number;
+      let expectedVersion: string | undefined;
+      try {
+        const body = JSON.parse(await readRequestBody(req));
+        sourceId = Number(body?.sourceInvoiceId);
+        if (typeof body?.version === 'string' && body.version.trim()) {
+          expectedVersion = body.version.trim();
+        }
+      } catch (err) {
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: 'Не удалось прочитать параметры объединения' });
+        return;
+      }
+      if (!Number.isInteger(sourceId) || sourceId <= 0) {
+        sendJson(res, 400, { success: false, message: 'Выберите накладную для объединения' });
+        return;
+      }
+      const result = workflow.mergeInvoices(targetId, sourceId, expectedVersion);
+      if (!result.success) {
+        sendJson(res, 409, { success: false, stale: result.stale, message: result.message });
+        return;
+      }
+      try {
+        await options?.onInvoiceUpdated?.(targetId, result.cardText || '', Boolean(result.hasPhoto));
+      } catch (err) {
+        console.warn('[WebApp] Не удалось обновить целевую карточку в Telegram после объединения:', err);
+      }
+      try {
+        await options?.onInvoiceRejected?.(sourceId);
+      } catch (err) {
+        console.warn('[WebApp] Не удалось обновить объединённую карточку в Telegram:', err);
+      }
+      sendJson(res, 200, { success: true, message: result.message, data: result.data, version: result.version });
+      return;
+    }
+
+    // 13. POST /api/invoices/check-sent — batch status check against iiko for sent invoices
+    if (batchSentCheckRoute) {
+      let ids: number[];
+      try {
+        const body = JSON.parse(await readRequestBody(req));
+        ids = Array.isArray(body?.invoiceIds) ? body.invoiceIds.map(Number) : [];
+      } catch (err) {
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: 'Не удалось прочитать список накладных' });
+        return;
+      }
+      if (!ids.length) {
+        sendJson(res, 200, { success: true, results: {} });
+        return;
+      }
+      const results = await workflow.checkSentInvoicesBatch(ids);
+      sendJson(res, 200, { success: true, results });
       return;
     }
 

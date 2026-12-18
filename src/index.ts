@@ -1,7 +1,7 @@
 import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
-import { downloadTelegramFile, showMiniAppIikoResult, showSendQueueEvent, showSentUpdate } from './bot/invoice-card.js';
+import { downloadTelegramFile, showMiniAppIikoResult, showMiniAppInvoiceRejected, showSendQueueEvent, showSentUpdate } from './bot/invoice-card.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -79,10 +79,13 @@ async function main() {
           forceRefresh: false,
           waitForRefresh: true
         });
-        // A pre-container SQLite snapshot can still be fresh for several hours after an upgrade.
+        // A pre-container or pre-services SQLite snapshot can still be fresh for several hours after an upgrade.
         if (!referenceWarmupStopped && snapshot.referencesUpdatedAt && snapshot.catalogProducts.length
-          && snapshot.catalogProducts.every(p => p.containers === undefined)) {
+          && (snapshot.catalogProducts.every(p => p.containers === undefined) || !workflow.hasCatalogTypesV2())) {
           snapshot = await workflow.editorReferences(80, { forceRefresh: true, waitForRefresh: true });
+        }
+        if (!referenceWarmupStopped && snapshot.catalogProducts.length > 0 && !snapshot.refreshFailed) {
+          workflow.markCatalogTypesV2();
         }
         const { suppliers, catalogProducts, referencesUpdatedAt, refreshFailed } = snapshot;
         if (referenceWarmupStopped) return;
@@ -129,6 +132,9 @@ async function main() {
         onIikoUpdated: (invoiceId, result) => showSentUpdate(bot, workflow, invoiceId, result),
         onInvoiceUpdated: async (invoiceId) => {
           await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+        },
+        onInvoiceRejected: async (invoiceId) => {
+          await showMiniAppInvoiceRejected(bot, workflow, invoiceId);
         }
       });
       webappInstance.server.once('listening', () => {
@@ -171,6 +177,7 @@ async function main() {
           { command: 'webapp', description: '📱 Сенсорный редактор (Mini App)' },
           { command: 'today', description: '📊 Сводка за сегодня' },
           { command: 'stats', description: '📈 Качество распознавания и сбои' },
+          { command: 'refresh', description: '🔄 Обновить справочники iiko' },
           { command: 'history', description: '📋 Последние накладные' },
           { command: 'invoice', description: '🔎 Открыть накладную по номеру' },
           { command: 'export', description: '📥 Выгрузка накладных в CSV' },

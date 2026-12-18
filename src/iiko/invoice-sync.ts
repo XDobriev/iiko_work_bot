@@ -10,7 +10,8 @@ import {
   ProductCatalogMatcher,
   ProductSuggestion,
   convertMetricAmount,
-  metricUnitFactor
+  metricUnitFactor,
+  normalizeIikoName
 } from './matcher.js';
 import { IikoClient, IikoStaticMeta, IikoSupplier, isRetryableIikoError } from './client.js';
 import { IikoDraft, IikoDraftLine, IikoDraftResult, IikoTransport } from './transport.js';
@@ -80,6 +81,12 @@ export interface SyncInvoiceResult {
 /** The stored label for a split sync; kept in one place so display and storage agree. */
 export function formatSplitDocumentLabel(kitchen: string, household?: string): string {
   return `🍽 Кухня: ${kitchen}, 🏠 Хоз: ${household || '—'}`;
+}
+
+/** True when an iiko catalog item is the generic "Хознужды" bucket whose line needs the recognized text in the document comment. */
+export function isHouseholdNeedsProductName(name?: string | null): boolean {
+  const norm = normalizeIikoName(name || '');
+  return /(?:^|\s)хоз\s*нужд\w*|(?:^|\s)хозяйств\w*\s+нужд\w*/i.test(norm);
 }
 
 interface SyncPlan {
@@ -724,6 +731,7 @@ export class IikoInvoiceSync {
     const unmatched: string[] = [];
     const unitWarnings: string[] = [];
     const lines: IikoDraftLine[] = [];
+    const matchedProductNames: Array<string | undefined> = [];
     const { kitchen, household, indices, isMixed } = partitionItemsByWarehouse(data.items, data.warehouse);
     if (householdOnly && !isMixed) {
       return { blocked: { success: false, message: 'Не удалось определить позиции хозсклада. Проверьте накладную перед отправкой.' } };
@@ -769,8 +777,10 @@ export class IikoInvoiceSync {
           matcher.saveMapping(item.name, match.product);
         }
         line.productId = match.product.id;
+        matchedProductNames[index] = match.product.name;
       } else if (item.iiko_product_id && !isLocalStandInId(item.iiko_product_id)) {
         line.productId = item.iiko_product_id;
+        matchedProductNames[index] = item.iiko_product_name;
       }
       lines[index] = line;
     }
@@ -785,15 +795,40 @@ export class IikoInvoiceSync {
       };
     }
 
-    const toDraft = (warehouse: WarehouseType, items: InvoiceItem[], at: number[], tag?: string): IikoDraft => ({
-      data: {
-        ...data,
-        warehouse,
-        items,
-        ...(tag ? { total_written: null, notes: (data.notes ? data.notes + ' ' : '') + tag } : {})
-      },
-      lines: at.map(i => lines[i])
-    });
+    const toDraft = (warehouse: WarehouseType, items: InvoiceItem[], at: number[], tag?: string): IikoDraft => {
+      const hozDetails: string[] = [];
+      const seenHoz = new Set<string>();
+      for (const i of at) {
+        const item = data.items[i];
+        const iikoName = matchedProductNames[i] || item.iiko_product_name;
+        const rawName = item.name?.trim();
+        if (rawName && isHouseholdNeedsProductName(iikoName) && !isHouseholdNeedsProductName(rawName)) {
+          const key = normalizeIikoName(rawName);
+          if (key && !seenHoz.has(key)) {
+            seenHoz.add(key);
+            hozDetails.push(rawName);
+          }
+        }
+      }
+      const hozNote = hozDetails.length ? `Хознужды: ${hozDetails.join(', ')}` : '';
+      const baseNotes = (data.notes || '').trim();
+      const notesParts = [
+        baseNotes,
+        hozNote && !baseNotes.includes(hozNote) ? hozNote : '',
+        tag || ''
+      ].filter(Boolean);
+      const nextNotes = notesParts.length ? notesParts.join(' ') : data.notes;
+      return {
+        data: {
+          ...data,
+          warehouse,
+          items,
+          ...(tag ? { total_written: null } : {}),
+          ...(nextNotes !== undefined ? { notes: nextNotes } : {})
+        },
+        lines: at.map(i => lines[i])
+      };
+    };
 
     if (isMixed) {
       return {

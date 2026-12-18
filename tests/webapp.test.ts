@@ -186,6 +186,10 @@ test('WebApp Server: end-to-end API, static serving, and CORS', async () => {
   assert.ok(htmlText.includes('Редактор накладной'), 'HTML should contain editor title');
   assert.ok(htmlText.includes('disableVerticalSwipes'), 'HTML should configure disableVerticalSwipes');
   assert.ok(htmlText.includes('iiko-matcher-box'), 'HTML should contain iiko matcher UI box');
+  assert.ok(htmlText.includes('id="cabinet-view"'), 'HTML should include personal cabinet view');
+  assert.ok(htmlText.includes('id="photo-rotate-left"') && htmlText.includes('id="photo-rotate-right"'), 'HTML should include photo rotate buttons');
+  assert.ok(htmlText.includes('autocomplete-list'), 'HTML should include custom scrollable autocomplete list');
+  assert.equal(/<input[^>]*\blist=/i.test(htmlText), false, 'HTML inputs must not use native datalist attribute (breaks Android WebView)');
 
   // 4. GET /api/invoice/latest
   const latestRes = await request(`/api/invoice/latest`);
@@ -195,11 +199,19 @@ test('WebApp Server: end-to-end API, static serving, and CORS', async () => {
   assert.equal(latestJson.invoiceId, invoiceId);
 
   // 5. GET /api/invoices/recent
-  const recentRes = await request(`/api/invoices/recent`);
+  const recentRes = await request(`/api/invoices/recent?limit=50`);
   assert.equal(recentRes.status, 200);
-  const recentJson = await recentRes.json() as { success: boolean; invoices: Array<{ id: number }> };
+  const recentJson = await recentRes.json() as {
+    success: boolean;
+    recognitionQueueCount: number;
+    invoices: Array<{ id: number; itemsCount: number; hasPhoto: boolean }>;
+  };
   assert.equal(recentJson.success, true);
-  assert.ok(recentJson.invoices.some(inv => inv.id === invoiceId));
+  assert.equal(typeof recentJson.recognitionQueueCount, 'number');
+  const foundRecent = recentJson.invoices.find(inv => inv.id === invoiceId);
+  assert.ok(foundRecent);
+  assert.equal(foundRecent.itemsCount, 2);
+  assert.equal(foundRecent.hasPhoto, false);
 
   // 6. GET /api/invoice/:id
   const invRes = await request(`/api/invoice/${invoiceId}`);
@@ -294,4 +306,205 @@ test('WebApp Server: end-to-end API, static serving, and CORS', async () => {
   const verifyKinza = repo.findProductMapping('Кинза свежая');
   assert.ok(verifyKinza);
   assert.equal(verifyKinza.iikoProductName, 'Кинза зелень');
+});
+
+test('Mini App P1-P3 APIs: reject, reprocess with rotated photo, merge, mappings CRUD, batch sent check, and UI markers', async t => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpPhotosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'iiko-bot-webapp-test-'));
+  t.after(() => fs.rmSync(tmpPhotosDir, { recursive: true, force: true }));
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({
+    suppliers: ['ООО Ферма'],
+    products: [
+      { id: 'p-1', name: 'Говядина', unit: 'кг', type: 'GOODS' },
+      { id: 'p-2', name: 'Транспортный расход', type: 'SERVICE' }
+    ]
+  });
+  let reprocessCalls = 0;
+  let lastReprocessTask: string | undefined;
+  const recognizer = {
+    recognize: async (_buf: Buffer, opts?: { task?: string }) => {
+      reprocessCalls++;
+      lastReprocessTask = opts?.task;
+      return {
+        date: '16.11.2026',
+        supplier: 'ООО Ферма',
+        warehouse: 'kitchen' as const,
+        total_written: 1200,
+        notes: 'Перераспознано',
+        items: [{ name: 'Говядина', qty: 2, price: 600, sum: 1200, unit: 'кг', warehouse: 'kitchen' as const }]
+      };
+    },
+    recognizeVoice: async () => { throw new Error('unused'); },
+    recognizeEdit: async () => { throw new Error('unused'); },
+    recognizeVoiceEdit: async () => { throw new Error('unused'); }
+  };
+  const workflow = new InvoiceWorkflow({ repo, iiko, recognizer, photosDir: tmpPhotosDir });
+  const rejectedIds: number[] = [];
+  const updatedIds: number[] = [];
+  const botToken = 'test-p1-p3-token';
+  const secret = createHmac('sha256', 'WebAppData').update(botToken).digest();
+  const auth = (id: number) => {
+    const params = new URLSearchParams({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id }) });
+    params.set('hash', createHmac('sha256', secret).update(`auth_date=${params.get('auth_date')}\nuser=${params.get('user')}`).digest('hex'));
+    return `tma ${params}`;
+  };
+  const authHeaders = { 'Content-Type': 'application/json', Authorization: auth(123) };
+  const request = webAppFetch(createWebAppRequestHandler(workflow, {
+    botToken,
+    allowedUserIds: [123],
+    requireAuth: false,
+    onInvoiceRejected: (id) => { rejectedIds.push(id); },
+    onInvoiceUpdated: (id) => { updatedIds.push(id); }
+  }));
+
+  // 1. HTML includes all new P1-P3 controls
+  const html = await (await request('/webapp')).text();
+  for (const marker of [
+    'id="duplicate-warning"',
+    'id="notes-input"',
+    'id="readiness-checklist"',
+    'id="inline-save-btn"',
+    'id="btn-next-work"',
+    'id="btn-reject-invoice"',
+    'id="photo-reprocess"',
+    'id="btn-merge-toggle"',
+    'id="btn-check-sent-batch"',
+    'data-filter="mappings"'
+  ]) {
+    assert.ok(html.includes(marker), `HTML must include ${marker}`);
+  }
+
+  // 2. Create two pending invoices and verify unmatchedCount in /api/invoices/recent
+  const first = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Не указан', warehouse: 'kitchen', total_written: 600, notes: 'Оплата наличными',
+    items: [{ name: 'Неизвестный товар', qty: 1, price: 600, sum: 600, unit: 'кг', warehouse: 'kitchen' }]
+  }).invoiceId;
+  const second = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'household', total_written: 500,
+    items: [{ name: 'Транспортный расход', qty: 1, price: 500, sum: 500, unit: 'шт', iiko_product_id: 'p-2', iiko_product_name: 'Транспортный расход' }]
+  }).invoiceId;
+
+  // Strict auth is enforced on sensitive endpoints even when requireAuth: false
+  assert.equal((await request(`/api/invoice/${first}/reject`, { method: 'POST' })).status, 401);
+  assert.equal((await request(`/api/invoice/${first}/reprocess`, { method: 'POST', body: '{}' })).status, 401);
+  assert.equal((await request(`/api/invoice/${first}/merge`, { method: 'POST', body: JSON.stringify({ sourceInvoiceId: second }) })).status, 401);
+  assert.equal((await request('/api/mappings', { method: 'DELETE', body: JSON.stringify({ rawName: 'x' }) })).status, 401);
+  assert.equal((await request('/api/invoices/check-sent', { method: 'POST', body: JSON.stringify({ invoiceIds: [first] }) })).status, 401);
+  assert.equal((await request(`/api/invoice/${first}/reject`, { method: 'POST', headers: { Authorization: auth(999) } })).status, 403);
+
+  const recentJson = await (await request('/api/invoices/recent')).json() as {
+    invoices: Array<{ id: number; unmatchedCount: number }>;
+  };
+  assert.equal(recentJson.invoices.find(i => i.id === first)?.unmatchedCount, 1);
+  assert.equal(recentJson.invoices.find(i => i.id === second)?.unmatchedCount, 0);
+
+  // Notes appear in Telegram card formatter
+  const cardText = workflow.getInvoiceCard(first)?.cardText || '';
+  assert.match(cardText, /💬 Оплата наличными/);
+
+  // 3. Merge second invoice into first (stale version refused, valid version atomic & preserves source warehouse)
+  const staleMerge = await request(`/api/invoice/${first}/merge`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ sourceInvoiceId: second, version: '0000000000000000' })
+  });
+  assert.equal(staleMerge.status, 409);
+
+  const firstVersion = workflow.editorInvoice(first)!.version;
+  const mergeRes = await request(`/api/invoice/${first}/merge`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ sourceInvoiceId: second, version: firstVersion })
+  });
+  assert.equal(mergeRes.status, 200);
+  const mergedTarget = repo.getInvoice(first);
+  const mergedSource = repo.getInvoice(second);
+  assert.equal(mergedTarget?.data.items.length, 2);
+  assert.equal(mergedTarget?.data.items[1].warehouse, 'household', 'source item keeps its own warehouse');
+  assert.equal(mergedTarget?.data.total_written, 1100);
+  assert.equal(mergedSource?.invoice.status, 'rejected');
+  assert.equal(repo.hasSnapshot(first), false, 'merge clears target undo snapshot so Undo cannot drop merged lines');
+  assert.ok(updatedIds.includes(first));
+  assert.ok(rejectedIds.includes(second));
+
+  // 4. Reprocess rejects invalid image bytes before overwriting anything, then succeeds with valid JPEG & preserves supplier rule
+  const badReprocess = await request(`/api/invoice/${first}/reprocess`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ imageBase64: Buffer.from('not-an-image').toString('base64') })
+  });
+  assert.equal(badReprocess.status, 409);
+  assert.equal(reprocessCalls, 0);
+
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
+  const postMergeVersion = workflow.editorInvoice(first)!.version;
+  const reprocessRes = await request(`/api/invoice/${first}/reprocess`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ version: postMergeVersion, imageBase64: `data:image/jpeg;base64,${fakeJpeg}` })
+  });
+  assert.equal(reprocessRes.status, 200);
+  assert.equal(reprocessCalls, 1);
+  assert.equal(lastReprocessTask, 'complex');
+  assert.equal(repo.getInvoice(first)?.data.items[0].name, 'Говядина');
+
+  // 5. Reject a third invoice from Mini App
+  const third = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Дубль', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }]
+  }).invoiceId;
+  const rejectRes = await request(`/api/invoice/${third}/reject`, { method: 'POST', headers: authHeaders });
+  assert.equal(rejectRes.status, 200);
+  assert.equal(repo.getInvoice(third)?.invoice.status, 'rejected');
+  assert.ok(rejectedIds.includes(third));
+
+  // 6. Mappings & supplier rules GET and DELETE
+  workflow.saveProductMapping('говяд', 'Говядина', 'p-1');
+  db.prepare(`
+    INSERT INTO supplier_item_rules (supplier, item, source_unit, product_id, units_per_package, target_unit)
+    VALUES ('ооо ферма', 'говяд', 'уп', 'p-1', 2, 'кг')
+  `).run();
+  const listMapRes = await request('/api/mappings');
+  assert.equal(listMapRes.status, 200);
+  const listMapJson = await listMapRes.json() as {
+    mappings: Array<{ raw_name: string }>;
+    supplierRules: Array<{ supplier: string; item: string }>;
+  };
+  assert.ok(listMapJson.mappings.some(m => m.raw_name === 'говяд'));
+  assert.ok(listMapJson.supplierRules.some(r => r.item === 'говяд'));
+
+  const delMapRes = await request('/api/mappings', {
+    method: 'DELETE',
+    headers: authHeaders,
+    body: JSON.stringify({ kind: 'product_mapping', rawName: 'говяд' })
+  });
+  assert.equal(delMapRes.status, 200);
+  assert.equal(repo.findProductMapping('говяд'), null);
+
+  const delRuleRes = await request('/api/mappings', {
+    method: 'DELETE',
+    headers: authHeaders,
+    body: JSON.stringify({ kind: 'supplier_rule', supplier: 'ооо ферма', item: 'говяд', sourceUnit: 'уп' })
+  });
+  assert.equal(delRuleRes.status, 200);
+  assert.equal(repo.getAllSupplierRules().length, 0);
+
+  // 7. Batch sent status check
+  const syncRes = await workflow.confirmAndSync(first);
+  assert.equal(syncRes.success, true);
+  const batchRes = await request('/api/invoices/check-sent', {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ invoiceIds: [first] })
+  });
+  assert.equal(batchRes.status, 200);
+  const batchJson = await batchRes.json() as { success: boolean; results: Record<string, { success: boolean; canEdit: boolean }> };
+  assert.equal(batchJson.success, true);
+  assert.equal(batchJson.results[String(first)]?.success, true);
+  assert.equal(batchJson.results[String(first)]?.canEdit, true);
 });

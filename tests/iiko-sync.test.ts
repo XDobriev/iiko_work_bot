@@ -378,6 +378,36 @@ test('iiko document comment always marks the bot and keeps recognized notes', as
   assert.equal(draftComment('утро [Склад Кухня]'), 'Создано iiko-bot. утро [Склад Кухня]');
 });
 
+test('items mapped to Хознужды append their recognized text to the iiko draft comment', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const drafts: IikoDraft[] = [];
+  const sync = new IikoInvoiceSync({
+    getProducts: async () => [
+      { id: 'p-tom', name: 'Томаты', unit: 'кг', type: 'GOODS' },
+      { id: 'p-hoz', name: '|Т| Хознужды', unit: 'шт', type: 'GOODS' }
+    ],
+    createDraft: async (d) => { drafts.push(d); return { success: true, documentNumber: `DOC-${drafts.length}` }; }
+  }, repo);
+
+  const { invoiceId } = repo.saveInvoice({
+    date: '06.04.2026',
+    supplier: 'ИП Смирнов',
+    warehouse: 'kitchen',
+    total_written: 1500,
+    items: [
+      { name: 'Томаты', qty: 2, price: 300, sum: 600, unit: 'кг', warehouse: 'kitchen', iiko_product_id: 'p-tom', iiko_product_name: 'Томаты' },
+      { name: 'Губки металлические', qty: 3, price: 100, sum: 300, unit: 'шт', warehouse: 'household', iiko_product_id: 'p-hoz', iiko_product_name: '|Т| Хознужды' },
+      { name: 'Тряпка микрофибра', qty: 2, price: 300, sum: 600, unit: 'шт', warehouse: 'household', iiko_product_id: 'p-hoz', iiko_product_name: '|Т| Хознужды' }
+    ]
+  });
+
+  const res = await sync.sync(invoiceId);
+  assert.equal(res.success, true);
+  assert.equal(drafts.length, 2);
+  assert.equal(drafts[0].data.notes, '[Склад Кухня]');
+  assert.equal(drafts[1].data.notes, 'Хознужды: Губки металлические, Тряпка микрофибра [Хоз склад]');
+});
+
 test('a sync refused because the catalog was down succeeds on retry once iiko is back', async () => {
   const repo = new InvoicesRepository(getDatabase(':memory:'));
   let down = true;

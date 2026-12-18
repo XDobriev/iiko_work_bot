@@ -379,6 +379,69 @@ export class InvoicesRepository {
   }
 
   /**
+   * Atomically replaces an invoice with fresh OCR results (checking expectedRawJson, storing undo snapshot,
+   * updating recognition_source/model_used and removing from send queue).
+   */
+  commitReprocess(
+    id: number,
+    previous: InvoiceData,
+    next: InvoiceData,
+    options: { expectedRawJson: string | null; recognitionSource: RecognitionSource }
+  ): CommitEditOutcome {
+    return this.inTransaction<CommitEditOutcome>(() => {
+      const blocked = this.editBlockReason(id);
+      if (blocked) return { ok: false, reason: blocked };
+      const row = this.db.prepare('SELECT status, raw_json FROM invoices WHERE id = ?').get(id) as
+        { status: InvoiceStatus; raw_json: string | null } | undefined;
+      if (!row || row.status !== 'pending') return { ok: false, reason: 'stale' };
+      if ((row.raw_json ?? null) !== (options.expectedRawJson ?? null)) return { ok: false, reason: 'stale' };
+      this.insertSnapshot(id, previous);
+      if (!this.writeInvoiceData(id, next)) throw new WriteFailed();
+      this.db.prepare('UPDATE invoices SET recognition_source = ?, model_used = ? WHERE id = ?')
+        .run(JSON.stringify(options.recognitionSource), next.model_used || null, id);
+      this.queuedSends.remove(id);
+      return { ok: true, data: next };
+    }, recoverWriteFailed);
+  }
+
+  /**
+   * Atomically merges two pending invoices in one transaction: writes merged data to target,
+   * clears target undo snapshots (so Undo cannot drop merged items while source stays rejected),
+   * marks source rejected with status guard, and clears send queues for both.
+   */
+  mergePendingInvoices(
+    targetId: number,
+    sourceId: number,
+    merged: InvoiceData,
+    expected: { targetRawJson: string | null; sourceRawJson: string | null }
+  ): CommitEditOutcome {
+    return this.inTransaction<CommitEditOutcome>(() => {
+      const targetRow = this.db.prepare('SELECT status, iiko_kitchen_document, raw_json FROM invoices WHERE id = ?').get(targetId) as
+        { status: InvoiceStatus; iiko_kitchen_document: string | null; raw_json: string | null } | undefined;
+      const sourceRow = this.db.prepare('SELECT status, iiko_kitchen_document, raw_json FROM invoices WHERE id = ?').get(sourceId) as
+        { status: InvoiceStatus; iiko_kitchen_document: string | null; raw_json: string | null } | undefined;
+      if (!targetRow || !sourceRow) return { ok: false, reason: 'not_found' };
+      if (targetRow.status !== 'pending' || targetRow.iiko_kitchen_document
+        || sourceRow.status !== 'pending' || sourceRow.iiko_kitchen_document) {
+        return { ok: false, reason: 'stale' };
+      }
+      if ((targetRow.raw_json ?? null) !== (expected.targetRawJson ?? null)
+        || (sourceRow.raw_json ?? null) !== (expected.sourceRawJson ?? null)) {
+        return { ok: false, reason: 'stale' };
+      }
+      const rejected = this.db.prepare(
+        "UPDATE invoices SET status = 'rejected' WHERE id = ? AND status = 'pending' AND iiko_kitchen_document IS NULL"
+      ).run(sourceId);
+      if (rejected.changes !== 1) return { ok: false, reason: 'stale' };
+      if (!this.writeInvoiceData(targetId, merged)) throw new WriteFailed();
+      this.db.prepare('DELETE FROM invoice_snapshots WHERE invoice_id = ?').run(targetId);
+      this.queuedSends.remove(targetId);
+      this.queuedSends.remove(sourceId);
+      return { ok: true, data: merged };
+    }, recoverWriteFailed);
+  }
+
+  /**
    * Restores the most recent snapshot atomically (pop + write in one transaction).
    * `prepare` normalizes the restored data before it is written.
    */
@@ -699,14 +762,60 @@ export class InvoicesRepository {
     return this.getInvoice(row.id);
   }
 
-  getRecentInvoicesWithData(limit = 10): Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus; document?: string }> {
+  getRecentInvoicesWithData(limit = 10): Array<{
+    id: number;
+    date: string;
+    supplier: string;
+    total: number;
+    status: InvoiceStatus;
+    warehouse: WarehouseType;
+    itemsCount: number;
+    unmatchedCount: number;
+    hasPhoto: boolean;
+    createdAt: string;
+    document?: string;
+    iikoKitchenDocument?: string;
+  }> {
     const rows = this.db.prepare(`
-      SELECT id, date, supplier, total_calculated as total, status, iiko_document_id as document
-      FROM invoices
-      ORDER BY id DESC
+      SELECT
+        i.id,
+        i.date,
+        i.supplier,
+        i.total_calculated as total,
+        i.status,
+        i.warehouse,
+        i.iiko_document_id as document,
+        i.iiko_kitchen_document as kitchenDocument,
+        (i.photo_file_id IS NOT NULL OR i.local_photo_path IS NOT NULL) as hasPhoto,
+        i.created_at as createdAt,
+        (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) as itemsCount,
+        (SELECT COUNT(*) FROM invoice_items ii
+          WHERE ii.invoice_id = i.id
+            AND (ii.iiko_product_id IS NULL OR ii.iiko_product_id = '' OR ii.iiko_product_id LIKE 'known-%' OR ii.iiko_product_id LIKE 'map-%')
+        ) as unmatchedCount
+      FROM invoices i
+      ORDER BY i.id DESC
       LIMIT ?
-    `).all(limit) as Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus; document: string | null }>;
-    return rows.map(({ document, ...row }) => ({ ...row, ...(row.status === 'synced' && document ? { document } : {}) }));
+    `).all(limit) as Array<{
+      id: number;
+      date: string;
+      supplier: string;
+      total: number;
+      status: InvoiceStatus;
+      warehouse: WarehouseType;
+      document: string | null;
+      kitchenDocument: string | null;
+      hasPhoto: number;
+      createdAt: string;
+      itemsCount: number;
+      unmatchedCount: number;
+    }>;
+    return rows.map(({ document, kitchenDocument, hasPhoto, ...row }) => ({
+      ...row,
+      hasPhoto: Boolean(hasPhoto),
+      ...(row.status === 'synced' && document ? { document } : {}),
+      ...(row.status !== 'synced' && kitchenDocument ? { iikoKitchenDocument: kitchenDocument } : {})
+    }));
   }
 
   updateLocalPhotoPath(id: number, photoPath: string): boolean {
@@ -1017,6 +1126,50 @@ export class InvoicesRepository {
   getAllProductMappings(): ProductMappingRecord[] {
     const stmt = this.db.prepare('SELECT * FROM product_mappings ORDER BY updated_at DESC');
     return stmt.all() as unknown as ProductMappingRecord[];
+  }
+
+  getAllSupplierRules(): SupplierItemRule[] {
+    const rows = this.db.prepare(`
+      SELECT supplier, item, source_unit AS sourceUnit, product_id AS productId,
+             units_per_package AS unitsPerPackage, target_unit AS targetUnit
+      FROM supplier_item_rules
+      ORDER BY supplier ASC, item ASC
+    `).all() as Array<{
+      supplier: string;
+      item: string;
+      sourceUnit: string;
+      productId: string;
+      unitsPerPackage: number | null;
+      targetUnit: SupplierItemRule['targetUnit'] | null;
+    }>;
+    return rows.map(r => ({
+      supplier: r.supplier,
+      item: r.item,
+      sourceUnit: r.sourceUnit,
+      productId: r.productId,
+      ...(r.unitsPerPackage != null ? { unitsPerPackage: r.unitsPerPackage } : {}),
+      ...(r.targetUnit ? { targetUnit: r.targetUnit } : {})
+    }));
+  }
+
+  deleteSupplierRule(key: SupplierItemKey, packageOnly = false): boolean {
+    return this.inTransaction(() => {
+      const params = [normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)];
+      const res = packageOnly
+        ? this.db.prepare('UPDATE supplier_item_rules SET units_per_package = NULL, target_unit = NULL WHERE supplier = ? AND item = ? AND source_unit = ?').run(...params)
+        : this.db.prepare('DELETE FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?').run(...params);
+      if (res.changes > 0) {
+        const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
+        this.db.prepare(`
+          INSERT INTO supplier_learning_resets (supplier, item, source_unit, product_through, package_through)
+          VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
+            product_through = MAX(product_through, excluded.product_through),
+            package_through = MAX(package_through, excluded.package_through)
+        `).run(...params, packageOnly ? 0 : id, id);
+      }
+      return res.changes > 0;
+    });
   }
 
   findSupplierRule(key: SupplierItemKey): SupplierItemRule | undefined {

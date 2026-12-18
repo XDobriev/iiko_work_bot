@@ -93,6 +93,15 @@ test('an update saves the same document with the full new line list and keeps ii
   assert.equal(body.items[0].id, null);
 });
 
+test('an update refreshes the iiko draft comment when notes are provided', async t => {
+  const { client, calls } = server(t);
+  const withNotes = { ...draft, data: { ...draft.data, notes: 'Хознужды: Губки' } };
+  const result = await client.updateDraft('d1', withNotes);
+  assert.equal(result.success, true);
+  const body = calls.find(c => c.key === 'POST /api/documents/save/d1')!.body;
+  assert.equal(body.comment, 'Создано iiko-bot. Хознужды: Губки');
+});
+
 test('a posted or deleted document is never saved', async t => {
   for (const status of ['PROCESSED', 'DELETED']) {
     const { client, calls } = server(t, { ...stored(), status });

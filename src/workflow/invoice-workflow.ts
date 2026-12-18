@@ -129,6 +129,8 @@ export class InvoiceWorkflow {
   private mutationEngine: InvoiceMutationEngine;
   private presenter: InvoicePresentationAdapter;
   private photosDir: string;
+  private reprocessing = new Set<number>();
+  private batchCheckChain: Promise<unknown> = Promise.resolve();
 
   constructor(deps: InvoiceWorkflowDeps = {}) {
     this.repo = deps.repo || new InvoicesRepository();
@@ -750,8 +752,250 @@ export class InvoiceWorkflow {
     this.repo.saveProductMapping(rawName, iikoProductName, iikoProductId);
   }
 
+  deleteProductMapping(rawName: string): boolean {
+    return this.repo.deleteProductMapping(rawName);
+  }
+
+  getAllMappingsAndRules() {
+    const products = this.iikoSync.productsForDisplay();
+    const productNames = new Map(products.map(p => [p.id, p.name]));
+    return {
+      mappings: this.repo.getAllProductMappings(),
+      supplierRules: this.repo.getAllSupplierRules().map(rule => ({
+        ...rule,
+        productName: productNames.get(rule.productId) || rule.productId
+      }))
+    };
+  }
+
+  deleteSupplierRule(key: SupplierItemKey, packageOnly = false): boolean {
+    return this.repo.deleteSupplierRule(key, packageOnly);
+  }
+
+  async reprocessPhotoInvoice(
+    invoiceId: number,
+    options?: { photoBuffer?: Buffer; expectedVersion?: string; downloadPhoto?: (fileId: string) => Promise<Buffer> }
+  ): Promise<EditInvoiceResult & { version?: string; stale?: boolean }> {
+    if (this.isSyncInProgress(invoiceId) || this.reprocessing.has(invoiceId)) {
+      return { success: false, message: 'Накладная сейчас обрабатывается. Дождитесь завершения.' };
+    }
+    const domain = this.repo.getInvoice(invoiceId);
+    if (!domain) return { success: false, message: 'Накладная не найдена в базе' };
+    if (domain.invoice.status !== 'pending' || domain.invoice.iiko_kitchen_document) {
+      return { success: false, message: 'Повторное распознавание доступно только для черновика в работе.' };
+    }
+    if (options?.expectedVersion !== undefined && !isCurrentVersion(domain.invoice.raw_json, options.expectedVersion)) {
+      return { success: false, stale: true, message: 'Накладная изменилась. Обновите редактор перед перераспознаванием.' };
+    }
+    const expectedRawJson = domain.invoice.raw_json ?? null;
+
+    let buffer = options?.photoBuffer;
+    const hasUploadedPhoto = Boolean(buffer?.length);
+    if (hasUploadedPhoto && !isValidImageBuffer(buffer!)) {
+      return { success: false, message: 'Некорректный формат изображения (ожидается JPEG, PNG или WebP).' };
+    }
+    if (!hasUploadedPhoto) {
+      const existingPath = this.getPhotoPath(invoiceId);
+      if (existingPath) {
+        buffer = await fs.promises.readFile(existingPath).catch(() => undefined);
+      }
+      if (!buffer?.length && domain.invoice.photo_file_id && options?.downloadPhoto) {
+        buffer = await options.downloadPhoto(domain.invoice.photo_file_id).catch(() => undefined);
+      }
+    }
+    if (!buffer?.length) {
+      return { success: false, message: 'Фото накладной не найдено. Отправьте фото повторно.' };
+    }
+
+    this.reprocessing.add(invoiceId);
+    try {
+      const data = await this.recognizing(() => this.recognizer.recognize(buffer!, {
+        task: 'complex',
+        phase: 'escalation',
+        knownItemsWithUnits: this.repo.getKnownItemsWithUnits(60),
+        knownSuppliers: this.repo.getKnownSuppliers(30),
+        recognitionCorrections: this.repo.getRecognitionCorrections()
+      }));
+      if (normalizeIikoName(data.supplier) === 'бейни') {
+        data.supplier = 'Не указан';
+        data.ocr_uncertain_fields = [...new Set([...(data.ocr_uncertain_fields || []), 'supplier' as const])];
+      }
+      const recognitionSource = {
+        date: data.date,
+        supplier: data.supplier,
+        supplier_invoice_number: data.supplier_invoice_number,
+        warehouse: data.warehouse,
+        total_written: data.total_written,
+        ocr_uncertain_fields: data.ocr_uncertain_fields,
+        items: data.items.map(({ name, qty, price, unit, sum, warehouse, ocr_uncertain_fields }) =>
+          ({ name, qty, price, unit, sum, warehouse, ocr_uncertain_fields }))
+      };
+      if (domain.data.notes && !data.notes) {
+        data.notes = domain.data.notes;
+      }
+      await this.prefillCatalogMatches(data, true);
+      const normalized = normalizeInvoiceData(data);
+      const outcome = this.repo.commitReprocess(invoiceId, domain.data, normalized, {
+        expectedRawJson,
+        recognitionSource
+      });
+      if (!outcome.ok) {
+        const stale = outcome.reason === 'stale';
+        return {
+          success: false,
+          ...(stale ? { stale: true } : {}),
+          message: stale
+            ? 'Накладная изменилась во время перераспознавания. Откройте актуальную версию.'
+            : 'Не удалось сохранить результат перераспознавания.'
+        };
+      }
+
+      if (hasUploadedPhoto) {
+        try {
+          const localPhotoPath = path.resolve(this.photosDir, `${invoiceId}.jpg`);
+          const tmpPhotoPath = path.resolve(this.photosDir, `${invoiceId}.tmp.${Date.now()}.jpg`);
+          fs.writeFileSync(tmpPhotoPath, buffer!);
+          fs.renameSync(tmpPhotoPath, localPhotoPath);
+          this.repo.updateLocalPhotoPath(invoiceId, localPhotoPath);
+        } catch (err) {
+          console.warn('[Workflow] Не удалось сохранить повёрнутое фото:', err);
+        }
+      }
+
+      const comparison = this.repo.compareWithHistory(outcome.data, 'beyni', invoiceId);
+      const updated = this.repo.getInvoice(invoiceId);
+      return {
+        success: true,
+        message: 'Накладная распознана заново',
+        data: outcome.data,
+        comparison,
+        cardText: this.presenter.formatCard(invoiceId, outcome.data, comparison),
+        editableText: this.presenter.formatEditable(outcome.data),
+        hasPhoto: updated ? this.hasPhoto(updated) : true,
+        version: this.repo.getInvoiceVersion(invoiceId) || undefined
+      };
+    } finally {
+      this.reprocessing.delete(invoiceId);
+    }
+  }
+
+  mergeInvoices(
+    targetId: number,
+    sourceId: number,
+    expectedVersion?: string
+  ): EditInvoiceResult & { version?: string; stale?: boolean } {
+    if (targetId === sourceId) {
+      return { success: false, message: 'Выберите другую накладную для объединения.' };
+    }
+    if (this.isSyncInProgress(targetId) || this.isSyncInProgress(sourceId)
+      || this.reprocessing.has(targetId) || this.reprocessing.has(sourceId)) {
+      return { success: false, message: 'Одна из накладных сейчас обрабатывается.' };
+    }
+    const target = this.repo.getInvoice(targetId);
+    const source = this.repo.getInvoice(sourceId);
+    if (!target || !source) return { success: false, message: 'Накладная не найдена в базе.' };
+    if (target.invoice.status !== 'pending' || target.invoice.iiko_kitchen_document) {
+      return { success: false, message: `Накладная #${targetId} уже не черновик — объединение недоступно.` };
+    }
+    if (source.invoice.status !== 'pending' || source.invoice.iiko_kitchen_document) {
+      return { success: false, message: `Накладная #${sourceId} уже не черновик — объединение недоступно.` };
+    }
+    if (expectedVersion !== undefined && !isCurrentVersion(target.invoice.raw_json, expectedVersion)) {
+      return { success: false, stale: true, message: 'Накладная изменилась. Обновите редактор перед объединением.' };
+    }
+
+    const notesParts = [
+      target.data.notes?.trim(),
+      source.data.notes?.trim(),
+      `Объединено с #${sourceId}`
+    ].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx) as string[];
+
+    const targetItems = target.data.items.map(it => ({ ...it, warehouse: it.warehouse || target.data.warehouse }));
+    const sourceItems = source.data.items.map(it => ({ ...it, warehouse: it.warehouse || source.data.warehouse }));
+
+    const merged = normalizeInvoiceData({
+      ...target.data,
+      supplier: target.data.supplier && target.data.supplier !== 'Не указан' ? target.data.supplier : source.data.supplier,
+      date: target.data.date || source.data.date,
+      supplier_invoice_number: target.data.supplier_invoice_number || source.data.supplier_invoice_number,
+      items: [...targetItems, ...sourceItems],
+      total_written: target.data.total_written != null && source.data.total_written != null
+        ? roundMoney(target.data.total_written + source.data.total_written)
+        : null,
+      notes: notesParts.join('; ')
+    });
+
+    const outcome = this.repo.mergePendingInvoices(targetId, sourceId, merged, {
+      targetRawJson: target.invoice.raw_json ?? null,
+      sourceRawJson: source.invoice.raw_json ?? null
+    });
+    if (!outcome.ok) {
+      const stale = outcome.reason === 'stale';
+      return {
+        success: false,
+        ...(stale ? { stale: true } : {}),
+        message: stale ? 'Одна из накладных изменилась. Обновите список и попробуйте снова.' : 'Не удалось объединить накладные.'
+      };
+    }
+
+    const comparison = this.repo.compareWithHistory(outcome.data, 'beyni', targetId);
+    const updated = this.repo.getInvoice(targetId);
+    return {
+      success: true,
+      message: `Накладная #${sourceId} объединена с #${targetId} (+${source.data.items.length} поз.).`,
+      data: outcome.data,
+      comparison,
+      cardText: this.presenter.formatCard(targetId, outcome.data, comparison),
+      editableText: this.presenter.formatEditable(outcome.data),
+      hasPhoto: updated ? this.hasPhoto(updated) : false,
+      version: this.repo.getInvoiceVersion(targetId) || undefined
+    };
+  }
+
+  async checkSentInvoicesBatch(invoiceIds: number[]): Promise<Record<number, SentCheckResult>> {
+    const unique = [...new Set(invoiceIds.filter(id => Number.isInteger(id) && id > 0))].slice(0, 15);
+    const run = this.batchCheckChain.then(async () => {
+      const results: Record<number, SentCheckResult> = {};
+      for (const id of unique) {
+        const checked = await this.iikoSync.exclusive(id, () => this.sentInvoices.check(id));
+        results[id] = checked ?? {
+          success: false,
+          message: 'Накладная сейчас отправляется в iiko.',
+          documents: [],
+          canEdit: false
+        };
+      }
+      return results;
+    });
+    this.batchCheckChain = run.catch(() => undefined);
+    return run;
+  }
+
+  async refreshIikoReferences() {
+    const refs = await this.editorReferences(80, { forceRefresh: true, waitForRefresh: true });
+    if (refs.catalogProducts.length > 0 && !refs.refreshFailed) {
+      try {
+        this.repo.iikoReferences.save('catalog_types_v2', 'goods_prepared_service');
+      } catch {}
+    }
+    return refs;
+  }
+
+  hasCatalogTypesV2(): boolean {
+    return this.repo.iikoReferences.get<string>('catalog_types_v2')?.data === 'goods_prepared_service';
+  }
+
+  markCatalogTypesV2(): void {
+    try {
+      this.repo.iikoReferences.save('catalog_types_v2', 'goods_prepared_service');
+    } catch {}
+  }
+
   getRecentInvoicesWithData(limit = 10) {
-    return this.repo.getRecentInvoicesWithData(limit);
+    return this.repo.getRecentInvoicesWithData(limit).map(inv => ({
+      ...inv,
+      ...(this.sendQueue.has(inv.id) ? { queued: true as const } : {})
+    }));
   }
 
   // --- iiko ------------------------------------------------------------------
@@ -824,6 +1068,7 @@ export class InvoiceWorkflow {
     if (domain.invoice.iiko_kitchen_document) {
       return { success: false, error: 'Черновик кухни уже создан в iiko. Продолжите отправку хозсклада из карточки.' };
     }
+    this.repo.queuedSends.remove(invoiceId);
     return { success: this.repo.updateInvoiceStatus(invoiceId, 'rejected') };
   }
 
@@ -893,6 +1138,13 @@ export class InvoiceWorkflow {
   getInvoiceVersion(invoiceId: number): string | null {
     return this.repo.getInvoiceVersion(invoiceId);
   }
+}
+
+function isValidImageBuffer(buffer: Buffer): boolean {
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return true; // JPEG
+  if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return true; // PNG
+  if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return true; // WebP
+  return false;
 }
 
 function defaultIikoTransport(): IikoTransport {

@@ -459,9 +459,15 @@ test('Telegram opens Mini App in private chat and uses chat editing in the group
         entities: [{ type: 'bot_command', offset: 0, length: 4 }] }
     });
   }
-  const [direct, group] = calls.filter(call => call.method === 'sendMessage');
+  const sentMessages = calls.filter(call => call.method === 'sendMessage');
+  const direct = sentMessages[0];
+  const groupDm = sentMessages[1];
+  const group = sentMessages[2];
   assert.equal(direct.payload.reply_markup.inline_keyboard[0][0].web_app.url, 'https://webapp.test');
-  assert.match(group.payload.text, /личном чате/i);
+  assert.equal(groupDm.payload.chat_id, user.id);
+  assert.equal(groupDm.payload.reply_markup.inline_keyboard[0][0].web_app.url, 'https://webapp.test');
+  assert.equal(group.payload.chat_id, groupChat.id);
+  assert.match(group.payload.text, /личный чат/i);
   assert.equal(group.payload.reply_markup, undefined);
 
   workflow.updateInvoiceTelegramMessage(invoiceId, groupChat.id, 50);
@@ -830,4 +836,42 @@ test('Telegram replay of a permanently failed attachment does not restart its jo
   await bot.handleUpdate({ update_id: 2, message });
   await bot.resumePendingInvoices();
   assert.equal(downloads, 1);
+});
+
+test('Telegram /refresh command refreshes iiko references and reports goods, prepared, and services', async () => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({
+    suppliers: ['ООО Ферма', 'ИП Доставка'],
+    products: [
+      { id: 'g1', name: '|Т| Томаты', type: 'GOODS', unit: 'кг' },
+      { id: 'p1', name: '|ПФ| Соус томатный', type: 'PREPARED', unit: 'кг' },
+      { id: 's1', name: 'Транспортный расход', type: 'SERVICE' }
+    ]
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const bot = createBot(workflow);
+  bot.botInfo = botInfo;
+  const from = { ...user, id: config.telegram.allowedUserIds[0] ?? user.id };
+  const chat = { ...privateChat, id: from.id };
+  const edits: string[] = [];
+  bot.api.config.use(async (_prev, method, payload: Record<string, any>) => {
+    if (method === 'editMessageText') edits.push(String(payload.text || ''));
+    return { ok: true, result: { message_id: 77 } } as any;
+  });
+
+  await bot.handleUpdate({
+    update_id: 10,
+    message: {
+      message_id: 10, date: 0, from, chat, text: '/refresh',
+      entities: [{ type: 'bot_command', offset: 0, length: 8 }]
+    }
+  });
+
+  assert.equal(edits.length, 1);
+  assert.match(edits[0], /Поставщиков: <b>2<\/b>/);
+  assert.match(edits[0], /Товары: 1/);
+  assert.match(edits[0], /Заготовки: 1/);
+  assert.match(edits[0], /Услуги: 1/);
+  db.close();
 });

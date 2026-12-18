@@ -209,6 +209,9 @@ export function formatInvoiceMessage(
       + (data.supplier_invoice_number ? ` · № поставщика <code>${escapeHtml(data.supplier_invoice_number)}</code>` : ''),
     mixed ? '🍽 Склад Кухня + 🏠 Хоз склад (два черновика)' : household ? '🏠 Хоз склад' : '🍽 Склад Кухня'
   ];
+  if (data.notes?.trim()) {
+    head.push(`💬 ${escapeHtml(data.notes.trim())}`);
+  }
 
   const checks = sent ? [] : cardChecks(data, comparison, products, total);
   if (checks.length) {

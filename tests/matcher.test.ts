@@ -249,7 +249,7 @@ test('IikoClient findEntityByName eliminates stop-word false positive matching',
   assert.equal(client.findEntityByName(similar, 'Иванов Алексей')?.id, '3');
 });
 
-test('IikoClient getProducts keeps only GOODS and enriches unitName via product/ids', async t => {
+test('IikoClient getProducts keeps GOODS, PREPARED and SERVICE and enriches unitName via product/ids', async t => {
   const { IikoClient } = await import('../src/iiko/client.js');
   const client = new IikoClient({ url: 'http://iiko.test', login: 'bot', password: 'secret' });
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -266,7 +266,7 @@ test('IikoClient getProducts keeps only GOODS and enriches unitName via product/
       return Response.json([
         { id: 'prep-cuc', name: '|ПФ| Огурец', type: 'PREPARED', isDeleted: false },
         { id: 'dish-potato', name: 'Картрофель бейби', type: 'DISH', isDeleted: false },
-        { id: 'svc-1', name: 'Доставка', type: 'SERVICE', isDeleted: false },
+        { id: 'svc-1', name: 'Транспортный расход', type: 'SERVICE', isDeleted: false },
         { id: 'mod-1', name: 'Соус к блюду', type: 'MODIFIER', isDeleted: false },
         { id: 'goods-cuc', name: '|Т| Огурец ', type: 'GOODS', isDeleted: false },
         { id: 'goods-oil', name: '|Т| Масло фритюрное', type: 'GOODS', isDeleted: false },
@@ -275,6 +275,8 @@ test('IikoClient getProducts keeps only GOODS and enriches unitName via product/
     }
     if (url.pathname === '/api/documents/product/ids') {
       return Response.json([
+        { id: 'prep-cuc', unitName: 'кг' },
+        { id: 'svc-1', unitName: '' },
         { id: 'goods-cuc', unitName: 'кг', containers: [
           { id: 'kg', name: 'кг', isMainUnit: true, count: 1 },
           { id: 'box', name: 'Ящик ', count: 2.5, deleted: false },
@@ -288,13 +290,17 @@ test('IikoClient getProducts keeps only GOODS and enriches unitName via product/
   });
 
   const products = await client.getProducts();
-  assert.deepEqual(products.map(p => ({ id: p.id, unit: p.unit })), [
-    { id: 'goods-cuc', unit: 'кг' },
-    { id: 'goods-oil', unit: 'л' }
+  assert.deepEqual(products.map(p => ({ id: p.id, type: p.type, unit: p.unit })), [
+    { id: 'prep-cuc', type: 'PREPARED', unit: 'кг' },
+    { id: 'svc-1', type: 'SERVICE', unit: undefined },
+    { id: 'goods-cuc', type: 'GOODS', unit: 'кг' },
+    { id: 'goods-oil', type: 'GOODS', unit: 'л' }
   ]);
+  assert.equal(client.wasLastProductsEnrichmentIncomplete(), false);
   const idsCall = calls.find(c => c.path === '/api/documents/product/ids');
-  assert.deepEqual(products[0].containers, [{ id: 'box', name: 'Ящик', count: 2.5 }]);
-  assert.deepEqual(idsCall?.body, ['goods-cuc', 'goods-oil']);
+  const cuc = products.find(p => p.id === 'goods-cuc');
+  assert.deepEqual(cuc?.containers, [{ id: 'box', name: 'Ящик', count: 2.5 }]);
+  assert.deepEqual(idsCall?.body, ['prep-cuc', 'svc-1', 'goods-cuc', 'goods-oil']);
 });
 
 test('ProductCatalogMatcher prevents PREPARED shadowing GOODS on explicit selection and normalization', () => {
