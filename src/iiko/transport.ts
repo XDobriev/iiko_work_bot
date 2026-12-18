@@ -92,6 +92,7 @@ export interface IikoTransport {
 
 export interface InMemoryIikoTransportOptions {
   products?: CatalogProduct[];
+  suppliers?: Array<string | { id?: string; name: string }>;
   /** Demo mode: running without iiko credentials, drafts are only recorded locally. */
   demo?: boolean;
   /** Return a message or a failure to make that draft fail (e.g. to simulate a household failure). */
@@ -116,6 +117,12 @@ export class InMemoryIikoTransport implements IikoTransport {
 
   async getProducts(): Promise<CatalogProduct[]> {
     return this.products;
+  }
+
+  async getSuppliers(): Promise<Array<{ id?: string; name: string }>> {
+    return (this.options.suppliers || []).map((s, idx) =>
+      typeof s === 'string' ? { id: `sup-${idx + 1}`, name: s } : s
+    );
   }
 
   setProducts(products: CatalogProduct[]): void {

@@ -891,6 +891,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       '/history — последние накладные\n' +
       '/today — сводка за сегодня\n' +
       '/stats — что чаще всего приходится править\n' +
+      '/refresh — обновить справочники iiko\n' +
       '/export — выгрузка в CSV для Excel\n' +
       '/app — Mini App, сенсорный редактор\n' +
       '/new — начать новую накладную',
@@ -919,7 +920,21 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       return;
     }
     if (ctx.chat.type !== 'private') {
-      await ctx.reply('Откройте /app в личном чате с ботом. Здесь можно править накладную текстом или голосом.');
+      const dmUrl = privateWebAppUrl(ctx.from?.id);
+      if (ctx.from?.id && dmUrl && dmUrl.startsWith('https://')) {
+        try {
+          const kb = new InlineKeyboard().webApp('📱 Открыть кабинет накладных', dmUrl);
+          await ctx.api.sendMessage(ctx.from.id, '📱 <b>Личный кабинет накладных «Бейни»</b>', {
+            parse_mode: 'HTML',
+            reply_markup: kb
+          });
+          await ctx.reply('📱 Кнопка Mini App отправлена вам в личный чат с ботом.');
+          return;
+        } catch (err) {
+          if (!(err instanceof GrammyError) || ![400, 403].includes(err.error_code)) throw err;
+        }
+      }
+      await ctx.reply('Откройте /app в личном чате с ботом (предварительно нажмите «Запустить»). Здесь можно править накладную текстом или голосом.');
       return;
     }
     const webappUrl = privateWebAppUrl(ctx.chat.id);
@@ -955,6 +970,37 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         `<i>Для проверки прямо сейчас в браузере на этом ПК: <a href="http://localhost:${localPort}/webapp">http://localhost:${localPort}/webapp</a></i>`,
         { parse_mode: 'HTML' }
       );
+    }
+  });
+
+  // /refresh command: force refresh iiko references (suppliers, goods, prepared, services)
+  bot.command('refresh', async (ctx) => {
+    const statusMsg = await ctx.reply('🔄 <i>Обновляю справочники iiko (поставщики, товары, заготовки, услуги)...</i>', {
+      parse_mode: 'HTML'
+    });
+    try {
+      const refs = await workflow.refreshIikoReferences();
+      const goods = refs.catalogProducts.filter(p => !p.type || p.type === 'GOODS').length;
+      const prepared = refs.catalogProducts.filter(p => p.type === 'PREPARED').length;
+      const services = refs.catalogProducts.filter(p => p.type === 'SERVICE').length;
+      const withTare = refs.catalogProducts.filter(p => p.containers?.length).length;
+      const issueLine = refs.refreshIssue ? `\n⚠️ <i>${escapeHtml(refs.refreshIssue)}</i>` : '';
+      const text =
+        `${refs.refreshFailed ? '⚠️' : '✅'} <b>Справочники iiko обновлены</b>\n\n` +
+        `• Поставщиков: <b>${refs.suppliers.length}</b>\n` +
+        `• Номенклатура всего: <b>${refs.catalogProducts.length}</b>\n` +
+        `  — Товары: ${goods}\n` +
+        `  — Заготовки: ${prepared}\n` +
+        `  — Услуги: ${services}\n` +
+        `• Позиций с тарой: ${withTare}${issueLine}`;
+      await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, text, { parse_mode: 'HTML' }).catch(async () => {
+        await ctx.reply(text, { parse_mode: 'HTML' });
+      });
+    } catch (err: any) {
+      const text = `❌ Не удалось обновить справочники iiko: ${escapeHtml(err?.message || String(err))}`;
+      await ctx.api.editMessageText(ctx.chat.id, statusMsg.message_id, text, { parse_mode: 'HTML' }).catch(async () => {
+        await ctx.reply(text, { parse_mode: 'HTML' });
+      });
     }
   });
 

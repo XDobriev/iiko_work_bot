@@ -200,6 +200,27 @@ export async function updateTelegramInvoiceCard(
   }
 }
 
+/** Tells the chat that an invoice was rejected or merged from the Mini App. */
+export async function showMiniAppInvoiceRejected(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, invoiceId: number
+): Promise<void> {
+  const card = workflow.getInvoiceCard(invoiceId);
+  if (!card) return;
+  const { telegram_chat_id: chatId, card_message_id: messageId } = card.domain.invoice;
+  if (!chatId) return;
+  const text = `${clampTelegramHtml(card.cardText, 3500)}\n\n❌ <b>Накладная отклонена.</b>`;
+  const reply_markup = createRejectedKeyboard(invoiceId, card.hasPhoto);
+  if (messageId) {
+    try {
+      await bot.api.editMessageText(chatId, messageId, text, { parse_mode: 'HTML', reply_markup });
+      return;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('message is not modified')) return;
+    }
+  }
+  await bot.api.sendMessage(chatId, `❌ <b>Накладная #${invoiceId} отклонена.</b>`, { parse_mode: 'HTML', reply_markup }).catch(() => {});
+}
+
 /** Tells the chat that drafts of a sent invoice were rewritten from the Mini App. */
 export async function showSentUpdate(
   bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, invoiceId: number, result: SentUpdateResult

@@ -707,6 +707,7 @@ export class InvoicesRepository {
     status: InvoiceStatus;
     warehouse: WarehouseType;
     itemsCount: number;
+    unmatchedCount: number;
     hasPhoto: boolean;
     createdAt: string;
     document?: string;
@@ -724,7 +725,11 @@ export class InvoicesRepository {
         i.iiko_kitchen_document as kitchenDocument,
         (i.photo_file_id IS NOT NULL OR i.local_photo_path IS NOT NULL) as hasPhoto,
         i.created_at as createdAt,
-        (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) as itemsCount
+        (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) as itemsCount,
+        (SELECT COUNT(*) FROM invoice_items ii
+          WHERE ii.invoice_id = i.id
+            AND (ii.iiko_product_id IS NULL OR ii.iiko_product_id = '' OR ii.iiko_product_id LIKE 'known-%' OR ii.iiko_product_id LIKE 'map-%')
+        ) as unmatchedCount
       FROM invoices i
       ORDER BY i.id DESC
       LIMIT ?
@@ -740,6 +745,7 @@ export class InvoicesRepository {
       hasPhoto: number;
       createdAt: string;
       itemsCount: number;
+      unmatchedCount: number;
     }>;
     return rows.map(({ document, kitchenDocument, hasPhoto, ...row }) => ({
       ...row,
@@ -1057,6 +1063,48 @@ export class InvoicesRepository {
   getAllProductMappings(): ProductMappingRecord[] {
     const stmt = this.db.prepare('SELECT * FROM product_mappings ORDER BY updated_at DESC');
     return stmt.all() as unknown as ProductMappingRecord[];
+  }
+
+  getAllSupplierRules(): SupplierItemRule[] {
+    const rows = this.db.prepare(`
+      SELECT supplier, item, source_unit AS sourceUnit, product_id AS productId,
+             units_per_package AS unitsPerPackage, target_unit AS targetUnit
+      FROM supplier_item_rules
+      ORDER BY supplier ASC, item ASC
+    `).all() as Array<{
+      supplier: string;
+      item: string;
+      sourceUnit: string;
+      productId: string;
+      unitsPerPackage: number | null;
+      targetUnit: SupplierItemRule['targetUnit'] | null;
+    }>;
+    return rows.map(r => ({
+      supplier: r.supplier,
+      item: r.item,
+      sourceUnit: r.sourceUnit,
+      productId: r.productId,
+      ...(r.unitsPerPackage != null ? { unitsPerPackage: r.unitsPerPackage } : {}),
+      ...(r.targetUnit ? { targetUnit: r.targetUnit } : {})
+    }));
+  }
+
+  deleteSupplierRule(key: SupplierItemKey, packageOnly = false): boolean {
+    const params = [normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)];
+    const res = packageOnly
+      ? this.db.prepare('UPDATE supplier_item_rules SET units_per_package = NULL, target_unit = NULL WHERE supplier = ? AND item = ? AND source_unit = ?').run(...params)
+      : this.db.prepare('DELETE FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?').run(...params);
+    if (res.changes > 0) {
+      const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
+      this.db.prepare(`
+        INSERT INTO supplier_learning_resets (supplier, item, source_unit, product_through, package_through)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
+          product_through = MAX(product_through, excluded.product_through),
+          package_through = MAX(package_through, excluded.package_through)
+      `).run(...params, packageOnly ? 0 : id, id);
+    }
+    return res.changes > 0;
   }
 
   findSupplierRule(key: SupplierItemKey): SupplierItemRule | undefined {
