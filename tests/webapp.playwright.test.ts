@@ -1082,3 +1082,62 @@ test('Playwright: Mini App on a phone has readable text, 44px review targets, no
     assert.equal(display, 'block', `${selector} flows as one text block, not as flex columns`);
   }
 });
+
+test('Playwright: Mini App opens Personal Cabinet without invoiceId, rotates photo, and uses scrollable custom autocomplete', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({
+    demo: true,
+    suppliers: ['ООО Ферма', 'ИП Доставка'],
+    products: [
+      { id: 'svc-1', name: 'Транспортный расход', type: 'SERVICE' },
+      { id: 'hoz-1', name: 'Хознужды', type: 'GOODS', unit: 'шт' }
+    ]
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const first = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 500,
+    items: [{ name: 'Губки', qty: 1, price: 500, sum: 500, unit: 'шт', warehouse: 'household' }]
+  }, { photoFileId: 'photo-1' }).invoiceId;
+  const second = repo.saveInvoice({
+    date: '17.11.2026', supplier: 'ИП Доставка', warehouse: 'kitchen', total_written: 1200,
+    items: [{ name: 'Доставка груза', qty: 1, price: 1200, sum: 1200, unit: 'шт', warehouse: 'kitchen' }]
+  }).invoiceId;
+
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    )
+  });
+
+  // Without invoiceId: opens Personal Cabinet listing both invoices
+  await page.goto(`${webAppOrigin}/`);
+  await page.locator('#cabinet-view:not([hidden])').waitFor({ timeout: 5000 });
+  await page.locator(`.cabinet-card[data-invoice-id="${first}"]`).waitFor({ timeout: 5000 });
+  await page.locator(`.cabinet-card[data-invoice-id="${second}"]`).waitFor({ timeout: 5000 });
+
+  // Open first invoice from cabinet -> photo loads and can be rotated
+  await page.locator(`.cabinet-card[data-invoice-id="${first}"]`).click();
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  await page.locator('#photo-rotate-right').click();
+  const transform90 = await page.locator('#invoice-photo').evaluate(el => (el as HTMLElement).style.transform);
+  assert.match(transform90, /rotate\(90deg\)/);
+
+  // Custom autocomplete for mapping shows SERVICE item and selects Хознужды with comment hint
+  await page.locator('.btn-toggle-mapping').first().click();
+  const mapInput = page.locator('#mapping-editor-0 .mapping-input');
+  await mapInput.click();
+  await page.locator('#mapping-autocomplete-0:not([hidden])').waitFor({ timeout: 5000 });
+  assert.match(await page.locator('#mapping-autocomplete-0').innerText(), /Транспортный расход/);
+  await mapInput.fill('Хознужды');
+  await page.locator('#mapping-autocomplete-0 .autocomplete-item').first().click();
+  assert.match(await page.locator('#hoz-hint-0').innerText(), /Губки.*комментарий/);
+
+  // Back to cabinet works
+  await page.locator('#btn-open-cabinet').click();
+  await page.locator('#cabinet-view:not([hidden])').waitFor({ timeout: 5000 });
+});

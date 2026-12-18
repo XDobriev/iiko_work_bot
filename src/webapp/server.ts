@@ -386,7 +386,13 @@ export function createWebAppRequestHandler(
 
     // 4. GET /api/invoices/recent
     if (pathname === '/api/invoices/recent' && req.method === 'GET') {
-      sendJson(res, 200, { success: true, invoices: workflow.getRecentInvoicesWithData(20) });
+      const requestedLimit = parseInt(parsedUrl.searchParams.get('limit') || '', 10);
+      const limit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.min(500, requestedLimit) : 100;
+      sendJson(res, 200, {
+        success: true,
+        invoices: workflow.getRecentInvoicesWithData(limit),
+        recognitionQueueCount: workflow.telegramInputs.pending().length
+      });
       return;
     }
 

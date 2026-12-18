@@ -186,6 +186,10 @@ test('WebApp Server: end-to-end API, static serving, and CORS', async () => {
   assert.ok(htmlText.includes('Редактор накладной'), 'HTML should contain editor title');
   assert.ok(htmlText.includes('disableVerticalSwipes'), 'HTML should configure disableVerticalSwipes');
   assert.ok(htmlText.includes('iiko-matcher-box'), 'HTML should contain iiko matcher UI box');
+  assert.ok(htmlText.includes('id="cabinet-view"'), 'HTML should include personal cabinet view');
+  assert.ok(htmlText.includes('id="photo-rotate-left"') && htmlText.includes('id="photo-rotate-right"'), 'HTML should include photo rotate buttons');
+  assert.ok(htmlText.includes('autocomplete-list'), 'HTML should include custom scrollable autocomplete list');
+  assert.equal(/<input[^>]*\blist=/i.test(htmlText), false, 'HTML inputs must not use native datalist attribute (breaks Android WebView)');
 
   // 4. GET /api/invoice/latest
   const latestRes = await request(`/api/invoice/latest`);
@@ -195,11 +199,19 @@ test('WebApp Server: end-to-end API, static serving, and CORS', async () => {
   assert.equal(latestJson.invoiceId, invoiceId);
 
   // 5. GET /api/invoices/recent
-  const recentRes = await request(`/api/invoices/recent`);
+  const recentRes = await request(`/api/invoices/recent?limit=50`);
   assert.equal(recentRes.status, 200);
-  const recentJson = await recentRes.json() as { success: boolean; invoices: Array<{ id: number }> };
+  const recentJson = await recentRes.json() as {
+    success: boolean;
+    recognitionQueueCount: number;
+    invoices: Array<{ id: number; itemsCount: number; hasPhoto: boolean }>;
+  };
   assert.equal(recentJson.success, true);
-  assert.ok(recentJson.invoices.some(inv => inv.id === invoiceId));
+  assert.equal(typeof recentJson.recognitionQueueCount, 'number');
+  const foundRecent = recentJson.invoices.find(inv => inv.id === invoiceId);
+  assert.ok(foundRecent);
+  assert.equal(foundRecent.itemsCount, 2);
+  assert.equal(foundRecent.hasPhoto, false);
 
   // 6. GET /api/invoice/:id
   const invRes = await request(`/api/invoice/${invoiceId}`);

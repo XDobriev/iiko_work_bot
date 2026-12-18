@@ -751,7 +751,10 @@ export class InvoiceWorkflow {
   }
 
   getRecentInvoicesWithData(limit = 10) {
-    return this.repo.getRecentInvoicesWithData(limit);
+    return this.repo.getRecentInvoicesWithData(limit).map(inv => ({
+      ...inv,
+      ...(this.sendQueue.has(inv.id) ? { queued: true as const } : {})
+    }));
   }
 
   // --- iiko ------------------------------------------------------------------

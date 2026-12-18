@@ -79,6 +79,12 @@
       background: #0c0c0e;
     }
 
+    .photo-stage {
+      position: relative;
+      width: 100%;
+      margin: 0 auto;
+    }
+
     .photo-viewport img {
       display: block;
       width: 100%;
@@ -89,6 +95,7 @@
 
     .photo-toolbar {
       display: flex;
+      flex-wrap: wrap;
       gap: 6px;
       justify-content: flex-end;
       padding: 6px 10px;
@@ -842,17 +849,313 @@
     datalist {
       display: none;
     }
+
+    /* Custom scrollable autocomplete (replaces broken Android WebView datalist) */
+    .combobox-wrap {
+      position: relative;
+      width: 100%;
+    }
+
+    .autocomplete-list {
+      position: absolute;
+      top: calc(100% + 4px);
+      left: 0;
+      right: 0;
+      z-index: 80;
+      max-height: 220px;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain;
+      background: var(--elevated-bg);
+      border: 1px solid rgba(212, 163, 115, 0.35);
+      border-radius: 10px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+    }
+
+    .autocomplete-list[hidden] {
+      display: none;
+    }
+
+    .autocomplete-item {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: none;
+      border-bottom: 1px solid var(--border-color);
+      color: var(--text-color);
+      padding: 10px 12px;
+      font: inherit;
+      font-size: 13px;
+      line-height: 1.3;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      min-height: 40px;
+    }
+
+    .autocomplete-item:last-child {
+      border-bottom: none;
+    }
+
+    .autocomplete-item:active, .autocomplete-item:hover {
+      background: rgba(212, 163, 115, 0.14);
+    }
+
+    .autocomplete-meta {
+      font-size: 11px;
+      color: var(--hint-color);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .autocomplete-empty {
+      padding: 10px 12px;
+      font-size: 12px;
+      color: var(--hint-color);
+    }
+
+    .hoz-comment-hint {
+      font-size: 11px;
+      color: var(--accent-house);
+      line-height: 1.3;
+    }
+
+    /* Personal Cabinet (All Invoices) */
+    .btn-back-cabinet {
+      background: var(--chip-bg);
+      border: 1px solid var(--border-color);
+      color: var(--text-color);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn-back-cabinet:active {
+      background: rgba(212, 163, 115, 0.16);
+      border-color: rgba(212, 163, 115, 0.4);
+    }
+
+    .cabinet-view {
+      max-width: 680px;
+      margin: 0 auto;
+    }
+
+    .cabinet-view[hidden], .container[hidden] {
+      display: none !important;
+    }
+
+    .cabinet-header {
+      background: var(--secondary-bg);
+      border: 1px solid var(--border-color);
+      border-radius: var(--card-radius);
+      padding: 14px 16px;
+      margin-bottom: 12px;
+    }
+
+    .cabinet-title-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .cabinet-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: #ffffff;
+    }
+
+    .cabinet-queue-banner {
+      background: rgba(251, 191, 36, 0.12);
+      border: 1px solid rgba(251, 191, 36, 0.3);
+      color: var(--accent-house);
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+
+    .cabinet-tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      margin-bottom: 10px;
+    }
+
+    .cabinet-tab {
+      background: #121215;
+      border: 1px solid var(--border-color);
+      color: var(--hint-color);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .cabinet-tab.active {
+      background: rgba(212, 163, 115, 0.16);
+      border-color: rgba(212, 163, 115, 0.45);
+      color: var(--btn-color);
+    }
+
+    .cabinet-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .cabinet-card {
+      width: 100%;
+      text-align: left;
+      background: var(--secondary-bg);
+      border: 1px solid var(--border-color);
+      border-radius: var(--card-radius);
+      padding: 12px 14px;
+      color: var(--text-color);
+      font: inherit;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .cabinet-card:active, .cabinet-card:hover {
+      border-color: rgba(212, 163, 115, 0.45);
+      background: var(--elevated-bg);
+    }
+
+    .cabinet-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .cabinet-card-id {
+      font-family: var(--mono-font);
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--btn-color);
+    }
+
+    .cabinet-card-supplier {
+      font-size: 15px;
+      font-weight: 600;
+      color: #ffffff;
+      overflow-wrap: anywhere;
+    }
+
+    .cabinet-card-meta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--hint-color);
+    }
+
+    .cabinet-card-total {
+      font-family: var(--mono-font);
+      font-weight: 700;
+      font-size: 14px;
+      color: var(--text-color);
+    }
+
+    .cabinet-status {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+
+    .cabinet-status.pending {
+      background: rgba(212, 163, 115, 0.14);
+      color: var(--btn-color);
+      border-color: rgba(212, 163, 115, 0.3);
+    }
+
+    .cabinet-status.synced {
+      background: rgba(52, 211, 153, 0.12);
+      color: var(--success-color);
+      border-color: rgba(52, 211, 153, 0.3);
+    }
+
+    .cabinet-status.warning {
+      background: rgba(251, 191, 36, 0.12);
+      color: var(--warning-color);
+      border-color: rgba(251, 191, 36, 0.3);
+    }
+
+    .cabinet-status.rejected {
+      background: rgba(248, 113, 113, 0.12);
+      color: var(--danger-color);
+      border-color: rgba(248, 113, 113, 0.3);
+    }
+
+    .cabinet-empty {
+      text-align: center;
+      color: var(--hint-color);
+      font-size: 13px;
+      padding: 28px 16px;
+      background: var(--secondary-bg);
+      border: 1px dashed var(--border-color);
+      border-radius: var(--card-radius);
+    }
   </style>
 </head>
 <body>
-  <div class="container">
+  <section class="cabinet-view" id="cabinet-view" hidden aria-label="Личный кабинет накладных">
+    <div class="cabinet-header">
+      <div class="brand-bar">
+        <span class="brand-title">БЕЙНИ • ЛИЧНЫЙ КАБИНЕТ</span>
+        <button type="button" class="btn-back-cabinet" id="cabinet-refresh-btn" onclick="refreshRecentInvoices(true)" aria-label="Обновить список">↻ Обновить</button>
+      </div>
+      <div class="cabinet-title-row">
+        <h1 class="cabinet-title">Накладные (<span id="cabinet-count">0</span>)</h1>
+      </div>
+      <div class="cabinet-queue-banner" id="cabinet-queue-banner" hidden role="status"></div>
+      <div class="cabinet-tabs" id="cabinet-tabs" role="tablist">
+        <button type="button" class="cabinet-tab active" data-filter="all" onclick="setCabinetFilter('all')">Все</button>
+        <button type="button" class="cabinet-tab" data-filter="work" onclick="setCabinetFilter('work')">В работе</button>
+        <button type="button" class="cabinet-tab" data-filter="synced" onclick="setCabinetFilter('synced')">Отправленные</button>
+        <button type="button" class="cabinet-tab" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
+      </div>
+      <input type="search" id="cabinet-search" placeholder="Поиск по поставщику, № или дате…" autocomplete="off" oninput="onCabinetSearch(this.value)">
+    </div>
+    <div class="cabinet-list" id="cabinet-list">
+      <div class="cabinet-empty">Загружаем накладные…</div>
+    </div>
+  </section>
+
+  <div class="container" id="editor-view">
     <details class="photo-review" id="photo-review" open hidden>
       <summary>Фото накладной</summary>
       <p id="photo-status" role="status"></p>
       <div class="photo-viewport" id="photo-viewport" hidden tabindex="0" role="region" aria-label="Область просмотра фото">
-        <img id="invoice-photo" alt="Оригинал накладной" hidden>
+        <div class="photo-stage" id="photo-stage">
+          <img id="invoice-photo" alt="Оригинал накладной" hidden>
+        </div>
       </div>
       <div class="photo-toolbar" id="photo-toolbar" hidden>
+        <button type="button" id="photo-rotate-left" aria-label="Повернуть влево" title="Повернуть влево на 90°" onclick="rotatePhoto(-90)">⟲</button>
+        <button type="button" id="photo-rotate-right" aria-label="Повернуть вправо" title="Повернуть вправо на 90°" onclick="rotatePhoto(90)">⟳</button>
         <button type="button" id="photo-zoom-out" aria-label="Уменьшить фото" onclick="zoomPhoto(photoZoom - 25)">−</button>
         <button type="button" aria-label="Фото по ширине" onclick="zoomPhoto(100)">По ширине</button>
         <button type="button" id="photo-zoom-in" aria-label="Увеличить фото" onclick="zoomPhoto(photoZoom + 25)">+</button>
@@ -863,6 +1166,7 @@
     <div class="header-card">
       <div class="brand-bar">
         <span class="brand-title">БЕЙНИ • РЕСТОРАННАЯ ВЕДОМОСТЬ</span>
+        <button type="button" class="btn-back-cabinet" id="btn-open-cabinet" onclick="openCabinet()">← Все накладные</button>
       </div>
       <div class="header-top">
         <div class="invoice-title-wrap">
@@ -891,7 +1195,10 @@
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
           <label class="form-label" for="supplier-input">Поставщик</label>
-          <input type="text" id="supplier-input" list="suppliers-list" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" oninput="markDirty(); renderSupplierStatus()" onchange="offerGloveRule()">
+          <div class="combobox-wrap">
+            <input type="text" id="supplier-input" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" onfocus="openSupplierAutocomplete()" oninput="markDirty(); renderSupplierStatus(); openSupplierAutocomplete()" onchange="offerGloveRule()">
+            <div class="autocomplete-list" id="supplier-autocomplete" role="listbox" hidden></div>
+          </div>
           <datalist id="suppliers-list"></datalist>
           <p class="reference-status" id="supplier-status" aria-live="polite"></p>
         </div>
@@ -995,17 +1302,11 @@
         if (tg.BackButton) {
           tg.BackButton.show();
           tg.BackButton.onClick(() => {
-            if (isDirty) {
-              if (typeof tg.showConfirm === 'function') {
-                tg.showConfirm('Есть несохраненные изменения. Закрыть редактор?', (confirmed) => {
-                  if (confirmed) tg.close();
-                });
-              } else if (confirm('Есть несохраненные изменения. Закрыть редактор?')) {
-                tg.close();
-              }
-            } else {
-              tg.close();
+            if (currentView === 'editor') {
+              openCabinet();
+              return;
             }
+            tg.close();
           });
         }
       } catch (e) {}
@@ -1074,7 +1375,92 @@
     let photoRequest;
     let photoUrl;
     let photoZoom = 100;
+    let photoRotation = 0;
+    const photoRotations = new Map();
     let recentSignature;
+    let currentView = 'editor';
+    let cabinetInvoices = [];
+    let cabinetFilter = 'all';
+    let cabinetSearch = '';
+    let recognitionQueueCount = 0;
+
+    function isHouseholdNeedsName(str) {
+      const norm = normalizeName(str);
+      return /(?:^|\s)хоз\s*нужд\w*|(?:^|\s)хозяйств\w*\s+нужд\w*/i.test(norm);
+    }
+
+    function productTypeLabel(type) {
+      if (type === 'SERVICE') return 'Услуга';
+      if (type === 'PREPARED') return 'Заготовка';
+      return '';
+    }
+
+    function filterAutocomplete(items, query, getLabel, limit = 40) {
+      const normQuery = normalizeName(query);
+      if (!normQuery) return items.slice(0, Math.min(limit, 30));
+      const tokens = normQuery.split(' ').filter(Boolean);
+      const matches = [];
+      for (const item of items) {
+        const label = getLabel(item);
+        const norm = normalizeName(label);
+        if (!tokens.every(t => norm.includes(t))) continue;
+        const starts = norm.startsWith(normQuery) ? 0 : norm.includes(normQuery) ? 1 : 2;
+        matches.push({ item, starts, len: norm.length });
+      }
+      matches.sort((a, b) => a.starts - b.starts || a.len - b.len);
+      return matches.slice(0, limit).map(m => m.item);
+    }
+
+    function closeAllAutocompletes() {
+      document.querySelectorAll('.autocomplete-list').forEach(el => { el.hidden = true; });
+    }
+
+    function openSupplierAutocomplete() {
+      const input = document.getElementById('supplier-input');
+      const list = document.getElementById('supplier-autocomplete');
+      if (!input || !list || input.disabled || !supplierNames.length) {
+        if (list) list.hidden = true;
+        return;
+      }
+      closeAllAutocompletes();
+      const matches = filterAutocomplete(supplierNames, input.value, name => name, 40);
+      if (!matches.length) {
+        list.innerHTML = '<div class="autocomplete-empty">Поставщик не найден в справочнике iiko</div>';
+      } else {
+        list.innerHTML = matches.map(name => `
+          <button type="button" class="autocomplete-item" role="option" data-supplier="${escapeHtml(name)}">
+            <span>${escapeHtml(name)}</span>
+          </button>
+        `).join('');
+      }
+      list.hidden = false;
+    }
+
+    function openMappingAutocomplete(index) {
+      const input = document.querySelector(`#mapping-editor-${index} .mapping-input`);
+      const list = document.getElementById(`mapping-autocomplete-${index}`);
+      if (!input || !list || input.disabled || !catalogProducts.length) {
+        if (list) list.hidden = true;
+        return;
+      }
+      closeAllAutocompletes();
+      const matches = filterAutocomplete(catalogProducts, input.value, p => p.name, 40);
+      if (!matches.length) {
+        list.innerHTML = '<div class="autocomplete-empty">Ничего не найдено в номенклатуре iiko</div>';
+      } else {
+        list.innerHTML = matches.map(p => {
+          const metaParts = [productTypeLabel(p.type), p.unit].filter(Boolean);
+          return `
+            <button type="button" class="autocomplete-item" role="option"
+              data-map-index="${index}" data-map-id="${escapeHtml(p.id || '')}" data-map-name="${escapeHtml(p.name)}">
+              <span>${escapeHtml(p.name)}</span>
+              ${metaParts.length ? `<span class="autocomplete-meta">${escapeHtml(metaParts.join(' · '))}</span>` : ''}
+            </button>
+          `;
+        }).join('');
+      }
+      list.hidden = false;
+    }
 
     function normalizeName(str) {
       return String(str || '')
@@ -1344,6 +1730,9 @@
 
       const chipsHtml = analysis.status === 'needs_selection' ? renderChipsHtml(index, analysis.suggestions) : '';
       const wasOpen = document.getElementById(`mapping-editor-${index}`)?.classList.contains('open');
+      const hozCommentHint = analysis.status === 'matched' && isHouseholdNeedsName(analysis.matchedName) && item.name?.trim() && !isHouseholdNeedsName(item.name)
+        ? `<div class="hoz-comment-hint" id="hoz-hint-${index}">💬 «${escapeHtml(item.name.trim())}» пойдёт в комментарий накладной</div>`
+        : `<div class="hoz-comment-hint" id="hoz-hint-${index}" hidden></div>`;
 
       return `
         <div class="iiko-matcher-row">
@@ -1352,12 +1741,17 @@
             ${toggleBtnText}
           </button>
         </div>
+        ${hozCommentHint}
         <div id="chips-container-${index}">${chipsHtml}</div>
         <div id="mapping-editor-${index}" class="mapping-editor ${wasOpen ? 'open' : ''}">
-          <input type="text" class="mapping-input" list="products-list" 
-            placeholder="Выберите товар из номенклатуры iiko" 
-            value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}" 
-            oninput="applyIikoMapping(${index}, this.value)">
+          <div class="combobox-wrap">
+            <input type="text" class="mapping-input" autocomplete="off"
+              placeholder="Начните вводить товар, заготовку или услугу iiko"
+              value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}"
+              onfocus="openMappingAutocomplete(${index})"
+              oninput="applyIikoMapping(${index}, this.value); openMappingAutocomplete(${index})">
+            <div class="autocomplete-list" id="mapping-autocomplete-${index}" role="listbox" hidden></div>
+          </div>
           <label class="mapping-save-checkbox-label">
             <input type="checkbox" class="mapping-checkbox" ${(item.saveMapping ?? (!item.iiko_mapping_scope && !sizedGlove(item.name) && !item.ocr_uncertain_fields?.includes('name'))) ? 'checked' : ''} onchange="markDirty()">
             Запомнить сопоставление в справочнике ресторана
@@ -1450,6 +1844,12 @@
         }
         if (chipsContainer) {
           chipsContainer.innerHTML = analysis.status === 'needs_selection' ? renderChipsHtml(index, analysis.suggestions) : '';
+        }
+        const hozHint = document.getElementById(`hoz-hint-${index}`);
+        if (hozHint) {
+          const showHint = analysis.status === 'matched' && isHouseholdNeedsName(analysis.matchedName) && item.name?.trim() && !isHouseholdNeedsName(item.name);
+          hozHint.hidden = !showHint;
+          hozHint.textContent = showHint ? `💬 «${item.name.trim()}» пойдёт в комментарий накладной` : '';
         }
       } else {
         box.innerHTML = renderItemMatcherBox(item, index);
@@ -1796,7 +2196,7 @@
         card.innerHTML = `
           <div class="item-card-header">
             <span class="item-num">#${index + 1}</span>
-            <input type="text" class="item-name-input" list="recognized-products-list" value="${escapeHtml(item.name || '')}"
+            <input type="text" class="item-name-input" autocomplete="off" value="${escapeHtml(item.name || '')}"
               placeholder="Наименование товара" oninput="onItemNameInput(${index}, this.value)">
             <button type="button" class="item-wh-badge ${itemWh === 'household' ? 'household' : 'kitchen'}"
               id="item-wh-btn-${index}" onclick="toggleItemWarehouse(${index})" title="Склад позиции" ${householdOnly ? 'disabled' : ''}>
@@ -2075,7 +2475,7 @@
       }
 
       // Update Telegram MainButton
-      if (tg?.MainButton && !isReadOnly && !iikoEditing) {
+      if (tg?.MainButton && !isReadOnly && !iikoEditing && currentView === 'editor') {
         tg.MainButton.setText(`💾 СОХРАНИТЬ В БОТ (${totalVal.toLocaleString('ru-RU')} ₽)`);
         tg.MainButton.show();
       }
@@ -2469,7 +2869,7 @@
       }
     }
 
-    // Delegated click handler for quick suggestion chips
+    // Delegated click handler for suggestion chips and custom autocomplete dropdowns
     document.addEventListener('click', function(e) {
       const chipBtn = e.target.closest('.chip-suggestion-btn');
       if (chipBtn) {
@@ -2479,7 +2879,45 @@
         if (!isNaN(idx) && name) {
           selectSuggestion(idx, name, id);
         }
+        return;
       }
+
+      const supplierOption = e.target.closest('.autocomplete-item[data-supplier]');
+      if (supplierOption) {
+        const chosen = supplierOption.getAttribute('data-supplier') || '';
+        const input = document.getElementById('supplier-input');
+        if (input) {
+          input.value = chosen;
+          markDirty();
+          renderSupplierStatus();
+          offerGloveRule();
+        }
+        closeAllAutocompletes();
+        haptic('selection');
+        return;
+      }
+
+      const mapOption = e.target.closest('.autocomplete-item[data-map-index]');
+      if (mapOption) {
+        const idx = parseInt(mapOption.getAttribute('data-map-index'), 10);
+        const name = mapOption.getAttribute('data-map-name') || '';
+        const id = mapOption.getAttribute('data-map-id') || undefined;
+        if (!isNaN(idx) && name) {
+          const input = document.querySelector(`#mapping-editor-${idx} .mapping-input`);
+          if (input) input.value = name;
+          selectSuggestion(idx, name, id);
+        }
+        closeAllAutocompletes();
+        return;
+      }
+
+      if (!e.target.closest('.combobox-wrap')) {
+        closeAllAutocompletes();
+      }
+    });
+
+    document.addEventListener('keydown', function(e) {
+      if (e.key === 'Escape') closeAllAutocompletes();
     });
 
     // Switch invoice from header dropdown
@@ -2621,12 +3059,55 @@
       }
     }
 
+    function applyPhotoTransform() {
+      const viewport = document.getElementById('photo-viewport');
+      const stage = document.getElementById('photo-stage');
+      const image = document.getElementById('invoice-photo');
+      if (!viewport || !stage || !image) return;
+
+      if (photoRotation === 90 || photoRotation === 270) {
+        const nw = image.naturalWidth || image.width || 1;
+        const nh = image.naturalHeight || image.height || 1;
+        const vw = viewport.clientWidth || 320;
+        const stageW = Math.max(1, Math.round(vw * (photoZoom / 100)));
+        const stageH = Math.max(1, Math.round(stageW * (nw / nh)));
+        stage.style.width = `${stageW}px`;
+        stage.style.height = `${stageH}px`;
+        image.style.position = 'absolute';
+        image.style.left = '50%';
+        image.style.top = '50%';
+        image.style.width = `${stageH}px`;
+        image.style.height = `${stageW}px`;
+        image.style.transform = `translate(-50%, -50%) rotate(${photoRotation}deg)`;
+      } else {
+        stage.style.width = '';
+        stage.style.height = '';
+        image.style.position = '';
+        image.style.left = '';
+        image.style.top = '';
+        image.style.width = `${photoZoom}%`;
+        image.style.height = 'auto';
+        image.style.transform = photoRotation === 180 ? 'rotate(180deg)' : '';
+      }
+    }
+
+    function rotatePhoto(delta) {
+      photoRotation = (photoRotation + delta + 360) % 360;
+      if (invoiceId) photoRotations.set(invoiceId, photoRotation);
+      applyPhotoTransform();
+      haptic('light');
+    }
+
     function zoomPhoto(percent) {
       photoZoom = Math.min(300, Math.max(100, percent));
-      document.getElementById('invoice-photo').style.width = `${photoZoom}%`;
+      applyPhotoTransform();
       document.getElementById('photo-zoom-out').disabled = photoZoom === 100;
       document.getElementById('photo-zoom-in').disabled = photoZoom === 300;
     }
+
+    window.addEventListener('resize', () => {
+      if (photoRotation === 90 || photoRotation === 270) applyPhotoTransform();
+    });
 
     async function loadInvoicePhoto(id, hasPhoto) {
       photoRequest?.abort();
@@ -2634,6 +3115,7 @@
       photoRequest = request;
       if (photoUrl) URL.revokeObjectURL(photoUrl);
       photoUrl = undefined;
+      photoRotation = photoRotations.get(id) || 0;
 
       const panel = document.getElementById('photo-review');
       const status = document.getElementById('photo-status');
@@ -2666,7 +3148,150 @@
       }
     }
 
+    // Personal Cabinet (All Invoices)
+    function cabinetStatusInfo(inv) {
+      if (inv.queued) return { text: 'В очереди', cls: 'warning' };
+      if (inv.status === 'synced') return { text: 'В iiko', cls: 'synced' };
+      if (inv.status === 'rejected') return { text: 'Отклонена', cls: 'rejected' };
+      if (inv.status === 'needs_review') return { text: 'Проверить в iiko', cls: 'warning' };
+      if (inv.iikoKitchenDocument) return { text: 'Частично отправлена', cls: 'warning' };
+      return { text: 'Черновик', cls: 'pending' };
+    }
+
+    function setCabinetFilter(filter) {
+      cabinetFilter = filter;
+      document.querySelectorAll('#cabinet-tabs .cabinet-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-filter') === filter);
+      });
+      renderCabinet();
+    }
+
+    function onCabinetSearch(val) {
+      cabinetSearch = String(val || '');
+      renderCabinet();
+    }
+
+    function renderCabinet() {
+      const list = document.getElementById('cabinet-list');
+      const countEl = document.getElementById('cabinet-count');
+      const queueBanner = document.getElementById('cabinet-queue-banner');
+      if (!list || !countEl) return;
+
+      const all = cabinetInvoices || [];
+      const counts = {
+        all: all.length,
+        work: all.filter(i => i.status !== 'synced' && i.status !== 'rejected').length,
+        synced: all.filter(i => i.status === 'synced').length,
+        rejected: all.filter(i => i.status === 'rejected').length
+      };
+      countEl.textContent = String(counts.all);
+
+      const tabLabels = { all: 'Все', work: 'В работе', synced: 'Отправленные', rejected: 'Отклонённые' };
+      document.querySelectorAll('#cabinet-tabs .cabinet-tab').forEach(btn => {
+        const key = btn.getAttribute('data-filter');
+        if (key && tabLabels[key]) btn.textContent = `${tabLabels[key]} (${counts[key] ?? 0})`;
+      });
+
+      if (queueBanner) {
+        queueBanner.hidden = !(recognitionQueueCount > 0);
+        if (recognitionQueueCount > 0) {
+          queueBanner.textContent = `🕓 В очереди на распознавание: ${recognitionQueueCount}. Накладные появятся здесь автоматически.`;
+        }
+      }
+
+      const query = normalizeName(cabinetSearch);
+      const filtered = all.filter(inv => {
+        if (cabinetFilter === 'work' && (inv.status === 'synced' || inv.status === 'rejected')) return false;
+        if (cabinetFilter === 'synced' && inv.status !== 'synced') return false;
+        if (cabinetFilter === 'rejected' && inv.status !== 'rejected') return false;
+        if (query) {
+          const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''}`);
+          if (!query.split(' ').every(tok => hay.includes(tok))) return false;
+        }
+        return true;
+      });
+
+      if (!filtered.length) {
+        list.innerHTML = `<div class="cabinet-empty">${all.length ? 'По вашему фильтру накладных не найдено.' : 'Накладных пока нет. Отправьте фото или голосовое боту.'}</div>`;
+        return;
+      }
+
+      list.innerHTML = filtered.map(inv => {
+        const st = cabinetStatusInfo(inv);
+        const total = Number.isFinite(inv.total) ? `${roundMoney(inv.total).toLocaleString('ru-RU')} ₽` : '0 ₽';
+        const itemsText = Number.isFinite(inv.itemsCount) ? `${inv.itemsCount} поз.` : '';
+        const photoIcon = inv.hasPhoto ? '📷' : '🎙';
+        const docLine = inv.document ? `iiko: ${inv.document}` : (inv.iikoKitchenDocument ? `Кухня: ${inv.iikoKitchenDocument}` : '');
+        const subMeta = [inv.date, itemsText, docLine].filter(Boolean).join(' · ');
+        return `
+          <button type="button" class="cabinet-card" data-invoice-id="${inv.id}" onclick="openInvoiceFromCabinet(${inv.id})">
+            <div class="cabinet-card-top">
+              <span class="cabinet-card-id">#${inv.id} ${photoIcon}</span>
+              <span class="cabinet-status ${st.cls}">${escapeHtml(st.text)}</span>
+            </div>
+            <div class="cabinet-card-supplier">${escapeHtml(inv.supplier || 'Не указан')}</div>
+            <div class="cabinet-card-meta">
+              <span>${escapeHtml(subMeta)}</span>
+              <span class="cabinet-card-total">${escapeHtml(total)}</span>
+            </div>
+          </button>
+        `;
+      }).join('');
+    }
+
+    function showView(view) {
+      currentView = view;
+      const isCabinet = view === 'cabinet';
+      document.getElementById('cabinet-view').hidden = !isCabinet;
+      document.getElementById('editor-view').hidden = isCabinet;
+      closeAllAutocompletes();
+      if (isCabinet) {
+        tg?.MainButton?.hide();
+      } else if (tg?.MainButton && !isReadOnly && !iikoEditing && invoiceId) {
+        tg.MainButton.show();
+      }
+    }
+
+    function openCabinet(skipConfirm = false) {
+      if (isLoading || isSaving || isSending) return;
+      const proceed = () => {
+        clearDirty();
+        showView('cabinet');
+        try {
+          const pageUrl = new URL(window.location.href);
+          pageUrl.searchParams.delete('invoiceId');
+          window.history.replaceState({}, '', pageUrl.toString());
+        } catch {}
+        renderCabinet();
+        void refreshRecentInvoices(true);
+      };
+      if (!skipConfirm && currentView === 'editor' && isDirty) {
+        const question = 'Вернуться к списку накладных без сохранения правок?';
+        if (tg?.initData && typeof tg.showConfirm === 'function') {
+          try {
+            tg.showConfirm(question, confirmed => { if (confirmed) proceed(); });
+            return;
+          } catch {}
+        }
+        if (window.confirm(question)) proceed();
+        return;
+      }
+      proceed();
+    }
+
+    function openInvoiceFromCabinet(id) {
+      if (!id || isLoading || isSaving || isSending) return;
+      haptic('selection');
+      showView('editor');
+      void loadInvoiceData(Number(id));
+    }
+
     function renderRecentInvoices(invoices) {
+      if (Array.isArray(invoices)) {
+        cabinetInvoices = invoices;
+        if (currentView === 'cabinet') renderCabinet();
+      }
+      if (!invoiceId) return;
       const visibleInvoices = invoices.some(invoice => invoice.id === invoiceId)
         ? invoices
         : [...invoices, { id: invoiceId, supplier: invoiceData.supplier }];
@@ -2693,16 +3318,19 @@
     }
 
     let refreshingRecent = false;
-    async function refreshRecentInvoices() {
-      if (document.hidden || isLoading || refreshingRecent) return;
+    async function refreshRecentInvoices(force = false) {
+      if ((!force && document.hidden) || isLoading || refreshingRecent) return;
       refreshingRecent = true;
       try {
-        const response = await apiFetch('/api/invoices/recent');
+        const response = await apiFetch('/api/invoices/recent?limit=200');
         if (!response.ok || isLoading) return;
-        const { invoices } = await response.json();
+        const payload = await response.json();
         if (isLoading) return;
+        const invoices = payload.invoices || [];
+        recognitionQueueCount = Number(payload.recognitionQueueCount) || 0;
+        cabinetInvoices = invoices;
+        if (currentView === 'cabinet') renderCabinet();
         if (invoiceId) renderRecentInvoices(invoices);
-        else if (invoices.length && !requestedInvoiceId) void loadInvoiceData(null);
       } catch {
         // A temporary connection failure leaves the current list and edits visible.
       } finally {
@@ -2714,6 +3342,7 @@
     async function loadInvoiceData(id) {
       if (isLoading || isSaving || isSending) return;
       isLoading = true;
+      showView('editor');
       const container = document.querySelector('.container');
       container.inert = true;
       try {
@@ -2764,13 +3393,17 @@
       }
     }
 
-    // Initial load
+    // Initial load: specific ?invoiceId opens the editor directly; otherwise open Personal Cabinet
     const requestedInvoiceId = parseInt(urlParams.get('invoiceId') || '', 10) || null;
     amountsReady.then(() => {
-      void loadInvoiceData(requestedInvoiceId);
+      if (requestedInvoiceId) {
+        void loadInvoiceData(requestedInvoiceId);
+      } else {
+        openCabinet(true);
+      }
       void loadEditorReferences();
-      document.addEventListener('visibilitychange', refreshRecentInvoices);
-      setInterval(refreshRecentInvoices, 5000);
+      document.addEventListener('visibilitychange', () => refreshRecentInvoices());
+      setInterval(() => refreshRecentInvoices(), 5000);
     }, err => {
       console.warn('Не удалось загрузить правила сумм:', err);
       renderInvoiceStatus('unavailable');

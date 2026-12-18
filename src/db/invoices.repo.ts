@@ -699,14 +699,54 @@ export class InvoicesRepository {
     return this.getInvoice(row.id);
   }
 
-  getRecentInvoicesWithData(limit = 10): Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus; document?: string }> {
+  getRecentInvoicesWithData(limit = 10): Array<{
+    id: number;
+    date: string;
+    supplier: string;
+    total: number;
+    status: InvoiceStatus;
+    warehouse: WarehouseType;
+    itemsCount: number;
+    hasPhoto: boolean;
+    createdAt: string;
+    document?: string;
+    iikoKitchenDocument?: string;
+  }> {
     const rows = this.db.prepare(`
-      SELECT id, date, supplier, total_calculated as total, status, iiko_document_id as document
-      FROM invoices
-      ORDER BY id DESC
+      SELECT
+        i.id,
+        i.date,
+        i.supplier,
+        i.total_calculated as total,
+        i.status,
+        i.warehouse,
+        i.iiko_document_id as document,
+        i.iiko_kitchen_document as kitchenDocument,
+        (i.photo_file_id IS NOT NULL OR i.local_photo_path IS NOT NULL) as hasPhoto,
+        i.created_at as createdAt,
+        (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) as itemsCount
+      FROM invoices i
+      ORDER BY i.id DESC
       LIMIT ?
-    `).all(limit) as Array<{ id: number; date: string; supplier: string; total: number; status: InvoiceStatus; document: string | null }>;
-    return rows.map(({ document, ...row }) => ({ ...row, ...(row.status === 'synced' && document ? { document } : {}) }));
+    `).all(limit) as Array<{
+      id: number;
+      date: string;
+      supplier: string;
+      total: number;
+      status: InvoiceStatus;
+      warehouse: WarehouseType;
+      document: string | null;
+      kitchenDocument: string | null;
+      hasPhoto: number;
+      createdAt: string;
+      itemsCount: number;
+    }>;
+    return rows.map(({ document, kitchenDocument, hasPhoto, ...row }) => ({
+      ...row,
+      hasPhoto: Boolean(hasPhoto),
+      ...(row.status === 'synced' && document ? { document } : {}),
+      ...(row.status !== 'synced' && kitchenDocument ? { iikoKitchenDocument: kitchenDocument } : {})
+    }));
   }
 
   updateLocalPhotoPath(id: number, photoPath: string): boolean {

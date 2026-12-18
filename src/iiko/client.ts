@@ -128,6 +128,7 @@ const KEPT_ON_UPDATE = [
 ] as const;
 
 const DOCUMENT_MARK = 'Создано iiko-bot';
+const ALLOWED_PRODUCT_TYPES = new Set(['GOODS', 'PREPARED', 'SERVICE']);
 
 const shiftDay = (date: string, days: number) =>
   new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
@@ -451,7 +452,7 @@ export class IikoClient implements IikoTransport {
     const load = (async () => {
       const res = await this.request<CatalogProduct[]>('/api/documents/product/short_list');
       const products = res
-        .filter(p => !p.isDeleted && (!p.type || p.type === 'GOODS'))
+        .filter(p => !p.isDeleted && (!p.type || ALLOWED_PRODUCT_TYPES.has(p.type)))
         .map(p => {
           const copy: CatalogProduct = { id: p.id, name: p.name, unit: p.unit, type: p.type, isDeleted: p.isDeleted };
           if (Array.isArray(p.containers)) copy.containers = activeContainers(p.containers);
@@ -461,9 +462,9 @@ export class IikoClient implements IikoTransport {
           return copy;
         });
 
-      // short_list omits product units; enrich GOODS missing a unit (all GOODS on forceRefresh, differential otherwise).
+      // short_list omits product units; enrich GOODS, PREPARED and SERVICE missing a unit.
       let unitEnrichmentFailed = false;
-      const missingUnits = products.filter(p => p.type === 'GOODS' && !p.unit);
+      const missingUnits = products.filter(p => Boolean(p.type) && ALLOWED_PRODUCT_TYPES.has(p.type!) && !p.unit);
       if (missingUnits.length > 0) {
         const byId = new Map(missingUnits.map(p => [p.id, p]));
         try {
@@ -491,7 +492,9 @@ export class IikoClient implements IikoTransport {
         }
         for (const product of missingUnits) {
           if (!product.unit) {
-            unitEnrichmentFailed = true;
+            if (product.type !== 'SERVICE') {
+              unitEnrichmentFailed = true;
+            }
             product.unit = fallbackUnits.get(product.id);
           }
         }
