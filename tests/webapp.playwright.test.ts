@@ -1137,7 +1137,8 @@ test('Playwright: Mini App opens Personal Cabinet without invoiceId, rotates pho
   await page.locator('#mapping-autocomplete-0 .autocomplete-item').first().click();
   assert.match(await page.locator('#hoz-hint-0').innerText(), /Губки.*комментарий/);
 
-  // Back to cabinet works
+  // Back to cabinet works (accepts unsaved-changes confirmation dialog after editing mapping)
+  page.once('dialog', dialog => dialog.accept());
   await page.locator('#btn-open-cabinet').click();
   await page.locator('#cabinet-view:not([hidden])').waitFor({ timeout: 5000 });
 });
