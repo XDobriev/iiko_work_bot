@@ -12,6 +12,7 @@ import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
 import { clampTelegramHtml, formatDailyStats, formatQualityReport, escapeHtml } from './formatter.js';
 import { ModelUsageStat } from '../types/index.js';
 import {
+  closedStatusText,
   createEditKeyboard,
   createInvoiceEditorKeyboard,
   createInvoiceKeyboard,
@@ -118,7 +119,10 @@ function resolveEditTarget(workflow: InvoiceWorkflow, ctx: Context): number | nu
 
 const WORK_PAGE_SIZE = 8;
 
-async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, page?: number): Promise<void> {
+/** Pauses before automatic attempts to process a file again after a temporary failure. */
+const INTAKE_RETRY_MINUTES = [1, 5, 15];
+
+async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, canRetryFiles: boolean, page?: number): Promise<void> {
   if (!ctx.chat) return;
   const index = page ?? 0;
   const { invoices, queuedCount } = workflow.reports.getInvoiceWorkList(ctx.chat.id, WORK_PAGE_SIZE + 1, index * WORK_PAGE_SIZE);
@@ -133,6 +137,7 @@ async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, page?: n
   keyboard.text('Обновить', `work_page:${index}`);
   if (invoices.length > WORK_PAGE_SIZE) keyboard.text('Дальше →', `work_page:${index + 1}`);
   keyboard.row().text('Отправленные', 'sent_page:0');
+  if (canRetryFiles) keyboard.row().text('Повторить распознавание', 'retry_inputs');
 
   const lines = ['<b>Накладные в работе</b>'];
   if (queuedCount > 0) lines.push(`Файлов в очереди на распознавание — ${queuedCount}.`);
@@ -209,27 +214,33 @@ async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId
 }
 
 async function handleViewPhoto(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
-  const localPath = workflow.getPhotoPath(invoiceId);
-  const fileId = workflow.getPhotoFileId(invoiceId);
-  if (!localPath && !fileId) {
+  const sheets = workflow.photoSheets(invoiceId);
+  if (!sheets.length) {
     await ctx.answerCallbackQuery({ text: 'Фото для этой накладной не найдено' });
     return;
   }
 
   await ctx.answerCallbackQuery().catch(() => {});
-  const options = { caption: `🖼 <b>Оригинал фото к накладной #${invoiceId}</b>`, parse_mode: 'HTML' as const };
-  const candidates = [localPath ? new InputFile(localPath) : null, fileId];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    try {
-      await ctx.replyWithPhoto(candidate, options);
-      return;
-    } catch (err) {
-      console.warn(`[Bot] Не удалось показать фото накладной #${invoiceId}:`, err);
+  for (const [index, sheet] of sheets.entries()) {
+    const label = sheets.length > 1 ? `, лист ${index + 1} из ${sheets.length}` : '';
+    if (!await sendSheetPhoto(ctx, workflow, sheet, `🖼 <b>Оригинал фото к накладной #${invoiceId}${label}</b>`)) {
+      await ctx.reply(`Не удалось открыть оригинал накладной #${invoiceId}${label}. Попробуйте ещё раз позже.`);
     }
   }
+}
 
-  await ctx.reply(`Не удалось открыть оригинал накладной #${invoiceId}. Попробуйте ещё раз позже.`);
+async function sendSheetPhoto(ctx: Context, workflow: InvoiceWorkflow, sheet: number, caption: string): Promise<boolean> {
+  const localPath = workflow.getPhotoPath(sheet);
+  for (const candidate of [localPath ? new InputFile(localPath) : null, workflow.getPhotoFileId(sheet)]) {
+    if (!candidate) continue;
+    try {
+      await ctx.replyWithPhoto(candidate, { caption, parse_mode: 'HTML' });
+      return true;
+    } catch (err) {
+      console.warn(`[Bot] Не удалось показать фото накладной #${sheet}:`, err);
+    }
+  }
+  return false;
 }
 
 async function handleConfirm(
@@ -313,7 +324,7 @@ async function handleReject(
   const baseText = card ? card.cardText : (ctx.callbackQuery?.message?.text ? escapeHtml(ctx.callbackQuery.message.text) : '');
   const replyMarkup = createRejectedKeyboard(invoiceId, card?.hasPhoto);
   try {
-    await ctx.editMessageText(`${clampTelegramHtml(baseText, 3500)}\n\n❌ <b>Накладная отклонена.</b>`, {
+    await ctx.editMessageText(`${clampTelegramHtml(baseText, 3500)}\n\n${closedStatusText({})}`, {
       parse_mode: 'HTML',
       reply_markup: replyMarkup
     });
@@ -673,8 +684,16 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   const intake = workflow.telegramInputs;
   const pendingWork = new Map<number, Promise<void>>();
   const retryTimers = new Map<number, ReturnType<typeof setTimeout>>();
+  /** The chat message that shows the progress of a file; every attempt reuses it. */
+  const statusMessages = new Map<number, number>();
 
-  function schedulePendingInvoice(input: TelegramInvoiceQueueEntry, retryOnFailure = true): Promise<void> {
+  /** Files of the chat that wait for a retry and are not being processed right now. */
+  function waitingInputs(chatId?: number): TelegramInvoiceQueueEntry[] {
+    return intake.pending().filter(input => input.chatId === chatId && !pendingWork.has(input.id)
+      && !workflow.findInvoiceByTelegramInput(input.chatId, input.messageId)?.card_message_id);
+  }
+
+  function schedulePendingInvoice(input: TelegramInvoiceQueueEntry, attempt = 0): Promise<void> {
     const active = pendingWork.get(input.id);
     if (active) return active;
     const retry = retryTimers.get(input.id);
@@ -695,7 +714,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
           void safeBotReact(bot, chatId, messageId, type === 'photo' ? '👀' : '👂');
           return downloadTelegramFile(bot.api, fileId, type === 'photo' ? 'фото' : 'аудио');
         };
-        const source = { chatId, messageId, userId: input.userId ?? undefined };
+        const source = {
+          chatId, messageId, userId: input.userId ?? undefined, statusMessageId: statusMessages.get(input.id),
+          retry: attempt < INTAKE_RETRY_MINUTES.length
+            ? { inMinutes: INTAKE_RETRY_MINUTES[attempt] } : { callbackData: `retry_input:${input.id}` }
+        };
         try {
           if (type === 'photo') {
             await invoiceQueue.enqueuePhoto({ ...source, photoBuffer: media, photoFileId: fileId, caption: input.caption ?? undefined });
@@ -703,17 +726,20 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
             await invoiceQueue.enqueueVoice({ ...source, audioBuffer: media, audioMimeType: 'audio/ogg' });
           }
         } catch (err) {
+          if (err instanceof InvoiceProcessingError && err.statusMessageId) statusMessages.set(input.id, err.statusMessageId);
           if (!(err instanceof InvoiceProcessingError && err.notified && !err.retryable)) throw err;
           if (workflow.findInvoiceByTelegramInput(chatId, messageId)) throw err;
           intake.markFailed(input.id);
+          statusMessages.delete(input.id);
           return;
         }
       }
       intake.remove(input.id);
+      statusMessages.delete(input.id);
     }).catch(err => {
       console.warn(`[InvoiceQueue] Задание #${input.id} сохранено для восстановления:`, err);
-      if (retryOnFailure) {
-        const timer = setTimeout(() => { void schedulePendingInvoice(input, false); }, 60_000);
+      if (attempt < INTAKE_RETRY_MINUTES.length) {
+        const timer = setTimeout(() => { void schedulePendingInvoice(input, attempt + 1); }, INTAKE_RETRY_MINUTES[attempt] * 60_000);
         timer.unref();
         retryTimers.set(input.id, timer);
       }
@@ -819,7 +845,28 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     await ctx.answerCallbackQuery();
     await startNewInvoice(ctx);
   });
-  bot.command('work', ctx => showInvoiceWork(ctx, workflow));
+  bot.command('work', ctx => showInvoiceWork(ctx, workflow, waitingInputs(ctx.chat.id).length > 0));
+  bot.callbackQuery('retry_inputs', async ctx => {
+    const inputs = waitingInputs(ctx.chat?.id);
+    await ctx.answerCallbackQuery({ text: inputs.length ? 'Распознаю ещё раз' : 'Файлов для повтора нет.' });
+    for (const input of inputs) void schedulePendingInvoice(input);
+    await showInvoiceWork(ctx, workflow, false, 0);
+  });
+  bot.callbackQuery(/^retry_input:(\d+)$/, async ctx => {
+    const input = intake.pending().find(entry => entry.id === Number(ctx.match[1]) && entry.chatId === ctx.chat?.id);
+    if (!input) {
+      await ctx.answerCallbackQuery({ text: 'Файла уже нет в очереди. Готовые накладные — в /work.' });
+      return;
+    }
+    if (pendingWork.has(input.id)) {
+      await ctx.answerCallbackQuery({ text: 'Накладная уже распознаётся.' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Распознаю ещё раз' });
+    const messageId = ctx.callbackQuery.message?.message_id;
+    if (messageId) statusMessages.set(input.id, messageId);
+    void schedulePendingInvoice(input);
+  });
   bot.command('sent', ctx => showSentInvoices(ctx, workflow));
   bot.callbackQuery(/^sent_page:(\d{1,8})$/, async ctx => {
     await ctx.answerCallbackQuery();
@@ -827,11 +874,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   });
   bot.callbackQuery('work_open', async ctx => {
     await ctx.answerCallbackQuery();
-    await showInvoiceWork(ctx, workflow);
+    await showInvoiceWork(ctx, workflow, waitingInputs(ctx.chat?.id).length > 0);
   });
   bot.callbackQuery(/^work_page:(\d{1,8})$/, async ctx => {
     await ctx.answerCallbackQuery();
-    await showInvoiceWork(ctx, workflow, Number(ctx.match[1]));
+    await showInvoiceWork(ctx, workflow, waitingInputs(ctx.chat?.id).length > 0, Number(ctx.match[1]));
   });
   bot.callbackQuery(/^work_invoice:(\d+)$/, async ctx => {
     await ctx.answerCallbackQuery();
@@ -1049,7 +1096,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     for (const [index, inv] of recent.entries()) {
       let statusIcon = '⏳';
       if (inv.status === 'synced') statusIcon = '✅';
-      else if (inv.status === 'rejected') statusIcon = '❌';
+      else if (inv.status === 'rejected') statusIcon = inv.merged_into ? '📎' : '❌';
       else if (inv.status === 'needs_review') statusIcon = '⚠️';
 
       const docInfo = inv.iiko_document_id ? ` (iiko #${escapeHtml(inv.iiko_document_id)})` : '';
@@ -1071,7 +1118,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     const today = invoiceDateInMoscow();
 
     await ctx.replyWithDocument(new InputFile(buffer, `invoices_${today}.csv`), {
-      caption: '📁 <b>Выгрузка накладных для Excel/1С</b> (позиции из 200 последних накладных).',
+      caption: '📁 <b>Выгрузка накладных для Excel/1С</b> (позиции из 200 последних накладных, без отклонённых).',
       parse_mode: 'HTML'
     });
   });
@@ -1129,7 +1176,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       await safeReact(ctx, '👂');
       await safeAction(ctx, 'record_voice');
 
-      const statusMsg = await ctx.reply('🎙 <i>Слушаю голосовую правку через нейросеть...</i>', {
+      const statusMsg = await ctx.reply(`🎙 <i>Слушаю правку накладной #${editInvoiceId}...</i>\nЕсли это новая накладная, отправьте /new и продиктуйте ещё раз.`, {
         parse_mode: 'HTML'
       });
 

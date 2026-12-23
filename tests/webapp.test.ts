@@ -372,6 +372,7 @@ test('Mini App P1-P3 APIs: reject, reprocess with rotated photo, merge, mappings
     'id="btn-next-work"',
     'id="btn-reject-invoice"',
     'id="photo-reprocess"',
+    'id="photo-sheets"',
     'id="btn-merge-toggle"',
     'id="btn-check-sent-batch"',
     'data-filter="mappings"'
@@ -407,7 +408,28 @@ test('Mini App P1-P3 APIs: reject, reprocess with rotated photo, merge, mappings
   const cardText = workflow.getInvoiceCard(first)?.cardText || '';
   assert.match(cardText, /💬 Оплата наличными/);
 
-  // 3. Merge second invoice into first (stale version refused, valid version atomic & preserves source warehouse)
+  // 3a. Reprocess rejects invalid image bytes before overwriting anything, then succeeds with valid JPEG & preserves supplier rule
+  const badReprocess = await request(`/api/invoice/${first}/reprocess`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ imageBase64: Buffer.from('not-an-image').toString('base64') })
+  });
+  assert.equal(badReprocess.status, 409);
+  assert.equal(reprocessCalls, 0);
+
+  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
+  const currentVersion = workflow.editorInvoice(first)!.version;
+  const reprocessRes = await request(`/api/invoice/${first}/reprocess`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ version: currentVersion, imageBase64: `data:image/jpeg;base64,${fakeJpeg}` })
+  });
+  assert.equal(reprocessRes.status, 200);
+  assert.equal(reprocessCalls, 1);
+  assert.equal(lastReprocessTask, 'complex');
+  assert.equal(repo.getInvoice(first)?.data.items[0].name, 'Говядина');
+
+  // 3b. Merge second invoice into first (stale version refused, valid version atomic & preserves source warehouse)
   const staleMerge = await request(`/api/invoice/${first}/merge`, {
     method: 'POST',
     headers: authHeaders,
@@ -426,32 +448,16 @@ test('Mini App P1-P3 APIs: reject, reprocess with rotated photo, merge, mappings
   const mergedSource = repo.getInvoice(second);
   assert.equal(mergedTarget?.data.items.length, 2);
   assert.equal(mergedTarget?.data.items[1].warehouse, 'household', 'source item keeps its own warehouse');
-  assert.equal(mergedTarget?.data.total_written, 1100);
+  assert.equal(mergedTarget?.data.total_written, 1700);
   assert.equal(mergedSource?.invoice.status, 'rejected');
   assert.equal(repo.hasSnapshot(first), false, 'merge clears target undo snapshot so Undo cannot drop merged lines');
   assert.ok(updatedIds.includes(first));
   assert.ok(rejectedIds.includes(second));
 
-  // 4. Reprocess rejects invalid image bytes before overwriting anything, then succeeds with valid JPEG & preserves supplier rule
-  const badReprocess = await request(`/api/invoice/${first}/reprocess`, {
-    method: 'POST',
-    headers: authHeaders,
-    body: JSON.stringify({ imageBase64: Buffer.from('not-an-image').toString('base64') })
-  });
-  assert.equal(badReprocess.status, 409);
-  assert.equal(reprocessCalls, 0);
-
-  const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
-  const postMergeVersion = workflow.editorInvoice(first)!.version;
-  const reprocessRes = await request(`/api/invoice/${first}/reprocess`, {
-    method: 'POST',
-    headers: authHeaders,
-    body: JSON.stringify({ version: postMergeVersion, imageBase64: `data:image/jpeg;base64,${fakeJpeg}` })
-  });
-  assert.equal(reprocessRes.status, 200);
-  assert.equal(reprocessCalls, 1);
-  assert.equal(lastReprocessTask, 'complex');
-  assert.equal(repo.getInvoice(first)?.data.items[0].name, 'Говядина');
+  // 4. A merged invoice cannot be recognized again: that would drop the lines of the other sheet
+  const mergedReprocess = await request(`/api/invoice/${first}/reprocess`, { method: 'POST', headers: authHeaders, body: '{}' });
+  assert.equal(mergedReprocess.status, 409);
+  assert.equal(repo.getInvoice(first)?.data.items.length, 2);
 
   // 5. Reject a third invoice from Mini App
   const third = repo.saveInvoice({

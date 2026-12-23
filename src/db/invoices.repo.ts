@@ -58,6 +58,15 @@ function csvText(value: string): string {
   return `"${prefix}${escaped}"`;
 }
 
+/** Excel with Russian settings reads 12.5 as a date; only a comma makes it a number. */
+function csvNumber(value: number): string {
+  return String(value).replace('.', ',');
+}
+
+const EXPORT_STATUSES: Record<InvoiceStatus, string> = {
+  pending: 'В работе', confirmed: 'В работе', needs_review: 'Проверить в iiko', synced: 'Создана в iiko', rejected: 'Отклонена'
+};
+
 export interface ProductMappingInput {
   rawName: string;
   iikoProductName: string;
@@ -430,15 +439,23 @@ export class InvoicesRepository {
         return { ok: false, reason: 'stale' };
       }
       const rejected = this.db.prepare(
-        "UPDATE invoices SET status = 'rejected' WHERE id = ? AND status = 'pending' AND iiko_kitchen_document IS NULL"
-      ).run(sourceId);
+        "UPDATE invoices SET status = 'rejected', merged_into = ? WHERE id = ? AND status = 'pending' AND iiko_kitchen_document IS NULL"
+      ).run(targetId, sourceId);
       if (rejected.changes !== 1) return { ok: false, reason: 'stale' };
+      // Sheets merged into the source earlier now belong to the target as well.
+      this.db.prepare('UPDATE invoices SET merged_into = ? WHERE merged_into = ?').run(targetId, sourceId);
       if (!this.writeInvoiceData(targetId, merged)) throw new WriteFailed();
       this.db.prepare('DELETE FROM invoice_snapshots WHERE invoice_id = ?').run(targetId);
       this.queuedSends.remove(targetId);
       this.queuedSends.remove(sourceId);
       return { ok: true, data: merged };
     }, recoverWriteFailed);
+  }
+
+  /** Invoices merged into this one, in the order they were received. */
+  getMergedSheets(id: number): number[] {
+    return (this.db.prepare('SELECT id FROM invoices WHERE merged_into = ? ORDER BY id').all(id) as Array<{ id: number }>)
+      .map(row => row.id);
   }
 
   /**
@@ -775,6 +792,7 @@ export class InvoicesRepository {
     createdAt: string;
     document?: string;
     iikoKitchenDocument?: string;
+    mergedInto?: number;
   }> {
     const rows = this.db.prepare(`
       SELECT
@@ -786,6 +804,7 @@ export class InvoicesRepository {
         i.warehouse,
         i.iiko_document_id as document,
         i.iiko_kitchen_document as kitchenDocument,
+        i.merged_into as mergedInto,
         (i.photo_file_id IS NOT NULL OR i.local_photo_path IS NOT NULL) as hasPhoto,
         i.created_at as createdAt,
         (SELECT COUNT(*) FROM invoice_items ii WHERE ii.invoice_id = i.id) as itemsCount,
@@ -805,13 +824,15 @@ export class InvoicesRepository {
       warehouse: WarehouseType;
       document: string | null;
       kitchenDocument: string | null;
+      mergedInto: number | null;
       hasPhoto: number;
       createdAt: string;
       itemsCount: number;
       unmatchedCount: number;
     }>;
-    return rows.map(({ document, kitchenDocument, hasPhoto, ...row }) => ({
+    return rows.map(({ document, kitchenDocument, mergedInto, hasPhoto, ...row }) => ({
       ...row,
+      ...(mergedInto ? { mergedInto } : {}),
       hasPhoto: Boolean(hasPhoto),
       ...(row.status === 'synced' && document ? { document } : {}),
       ...(row.status !== 'synced' && kitchenDocument ? { iikoKitchenDocument: kitchenDocument } : {})
@@ -1251,13 +1272,19 @@ export class InvoicesRepository {
 
   getQualityData(days: number, restaurantId = 'beyni'): { rows: QualityRow[]; events: FailureEvent[]; since: string } {
     const period = `-${days} days`;
-    const rows = this.db.prepare(`
-      SELECT status, model_used AS model, recognition_source AS source, raw_json AS approved,
+    const own = this.db.prepare(`
+      SELECT id, status, model_used AS model, recognition_source AS source, raw_json AS approved,
         CASE WHEN ${CONFIRMED_DELIVERY} THEN 1 ELSE 0 END AS sent
       FROM invoices
       WHERE restaurant_id = ? AND recognition_source IS NOT NULL AND raw_json IS NOT NULL
-        AND created_at >= datetime('now', 'localtime', ?)
-    `).all(restaurantId, period) as unknown as QualityRow[];
+        AND merged_into IS NULL AND created_at >= datetime('now', 'localtime', ?)
+    `).all(restaurantId, period) as unknown as Array<QualityRow & { id: number }>;
+    // Lines of merged sheets were recognized too, not added by hand.
+    const rows = own.map(({ id, ...row }) => {
+      const sheets = this.getMergedSheets(id).flatMap(sheet => this.getRecognitionSource(sheet)?.items ?? []);
+      const source = sheets.length ? this.getRecognitionSource(id) : undefined;
+      return source ? { ...row, source: JSON.stringify({ ...source, items: [...source.items, ...sheets] }) } : row;
+    });
     const events = this.db.prepare(`
       SELECT kind, invoice_id AS invoiceId, detail FROM bot_events
       WHERE kind != 'log_started' AND created_at >= datetime('now', 'localtime', ?)
@@ -1446,7 +1473,7 @@ export class InvoicesRepository {
     const stmt = this.db.prepare(`
       WITH recent AS (
         SELECT id, date, supplier, warehouse, status, iiko_document_id
-        FROM invoices WHERE restaurant_id = ? ORDER BY id DESC LIMIT ?
+        FROM invoices WHERE restaurant_id = ? AND status != 'rejected' ORDER BY id DESC LIMIT ?
       )
       SELECT 
         i.id as invoice_id,
@@ -1458,6 +1485,7 @@ export class InvoicesRepository {
         ii.name as item_name,
         ii.warehouse as item_warehouse,
         ii.qty,
+        ii.unit,
         ii.price,
         ii.sum
       FROM recent i
@@ -1466,7 +1494,7 @@ export class InvoicesRepository {
     `);
 
     const rows = stmt.all(restaurantId, limit) as any[];
-    const headers = ['ID Накладной', 'Дата', 'Поставщик', 'Склад', 'Статус', '№ в iiko', 'Товар', 'Кол-во', 'Цена', 'Сумма'];
+    const headers = ['ID Накладной', 'Дата', 'Поставщик', 'Склад', 'Статус', '№ в iiko', 'Товар', 'Кол-во', 'Ед.', 'Цена', 'Сумма'];
     const csvLines = [headers.join(';')];
 
     for (const r of rows) {
@@ -1476,12 +1504,13 @@ export class InvoicesRepository {
         csvText(r.date || ''),
         csvText(r.supplier || ''),
         warehouse === 'household' ? 'Хоз склад' : 'Кухня',
-        r.status,
+        EXPORT_STATUSES[r.status as InvoiceStatus],
         r.iiko_document_id ? csvText(r.iiko_document_id) : '',
         csvText(r.item_name || ''),
-        r.qty,
-        r.price,
-        r.sum
+        csvNumber(r.qty),
+        csvText(r.unit || ''),
+        csvNumber(r.price),
+        csvNumber(r.sum)
       ].join(';'));
     }
 

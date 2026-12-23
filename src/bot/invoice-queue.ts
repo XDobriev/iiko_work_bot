@@ -6,6 +6,9 @@ import { escapeHtml } from './formatter.js';
 export type InvoiceQueueTaskType = 'photo' | 'voice';
 type InvoiceMedia = Buffer | (() => Promise<Buffer>);
 
+/** What happens after a temporary failure: an automatic attempt later, or a button when they have run out. */
+export type InvoiceRetryPlan = { inMinutes: number } | { callbackData: string };
+
 export interface InvoiceQueueTask {
   id: string;
   type: InvoiceQueueTaskType;
@@ -19,6 +22,7 @@ export interface InvoiceQueueTask {
   audioMimeType?: string;
   statusMessageId?: number;
   statusMessagePromise?: Promise<number | undefined>;
+  retry?: InvoiceRetryPlan;
   batchIndex: number;
   enqueuedAt: number;
   resolve: (result: ProcessInvoiceResult) => void;
@@ -26,7 +30,7 @@ export interface InvoiceQueueTask {
 }
 
 export class InvoiceProcessingError extends Error {
-  constructor(cause: unknown, readonly notified: boolean, readonly retryable: boolean) {
+  constructor(cause: unknown, readonly notified: boolean, readonly retryable: boolean, readonly statusMessageId?: number) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
   }
 }
@@ -91,6 +95,8 @@ export class InvoiceQueue {
     photoBuffer: InvoiceMedia;
     photoFileId?: string;
     caption?: string;
+    statusMessageId?: number;
+    retry?: InvoiceRetryPlan;
   }): Promise<ProcessInvoiceResult> {
     return this.enqueue({ ...input, type: 'photo' });
   }
@@ -104,6 +110,8 @@ export class InvoiceQueue {
     messageId: number;
     audioBuffer: InvoiceMedia;
     audioMimeType?: string;
+    statusMessageId?: number;
+    retry?: InvoiceRetryPlan;
   }): Promise<ProcessInvoiceResult> {
     return this.enqueue({ ...input, type: 'voice' });
   }
@@ -129,7 +137,7 @@ export class InvoiceQueue {
       reject: rejectTask
     };
 
-    if (!isFirstInIdleQueue) {
+    if (!isFirstInIdleQueue && !task.statusMessageId) {
       const pos = batchIndex;
       const total = this.batchCounter;
       task.statusMessagePromise = this.api.sendMessage(
@@ -263,15 +271,23 @@ export class InvoiceQueue {
       const retryable = (!mediaLoaded && !permanentTelegramError) || error?.code === 'ERR_SQLITE_ERROR'
         || status === 429 || (typeof status === 'number' && status >= 500)
         || error?.isStalled === true || error?.isTotalTimeout === true || connectionFailed;
+      const retry = retryable ? task.retry : undefined;
+      const nextStep = !retry ? '' : 'inMinutes' in retry
+        ? ` Бот повторит через ${retry.inMinutes} мин.`
+        : ' Автоматические попытки закончились. Нажмите «Повторить» позже.';
       const errorMsg = retryable
-        ? '⚠️ Временная ошибка обработки. Накладная осталась в очереди.'
+        ? `⚠️ Временная ошибка обработки. Накладная осталась в очереди.${nextStep}`
         : `❌ <b>Ошибка распознавания:</b> ${escapeHtml(message)}`;
-      let notified = Boolean(task.statusMessageId && await this.safeEditMessage(task.chatId, task.statusMessageId, errorMsg));
+      const markup = retry && 'callbackData' in retry
+        ? { reply_markup: { inline_keyboard: [[{ text: 'Повторить', callback_data: retry.callbackData }]] } } : {};
+      let notified = Boolean(task.statusMessageId && await this.safeEditMessage(task.chatId, task.statusMessageId, errorMsg, markup));
       if (!notified) {
-        notified = await this.api.sendMessage(task.chatId, errorMsg, { parse_mode: 'HTML' }).then(() => true, () => false);
+        const sent = await this.api.sendMessage(task.chatId, errorMsg, { parse_mode: 'HTML', ...markup }).catch(() => undefined);
+        notified = Boolean(sent);
+        task.statusMessageId = sent?.message_id;
       }
 
-      task.reject(new InvoiceProcessingError(recogErr, notified, retryable));
+      task.reject(new InvoiceProcessingError(recogErr, notified, retryable, task.statusMessageId));
       return;
     }
 
@@ -306,9 +322,9 @@ export class InvoiceQueue {
     }
   }
 
-  private async safeEditMessage(chatId: number, messageId: number, text: string): Promise<boolean> {
+  private async safeEditMessage(chatId: number, messageId: number, text: string, other: object = {}): Promise<boolean> {
     try {
-      await this.api.editMessageText(chatId, messageId, text, { parse_mode: 'HTML' });
+      await this.api.editMessageText(chatId, messageId, text, { parse_mode: 'HTML', ...other });
       return true;
     } catch (err: any) {
       if (err?.message?.includes('message is not modified')) return true;
