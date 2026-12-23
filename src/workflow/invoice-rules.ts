@@ -51,6 +51,16 @@ export function removePreviousSupplierRules(input: InvoiceData, previousSupplier
   }) };
 }
 
+/**
+ * Documents with VAT print the exact line sum and a unit price rounded to kopecks, so qty × price misses the sum a little.
+ * The sum wins. A bigger difference is a real contradiction and stays for the user.
+ */
+export function priceFromPrintedSum(item: InvoiceItem): InvoiceItem {
+  const { qty, price, sum } = item;
+  return qty > 0 && price > 0 && sum > 0 && Math.abs(qty * price - sum) <= qty * 0.005 + 0.01
+    ? { ...item, price: sum / qty } : item;
+}
+
 /** Enforces schema invariants: non-negative qty/price, recomputed sums, warehouse and unit per line. */
 export function normalizeInvoiceData(data: InvoiceData, previous?: InvoiceData): InvoiceData {
   const fallbackWh: WarehouseType = data.warehouse || 'kitchen';
