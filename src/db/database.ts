@@ -208,6 +208,14 @@ export function getDatabase(customPath?: string): DatabaseSync {
       PRIMARY KEY (invoice_id, warehouse)
     );
 
+    -- People the administrator let in from Telegram, in addition to ALLOWED_USER_IDS
+    CREATE TABLE IF NOT EXISTS staff_access (
+      user_id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('requested', 'allowed', 'denied')),
+      updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+    );
+
     -- Chats that already had their evening reminder for the day (YYYY-MM-DD, Moscow)
     CREATE TABLE IF NOT EXISTS evening_reminders (
       chat_id INTEGER PRIMARY KEY,

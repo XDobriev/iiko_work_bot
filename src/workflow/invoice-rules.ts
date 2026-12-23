@@ -1,6 +1,6 @@
 import { InvoiceData, InvoiceDataSchema, InvoiceItem, WarehouseType } from '../types/index.js';
 import { convertMetricAmount, normalizeIikoName } from '../iiko/matcher.js';
-import { classifyItemWarehouse } from './warehouse-classifier.js';
+import { classifyItemWarehouse, partitionItemsByWarehouse } from './warehouse-classifier.js';
 
 /**
  * Pure invoice rules: line sums, totals, normalization and the edit strategies
@@ -131,9 +131,11 @@ export function removeItemAt(
   return { data: { ...data, items }, removedItem };
 }
 
-/** Flips the whole invoice (header and every line) between kitchen and household. */
-export function toggleInvoiceWarehouse(data: InvoiceData): { data: InvoiceData; warehouse: WarehouseType } {
-  const warehouse: WarehouseType = data.warehouse === 'household' ? 'kitchen' : 'household';
+/** Moves the whole invoice (header and every line) to `target`, by default to the warehouse its lines are not on. */
+export function toggleInvoiceWarehouse(data: InvoiceData, target?: WarehouseType): { data: InvoiceData; warehouse: WarehouseType } {
+  const { kitchen, household, isMixed } = partitionItemsByWarehouse(data.items, data.warehouse);
+  const current = isMixed || !data.items.length ? data.warehouse : household.length > kitchen.length ? 'household' : 'kitchen';
+  const warehouse: WarehouseType = target ?? (current === 'household' ? 'kitchen' : 'household');
   return {
     warehouse,
     data: { ...data, warehouse, items: data.items.map(it => ({ ...it, warehouse })) }

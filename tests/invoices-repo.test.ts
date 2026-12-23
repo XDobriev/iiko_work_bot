@@ -88,6 +88,9 @@ test('daily report splits mixed invoices by line warehouse and preserves kopecks
     totalSpend: 135.65,
     kitchenSpend: 100.25,
     householdSpend: 35.4,
+    sentCount: 0,
+    openCount: 1,
+    reviewCount: 0,
     supplierCount: 1,
     suppliers: [{ supplier: 'Ферма', count: 1, total: 135.65 }]
   });

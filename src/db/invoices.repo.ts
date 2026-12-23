@@ -27,6 +27,7 @@ import { EditSessionStore } from './edit-sessions.store.js';
 import { IikoReferenceStore } from './iiko-reference.store.js';
 import { SendQueueStore } from './send-queue.store.js';
 import { TelegramInputStore } from './telegram-inputs.store.js';
+import { StaffAccessStore } from './staff-access.store.js';
 import { invoiceVersion, isCurrentVersion } from '../workflow/invoice-version.js';
 import type { ConfirmedSupplier } from '../workflow/autofill.js';
 import { hasUncheckedSupplier, haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
@@ -162,6 +163,10 @@ export interface DailyStats {
   totalSpend: number;
   kitchenSpend: number;
   householdSpend: number;
+  /** Drafts created in iiko, invoices still to be sent, and sends with an unknown result. */
+  sentCount: number;
+  openCount: number;
+  reviewCount: number;
   supplierCount: number;
   suppliers: Array<{ supplier: string; count: number; total: number }>;
 }
@@ -171,6 +176,7 @@ export class InvoicesRepository {
   /** Независимые агрегаты в той же базе: у них свои interface, repository в них не вмешивается. */
   readonly editSessions: EditSessionStore;
   readonly telegramInputs: TelegramInputStore;
+  readonly staff: StaffAccessStore;
   readonly queuedSends: SendQueueStore;
   readonly iikoReferences: IikoReferenceStore;
 
@@ -178,6 +184,7 @@ export class InvoicesRepository {
     this.db = customDb || getDatabase();
     this.editSessions = new EditSessionStore(this.db);
     this.telegramInputs = new TelegramInputStore(this.db);
+    this.staff = new StaffAccessStore(this.db);
     this.queuedSends = new SendQueueStore(this.db);
     this.iikoReferences = new IikoReferenceStore(this.db);
   }
@@ -1583,9 +1590,17 @@ export class InvoicesRepository {
       GROUP BY supplier
       ORDER BY total DESC
     `).all(...params) as DailyStats['suppliers'];
+    const statuses = new Map((this.db.prepare(`SELECT i.status, COUNT(*) AS count FROM invoices i WHERE ${filter} GROUP BY i.status`)
+      .all(...params) as Array<{ status: string; count: number }>).map(row => [row.status, row.count]));
+    const sentCount = statuses.get('synced') ?? 0;
+    const reviewCount = statuses.get('needs_review') ?? 0;
+    const totalInvoices = suppliers.reduce((count, supplier) => count + supplier.count, 0);
     return {
       date,
-      totalInvoices: suppliers.reduce((count, supplier) => count + supplier.count, 0),
+      totalInvoices,
+      sentCount,
+      openCount: totalInvoices - sentCount - reviewCount,
+      reviewCount,
       totalSpend: roundMoney(kitchenSpend + householdSpend),
       kitchenSpend: roundMoney(kitchenSpend),
       householdSpend: roundMoney(householdSpend),

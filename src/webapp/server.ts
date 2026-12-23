@@ -260,7 +260,7 @@ export function createWebAppRequestHandler(
         }
 
         const operatorId = authResult.user?.id;
-        if (!operatorId || !allowedIds.includes(operatorId)) {
+        if (!operatorId || !workflow.hasAccess(operatorId, allowedIds)) {
           res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ success: false, message: 'Доступ ограничен: пользователь не входит в список разрешенных' }));
           return;

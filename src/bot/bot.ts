@@ -10,7 +10,7 @@ import { DailyBackup } from '../db/backup.js';
 import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
 import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
 import { clampTelegramHtml, formatDailyStats, formatQualityReport, escapeHtml } from './formatter.js';
-import type { InvoiceRecord, ModelUsageStat } from '../types/index.js';
+import type { InvoiceRecord, ModelUsageStat, WarehouseType } from '../types/index.js';
 import {
   closedStatusText,
   createDuplicateConfirmKeyboard,
@@ -21,6 +21,7 @@ import {
   createRejectConfirmKeyboard,
   createRejectedKeyboard,
   createSendKeyboard,
+  createWarehouseKeyboard,
   downloadTelegramFile,
   editAppliedText,
   editPromptText,
@@ -35,6 +36,7 @@ import {
   formatAutopilotReportHtml
 } from '../gemini/model-selection.js';
 import { InvoiceQueue, InvoiceProcessingError } from './invoice-queue.js';
+import { registerStaffAccess } from './staff-access.js';
 import type { EditInvoiceResult } from '../workflow/invoice-workflow.js';
 import {
   deliverCardOnce,
@@ -195,8 +197,13 @@ async function showSentInvoices(ctx: Context, workflow: InvoiceWorkflow, page?: 
 
 // --- Callback action handlers ---
 
-async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
-  const res = workflow.toggleWarehouse(invoiceId);
+async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, target?: WarehouseType): Promise<void> {
+  if (!target && workflow.hasWarehouseSplit(invoiceId)) {
+    await ctx.answerCallbackQuery({ text: 'Позиции разложены по двум складам. Выберите общий склад или оставьте как есть.' });
+    await ctx.editMessageReplyMarkup({ reply_markup: createWarehouseKeyboard(invoiceId) }).catch(() => {});
+    return;
+  }
+  const res = workflow.toggleWarehouse(invoiceId, target);
   if (!res.success || !res.cardText) {
     await ctx.answerCallbackQuery({ text: res.error || 'Ошибка смены склада' });
     return;
@@ -213,7 +220,7 @@ async function handleToggleWh(ctx: Context, workflow: InvoiceWorkflow, invoiceId
     // Message text unchanged
   }
   const whName = res.newWarehouse === 'household' ? 'Хоз склад' : 'Склад Кухня';
-  await ctx.answerCallbackQuery({ text: `Склад изменен на: ${whName}` });
+  await ctx.answerCallbackQuery({ text: `Все позиции теперь на складе: ${whName}` });
 }
 
 async function handleViewPhoto(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
@@ -883,31 +890,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     }
   }
 
-  // Access control middleware
-  bot.use(async (ctx, next) => {
-    if (ctx.message?.text === '/id' || ctx.message?.text === '/myid') {
-      await ctx.reply(
-        `🆔 <b>Ваш Telegram ID:</b> <code>${ctx.from?.id}</code>\n\n` +
-        `Скопируйте его и добавьте в файл <code>.env</code>:\n` +
-        `<code>ALLOWED_USER_IDS=${ctx.from?.id}</code>\n\n` +
-        `Бот отвечает только пользователям из этого списка.`,
-        { parse_mode: 'HTML' }
-      );
-      return;
-    }
-
-    // Closed by default: an empty ALLOWED_USER_IDS means nobody, not everybody
-    const allowed = config.telegram.allowedUserIds;
-    if (!ctx.from) return;
-    if (!allowed.includes(ctx.from.id)) {
-      const reason = allowed.length
-        ? '⛔ <b>Доступ ограничен.</b> Этот бот работает в приватном режиме ресторана «Бейни».'
-        : '⛔ <b>Доступ не настроен.</b> Добавьте свой ID в <code>ALLOWED_USER_IDS</code> и перезапустите бота.';
-      await ctx.reply(`${reason}\n\nВаш ID: <code>${ctx.from.id}</code>`, { parse_mode: 'HTML' });
-      return;
-    }
-    await next();
-  });
+  // Access control comes first: nothing below runs for strangers
+  registerStaffAccess(bot, workflow);
 
   // /start command
   bot.command('start', async (ctx) => {
@@ -1014,7 +998,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       '<b>Накладная</b>\n' +
       '• Пришлите фото (можно файлом) или наговорите накладную голосом: «Бойня, 10 кг говядины по 600 на кухню». Фото можно слать пачкой, каждое разбирается отдельно.\n' +
       '• Проверьте карточку и нажмите «Создать в iiko». Бот создаёт только черновик, проводит его человек в iikoWeb.\n' +
-      '• 🔄 Склад переключает Кухня ⇄ Хоз, 🖼 Фото показывает оригинал.\n\n' +
+      '• 🔄 Склад переносит все позиции: Кухня ⇄ Хоз. Склад одной строки меняет правка <code>1: склад хоз</code>. 🖼 Фото показывает оригинал.\n\n' +
       '<b>Правка текстом или голосом</b> (кнопка «Правка в чате»)\n' +
       '• <code>1: 10 кг * 45</code> — количество и цена строки 1\n' +
       '• <code>удалить 2</code> — убрать строку\n' +
@@ -1025,7 +1009,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       '/work — накладные в работе\n' +
       '/sent — отправленные в iiko\n' +
       '/history — последние накладные\n' +
-      '/today — сводка за сегодня\n' +
+      '/today — сводка за день: суммы, поставщики, что ещё не отправлено\n' +
       '/stats — что чаще всего приходится править\n' +
       '/refresh — обновить справочники iiko\n' +
       '/export — выгрузка в CSV для Excel\n' +
@@ -1144,9 +1128,30 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   });
 
   // /today command
+  const dayReply = (day?: string) => {
+    const today = invoiceDateInMoscow();
+    const stats = reports.getDailyStats(day && day < today ? day : today);
+    const keyboard = new InlineKeyboard();
+    for (const offset of [-1, 1]) {
+      const other = new Date(Date.parse(`${stats.date}T00:00:00Z`) + offset * 86_400_000).toISOString().slice(0, 10);
+      const label = `${other.slice(8)}.${other.slice(5, 7)}`;
+      if (other <= today) keyboard.text(offset < 0 ? `‹ ${label}` : `${label} ›`, `today:${other}`);
+    }
+    if (stats.openCount || stats.reviewCount) keyboard.row().text('В работе', 'work_open');
+    return { text: formatDailyStats(stats, stats.date === today), options: { parse_mode: 'HTML' as const, reply_markup: keyboard } };
+  };
   bot.command('today', async (ctx) => {
-    const stats = reports.getDailyStats();
-    await ctx.reply(formatDailyStats(stats), { parse_mode: 'HTML' });
+    const { text, options } = dayReply();
+    await ctx.reply(text, options);
+  });
+  bot.callbackQuery(/^today:(\d{4}-\d{2}-\d{2})$/, async ctx => {
+    await ctx.answerCallbackQuery();
+    const { text, options } = dayReply(ctx.match[1]);
+    try {
+      await ctx.editMessageText(text, options);
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('message is not modified'))) throw err;
+    }
   });
 
   // /stats [days]: how often recognition needs corrections and what fails
@@ -1400,6 +1405,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       switch (action) {
         case 'toggle_wh':
           return await handleToggleWh(ctx, workflow, invoiceId);
+        case 'set_wh':
+          if (extra === 'kitchen' || extra === 'household') return await handleToggleWh(ctx, workflow, invoiceId, extra);
+          await ctx.answerCallbackQuery({ text: 'Неизвестный склад' });
+          return;
         case 'view_photo':
           return await handleViewPhoto(ctx, workflow, invoiceId);
         case 'undo':

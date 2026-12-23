@@ -190,19 +190,24 @@ async function main() {
       workflow.sendQueue.start(event => showSendQueueEvent(bot, workflow, event));
       workflow.draftSearch.start(event => showDraftSearch(bot, workflow, event));
       try {
-        await bot.api.setMyCommands([
+        const commands = [
           { command: 'work', description: 'Накладные в работе' },
           { command: 'sent', description: 'Отправленные в iiko' },
           { command: 'new', description: 'Начать новую накладную' },
           { command: 'webapp', description: '📱 Сенсорный редактор (Mini App)' },
-          { command: 'today', description: '📊 Сводка за сегодня' },
+          { command: 'today', description: '📊 Сводка за день' },
           { command: 'stats', description: '📈 Качество распознавания и сбои' },
           { command: 'refresh', description: '🔄 Обновить справочники iiko' },
           { command: 'history', description: '📋 Последние накладные' },
           { command: 'invoice', description: '🔎 Открыть накладную по номеру' },
           { command: 'export', description: '📥 Выгрузка накладных в CSV' },
           { command: 'help', description: 'ℹ️ Справка и форматы' }
-        ]);
+        ];
+        await bot.api.setMyCommands(commands);
+        if (adminId !== null) {
+          await bot.api.setMyCommands([...commands, { command: 'access', description: '👥 Доступ сотрудников' }],
+            { scope: { type: 'chat', chat_id: adminId } });
+        }
         console.log('📋 Зарегистрированы команды бота в Telegram');
       } catch (err) {
         console.warn('⚠️ Не удалось установить команды:', err);

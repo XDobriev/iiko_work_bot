@@ -142,6 +142,14 @@ export function createRejectConfirmKeyboard(invoiceId: number): InlineKeyboard {
     .text('Не отклонять', `reject_no:${invoiceId}`);
 }
 
+/** Lines of the invoice go to both warehouses, so the user picks one instead of losing the split by accident. */
+export function createWarehouseKeyboard(invoiceId: number): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('🍽 Всё на Кухню', `set_wh:${invoiceId}:kitchen`)
+    .text('🏠 Всё на Хоз склад', `set_wh:${invoiceId}:household`).row()
+    .text('Оставить по складам', `confirm_no:${invoiceId}`);
+}
+
 export function createIikoReviewKeyboard(invoiceId: number, token: string, hasPhoto = false, search?: DraftSearch): InlineKeyboard {
   const keyboard = new InlineKeyboard();
   const number = search?.outcome.status === 'found' ? search.outcome.document.number : undefined;

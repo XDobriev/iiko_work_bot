@@ -192,9 +192,9 @@ export class InvoiceMutationEngine {
     return asErrorResult(res);
   }
 
-  public toggleWarehouse(invoiceId: number): ToggleWarehouseResult {
+  public toggleWarehouse(invoiceId: number, target?: WarehouseType): ToggleWarehouseResult {
     const res = this.commitSync<{ newWarehouse: WarehouseType }>(invoiceId, current => {
-      const toggled = toggleInvoiceWarehouse(current);
+      const toggled = toggleInvoiceWarehouse(current, target);
       return { ok: true, next: toggled.data, newWarehouse: toggled.warehouse, message: 'Склад переключён' };
     });
     return asErrorResult(res);
