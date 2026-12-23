@@ -4014,6 +4014,8 @@
           body: JSON.stringify(body)
         });
         const json = await res.json().catch(() => ({}));
+        // Our server always explains a refusal. Without a message this is a proxy that did not wait for the answer.
+        if (!res.ok && !json.message) throw new Error(`HTTP ${res.status}`);
         if (res.ok && json.success) {
           shouldReload = true;
           photoRotations.set(id, 0);
@@ -4025,13 +4027,32 @@
           showToast(json.message || 'Не удалось перераспознать накладную', '⚠️');
         }
       } catch {
-        showToast('Ошибка сети при перераспознавании', '❌');
+        const current = await invoiceOnServer(id);
+        if (current && current.version !== invoiceVersion) {
+          shouldReload = true; // replacing the edits was confirmed before the start
+          photoRotations.set(id, 0);
+          revokeCabinetThumb(id);
+          showToast('Связь прервалась, но накладная обновилась. Проверьте позиции.', '⚠️');
+        } else {
+          showToast(current ? 'Связь прервалась, распознавание может ещё идти. Откройте накладную заново через минуту.'
+            : 'Нет связи с сервером. Проверьте интернет и откройте накладную заново.', '⚠️');
+        }
       } finally {
         isSending = false;
         container.inert = false;
         if (!shouldReload) applyPhotoTransform();
       }
       if (shouldReload) await loadInvoiceData(id);
+    }
+
+    // The answer to an action was lost: the server may have done it anyway. Null means there is still no connection.
+    async function invoiceOnServer(id) {
+      try {
+        const res = await apiFetch(`/api/invoice/${id}?includeReferences=0`);
+        return res.ok ? await res.json() : null;
+      } catch {
+        return null;
+      }
     }
 
     async function rejectCurrentInvoice() {
@@ -4042,20 +4063,26 @@
       const container = document.querySelector('.container');
       container.inert = true;
       let rejected = false;
+      let problem = '';
       try {
-        const res = await apiFetch(`/api/invoice/${id}/reject`, { method: 'POST' });
-        const json = await res.json().catch(() => ({}));
-        rejected = res.ok && json.success;
+        try {
+          const res = await apiFetch(`/api/invoice/${id}/reject`, { method: 'POST' });
+          const json = await res.json().catch(() => ({}));
+          rejected = res.ok && json.success;
+          problem = json.message || 'Не удалось отклонить накладную';
+        } catch {
+          const status = (await invoiceOnServer(id))?.status;
+          rejected = status === 'rejected';
+          problem = status ? 'Связь прервалась, накладная не отклонена. Попробуйте ещё раз.' : 'Нет связи с сервером. Проверьте интернет и повторите.';
+        }
         if (rejected) {
           haptic('warning');
           showToast(`Накладная #${id} отклонена`, '🗑');
           clearDirty();
           await refreshRecentInvoices(true);
         } else {
-          showToast(json.message || 'Не удалось отклонить накладную', '⚠️');
+          showToast(problem, '⚠️');
         }
-      } catch {
-        showToast('Ошибка сети при отклонении накладной', '❌');
       } finally {
         isSending = false;
         container.inert = false;
@@ -4070,19 +4097,25 @@
       const container = document.querySelector('.container');
       container.inert = true;
       let restored = false;
+      let problem = '';
       try {
-        const res = await apiFetch(`/api/invoice/${id}/restore`, { method: 'POST' });
-        const json = await res.json().catch(() => ({}));
-        restored = res.ok && json.success;
+        try {
+          const res = await apiFetch(`/api/invoice/${id}/restore`, { method: 'POST' });
+          const json = await res.json().catch(() => ({}));
+          restored = res.ok && json.success;
+          problem = json.message || 'Не удалось вернуть накладную';
+        } catch {
+          const status = (await invoiceOnServer(id))?.status;
+          restored = Boolean(status) && status !== 'rejected';
+          problem = status ? 'Связь прервалась, накладная не возвращена. Попробуйте ещё раз.' : 'Нет связи с сервером. Проверьте интернет и повторите.';
+        }
         if (restored) {
           haptic('success');
           showToast(`Накладная #${id} снова в работе`, '↩️');
           await refreshRecentInvoices(true);
         } else {
-          showToast(json.message || 'Не удалось вернуть накладную', '⚠️');
+          showToast(problem, '⚠️');
         }
-      } catch {
-        showToast('Ошибка сети при возврате накладной', '❌');
       } finally {
         isSending = false;
         container.inert = false;
@@ -4168,6 +4201,7 @@
       container.inert = true;
       let merged = false;
       let stale = false;
+      let lost = false;
       try {
         const res = await apiFetch(`/api/invoice/${targetId}/merge`, {
           method: 'POST',
@@ -4189,17 +4223,23 @@
           showToast(json.message || 'Не удалось объединить накладные', '⚠️');
         }
       } catch {
-        showToast('Ошибка сети при объединении накладных', '❌');
+        lost = true;
+        showToast('Связь прервалась. Проверяем, объединились ли накладные…', '⚠️');
       } finally {
         isSending = false;
         container.inert = false;
       }
       if (merged) await loadInvoiceData(targetId);
-      if (stale) {
+      if (stale || lost) {
         // Merging starts only without unsaved edits, so nothing is lost by reloading.
+        // Without an answer the server may already have merged them: show what it really has.
+        const versionBefore = invoiceVersion;
         await refreshRecentInvoices(true);
         await loadInvoiceData(targetId);
-        if (invoiceId === targetId) showToast('Накладная изменилась, загружена свежая версия. Проверьте её и объедините ещё раз.', '⚠️');
+        if (invoiceId !== targetId) return; // the loading error is already on screen
+        if (stale) showToast('Накладная изменилась, загружена свежая версия. Проверьте её и объедините ещё раз.', '⚠️');
+        else if (invoiceVersion === versionBefore) showToast('Связь прервалась, накладные не объединены. Попробуйте ещё раз.', '⚠️');
+        else showToast('Связь прервалась, но накладная обновилась. Проверьте, добавились ли позиции.', '⚠️');
       }
     }
 

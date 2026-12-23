@@ -2205,3 +2205,118 @@ test('Playwright: a save without connection keeps the edits and can be repeated 
   await message.filter({ hasText: 'Сохранено в базу' }).waitFor();
   assert.equal(repo.getInvoiceData(invoiceId)!.notes, 'оплата наличными');
 });
+
+test('Playwright: after a merge without an answer the editor shows what the server really has', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (name: string) => repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name, qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
+  }, { userId: 123, chatId: 123 }).invoiceId;
+  const target = save('Лук');
+  const source = save('Рис');
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  page.on('dialog', dialog => dialog.accept());
+  let reached = false;
+  await page.route(`**/api/invoice/${target}/merge`, async route => {
+    if (reached) workflow.mergeInvoices(target, source);
+    return route.abort();
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${target}`);
+  await page.locator('#btn-merge-toggle').click();
+  const message = page.locator('#toast.show #toast-text');
+  const merge = () => page.evaluate(() => (window as any).applyMergeInvoice());
+
+  await merge();
+  await message.filter({ hasText: 'не объединены' }).waitFor();
+  assert.equal(await page.locator('.item-card').count(), 1);
+
+  reached = true;
+  await page.locator('#btn-merge-toggle').click();
+  await merge();
+  await message.filter({ hasText: 'накладная обновилась' }).waitFor();
+  assert.equal(await page.locator('.item-card').count(), 2);
+});
+
+test('Playwright: declining and restoring without an answer show the real status and keep unsaved edits', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
+  }, { userId: 123, chatId: 123 });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  page.on('dialog', dialog => dialog.accept());
+  let reached = false;
+  await page.route('**/api/invoice/*/{reject,restore}', route => {
+    if (reached && route.request().url().endsWith('/reject')) workflow.rejectInvoice(invoiceId);
+    if (reached && route.request().url().endsWith('/restore')) workflow.restoreInvoice(invoiceId);
+    return route.abort();
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  const message = page.locator('#toast.show #toast-text');
+  const badge = page.locator('#status-badge');
+
+  await page.locator('#notes-input').fill('оплата наличными');
+  await page.evaluate(() => (window as any).rejectCurrentInvoice());
+  await message.filter({ hasText: 'накладная не отклонена' }).waitFor();
+  assert.equal(await page.locator('#notes-input').inputValue(), 'оплата наличными');
+  assert.equal(await badge.textContent(), 'Черновик');
+
+  reached = true;
+  await page.evaluate(() => (window as any).rejectCurrentInvoice());
+  await badge.filter({ hasText: 'Отклонена' }).waitFor();
+
+  reached = false;
+  await page.evaluate(() => (window as any).restoreCurrentInvoice());
+  await message.filter({ hasText: 'накладная не возвращена' }).waitFor();
+  assert.equal(await badge.textContent(), 'Отклонена');
+
+  reached = true;
+  await page.evaluate(() => (window as any).restoreCurrentInvoice());
+  await badge.filter({ hasText: 'Черновик' }).waitFor();
+});
+
+test('Playwright: after a recognition without an answer the editor shows the lines the server has', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const data = (name: string): InvoiceData => ({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name, qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
+  });
+  const { invoiceId } = repo.saveInvoice(data('Лук'), { userId: 123, chatId: 123 });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  page.on('dialog', dialog => dialog.accept());
+  let finished = false;
+  await page.route(`**/api/invoice/${invoiceId}/reprocess`, route => {
+    if (!finished) return route.abort();
+    repo.updateInvoiceData(invoiceId, data('Морковь'));
+    return route.fulfill({ status: 504, contentType: 'text/html', body: '<h1>Gateway Timeout</h1>' });
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const name = page.locator('.item-name-input').first();
+  await name.fill('Лук репчатый');
+  const message = page.locator('#toast.show #toast-text');
+
+  await page.evaluate(() => (window as any).reprocessInvoicePhoto());
+  await message.filter({ hasText: 'распознавание может ещё идти' }).waitFor();
+  assert.equal(await name.inputValue(), 'Лук репчатый', 'nothing changed on the server, the edits stay');
+
+  finished = true;
+  await page.evaluate(() => (window as any).reprocessInvoicePhoto());
+  await message.filter({ hasText: 'накладная обновилась' }).waitFor();
+  await page.waitForFunction(() => (document.querySelector('.item-name-input') as HTMLInputElement).value === 'Морковь');
+});
