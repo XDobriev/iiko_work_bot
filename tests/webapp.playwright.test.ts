@@ -2407,3 +2407,393 @@ test('Playwright: after a recognition without an answer the editor shows the lin
   await message.filter({ hasText: 'накладная обновилась' }).waitFor();
   await page.waitForFunction(() => (document.querySelector('.item-name-input') as HTMLInputElement).value === 'Морковь');
 });
+
+test('Playwright: invoice number and date fields stay on one line on any screen', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor({ timeout: 5000 });
+  // The second date brings a hint under the fields
+  for (const typed of ['16.11.2026', '31.11.2026']) {
+    await page.locator('#date-input').fill(typed);
+    await page.locator('#date-input').blur();
+    assert.equal(await page.locator('#date-status').getByText('Такой даты нет').isVisible(), typed === '31.11.2026');
+    for (const width of [320, 390, 1000]) {
+      await page.setViewportSize({ width, height: 640 });
+      const number = (await page.locator('#supplier-number-input').boundingBox())!;
+      const date = (await page.locator('#date-input').boundingBox())!;
+      assert.ok(Math.abs(number.y - date.y) < 1, `${width}px: ${number.y} and ${date.y}`);
+    }
+  }
+});
+
+test('Playwright: a clear date is completed and an impossible one is reported before sending', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor({ timeout: 5000 });
+  const date = page.locator('#date-input');
+  const chip = page.locator('.readiness-chip', { hasText: 'Исправить дату' });
+
+  for (const typed of ['7.3.26', '07,03,2026', '07/03/26', '07 03 2026', '2026-03-07']) {
+    await date.fill(typed);
+    await date.blur();
+    assert.equal(await date.inputValue(), '07.03.2026', typed);
+    assert.equal(await chip.count(), 0, typed);
+  }
+  for (const typed of ['32.13.2026', '29.02.2026', '00.01.2026', '16.11.226', 'завтра']) {
+    await date.fill(typed);
+    await date.blur();
+    assert.equal(await date.inputValue(), typed, 'an unclear date is left for the user');
+    assert.equal(await chip.count(), 1, typed);
+    assert.equal(await date.getAttribute('aria-invalid'), 'true');
+  }
+  await chip.click();
+  assert.equal(await page.evaluate(() => document.activeElement?.id), 'date-input');
+
+  // Saving without leaving the field completes the date too
+  await date.fill('7.3.26');
+  await page.evaluate('saveInvoice()');
+  await page.locator('#toast.show').waitFor({ timeout: 5000 });
+  assert.equal(repo.getInvoice(invoiceId)?.data.date, '07.03.2026');
+});
+
+test('Playwright: an empty cabinet search explains itself and offers the next step', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (supplier: string) => repo.saveInvoice({ date: '16.11.2026', supplier, warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }).invoiceId;
+  save('Старый поставщик');
+  for (let index = 0; index < 199; index++) save('ООО Ферма');
+  repo.updateInvoiceStatus(save('ИП Молочный двор'), 'synced', '0001');
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/`);
+  await page.locator('.cabinet-card').first().waitFor({ timeout: 5000 });
+  const empty = page.locator('#cabinet-list .cabinet-empty');
+  const search = page.locator('#cabinet-search');
+
+  await page.locator('[data-filter="rejected"]').click();
+  assert.equal(await empty.innerText(), 'Отклонённых накладных нет.');
+
+  await page.locator('[data-filter="work"]').click();
+  await search.fill('молочный');
+  await empty.getByRole('button', { name: 'Показать на вкладке «Все» (1)' }).click();
+  assert.equal(await page.locator('.cabinet-card').count(), 1);
+
+  await search.fill('старый поставщик');
+  assert.match(await empty.innerText(), /последним 200 накладным/);
+  await search.fill(`<b>${'длинный'.repeat(20)}</b>`);
+  assert.equal(await empty.locator('b').count(), 0, 'the query is shown as text');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await empty.getByRole('button', { name: 'Сбросить поиск' }).click();
+  assert.equal(await search.inputValue(), '');
+  assert.equal(await page.locator('.cabinet-card').count(), 200);
+});
+
+test('Playwright: cabinet numbers appear only when known and say when the list is cut', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = () => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  save();
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  let fail = true;
+  await page.route('**/api/invoices/recent*', route => fail ? route.fulfill({ status: 500, body: '{}' }) : route.fallback());
+  const title = page.locator('.cabinet-title');
+  const work = page.locator('[data-filter="work"]');
+
+  await page.goto(`${webAppOrigin}/`);
+  const retry = page.locator('#cabinet-list').getByRole('button', { name: 'Повторить' });
+  await retry.waitFor({ timeout: 5000 });
+  assert.equal(await title.innerText(), 'Накладные', 'a failed load is not an empty list');
+  assert.equal(await work.innerText(), 'В работе');
+
+  fail = false;
+  await retry.click();
+  await page.locator('.cabinet-card').first().waitFor({ timeout: 5000 });
+  assert.equal(await title.innerText(), 'Накладные (1)');
+  assert.equal(await work.innerText(), 'В работе (1)');
+  assert.equal(await page.locator('.cabinet-limit-note').count(), 0);
+
+  for (let index = 0; index < 200; index++) save();
+  await page.locator('#cabinet-refresh-btn').click();
+  await page.locator('.cabinet-limit-note').waitFor({ timeout: 5000 });
+  assert.equal(await title.innerText(), 'Последние накладные (200)');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+});
+
+test('Playwright: every cabinet tab is visible without scrolling sideways', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/`);
+  await page.locator('.cabinet-card').first().waitFor({ timeout: 5000 });
+  for (const width of [320, 390, 1000]) {
+    await page.setViewportSize({ width, height: 640 });
+    const cut = await page.locator('.cabinet-tab').evaluateAll(tabs => {
+      const box = document.querySelector('#cabinet-tabs')!.getBoundingClientRect();
+      return tabs.filter(tab => {
+        const { left, right } = tab.getBoundingClientRect();
+        return left < box.left - 1 || right > box.right + 1 || tab.scrollWidth > tab.clientWidth;
+      }).map(tab => tab.textContent);
+    });
+    assert.deepEqual(cut, [], `${width}px`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+  }
+});
+
+test('Playwright: closing an invoice returns to the same place in the list', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  for (let index = 0; index < 40; index++) {
+    repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+      items: ['Лук', 'Соль', 'Рис'].map(name => ({ name, qty: 1, price: 100, sum: 100, unit: 'кг' })) });
+  }
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/`);
+  const card = page.locator('.cabinet-card[data-invoice-id="5"]');
+  await card.waitFor({ timeout: 5000 });
+  await card.evaluate(element => element.scrollIntoView({ block: 'center' }));
+  const before = (await card.boundingBox())!.y;
+
+  await card.click();
+  await page.locator('#item-card-0').waitFor({ timeout: 5000 });
+  assert.equal(await page.evaluate(() => window.scrollY), 0, 'an invoice opens from its top');
+
+  await page.evaluate(() => window.scrollTo(0, 300));
+  // Even without a connection the whole list is still there, not only the latest invoices
+  await page.route('**/api/invoices/recent*', route => route.abort());
+  await page.locator('#btn-open-cabinet').evaluate(button => (button as HTMLButtonElement).click());
+  await page.locator('#toast.show').waitFor({ timeout: 5000 });
+  assert.ok(Math.abs((await card.boundingBox())!.y - before) < 2);
+  assert.equal(await page.locator('.cabinet-card').count(), 40);
+  assert.equal(await page.locator('.cabinet-title').innerText(), 'Накладные (40)');
+});
+
+test('Playwright: the next invoice opens from its top, saving keeps the place', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = () => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 300,
+    items: ['Лук', 'Соль', 'Рис'].map(name => ({ name, qty: 1, price: 100, sum: 100, unit: 'кг' })) }).invoiceId;
+  const next = save();
+  const rejected = save();
+  repo.updateInvoiceStatus(rejected, 'rejected');
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${rejected}`);
+  await page.locator('#btn-post-next-work').click();
+  await page.locator('#invoice-id-display', { hasText: `#${next}` }).waitFor({ timeout: 5000 });
+  await page.waitForFunction(() => window.scrollY === 0, undefined, { timeout: 5000 });
+
+  await page.locator('#notes-input').fill('без возврата тары');
+  await page.evaluate(() => window.scrollTo(0, 500));
+  await page.evaluate('saveInvoice()');
+  await page.locator('#toast.show').waitFor({ timeout: 5000 });
+  assert.ok(await page.evaluate(() => window.scrollY) > 400);
+  assert.equal(repo.getInvoice(next)?.data.notes, 'без возврата тары');
+});
+
+test('Playwright: the invoice switcher is a whole button on the narrowest phone', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (supplier: string) => repo.saveInvoice({ date: '16.11.2026', supplier, warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }).invoiceId;
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  const box = page.locator('#invoice-picker-box');
+  const first = save('Общество с ограниченной ответственностью «Агропромышленный комплекс»');
+  await page.goto(`${webAppOrigin}/?invoiceId=${first}`);
+  await page.locator('#item-card-0').waitFor({ timeout: 5000 });
+  assert.equal(await box.isHidden(), true, 'nothing to switch to');
+
+  const second = save('Рыбный мир');
+  repo.updateInvoiceStatus(first, 'needs_review');
+  await page.reload();
+  await box.waitFor({ timeout: 5000 });
+  const layout = await page.evaluate(() => {
+    const button = document.querySelector('#invoice-picker-box')!;
+    const select = document.querySelector('#invoice-picker')!.getBoundingClientRect();
+    const label = button.querySelector('span')!.getBoundingClientRect();
+    const { width, height, left, right, top } = button.getBoundingClientRect();
+    return { cut: label.width < 40 || label.left < left || label.right > right, width, height, selectWidth: select.width, selectHeight: select.height,
+      hit: document.elementFromPoint(left + width / 2, top + height / 2)?.id, page: document.documentElement.scrollWidth };
+  });
+  assert.equal(layout.cut, false);
+  assert.ok(layout.height >= 43.5 && layout.selectHeight >= 43.5 && layout.selectWidth >= 60, JSON.stringify(layout));
+  assert.equal(layout.hit, 'invoice-picker', 'a tap opens the native list');
+  assert.equal(layout.page, 320);
+
+  assert.match(await page.locator('#invoice-picker').textContent() ?? '', /Рыбный мир · 100/);
+  await page.locator('#invoice-picker').selectOption(String(second));
+  await page.locator('#invoice-id-display', { hasText: `#${second}` }).waitFor({ timeout: 5000 });
+});
+
+test('Playwright: the next button walks through every invoice in work', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = () => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }).invoiceId;
+  for (let index = 0; index < 4; index++) save();
+  repo.updateInvoiceStatus(3, 'synced', '0001');
+  // More finished invoices than an opened one brings with it
+  for (let index = 0; index < 16; index++) repo.updateInvoiceStatus(save(), 'rejected');
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=4`);
+  const next = page.locator('#btn-next-work');
+  for (const [label, opened] of [['Далее #2 (2) →', 2], ['Далее #1 (2) →', 1], ['Далее #4 (2) →', 4], ['Далее #2 (2) →', 2]] as const) {
+    // The list is complete at once, not after the periodic refresh
+    await next.filter({ hasText: label }).waitFor({ timeout: 3000 });
+    await next.click();
+    await page.locator('#invoice-id-display').filter({ hasText: new RegExp(`^#${opened}$`) }).waitFor({ timeout: 5000 });
+  }
+});
+
+test('Playwright: every problem of a long invoice can be reached from the list above the items', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (lines: number) => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: Array.from({ length: lines }, (_, index) => ({ name: `Товар ${index + 1}`, qty: 2, price: 50, sum: 170, unit: 'кг' })) }).invoiceId;
+  save(14);
+  save(9);
+  const context = await browser.newContext({ viewport: { width: 360, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=1`);
+  const chips = page.locator('.readiness-chip');
+  const more = page.locator('.readiness-more');
+  await more.waitFor({ timeout: 5000 });
+  assert.equal(await more.textContent(), 'Показать ещё 6');
+  assert.equal(await chips.count(), 9);
+  await more.click();
+  assert.equal(await more.count(), 0);
+  assert.equal(await chips.count(), 14);
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), '№9: сумма');
+  await chips.last().click();
+  await page.waitForFunction(() => {
+    const top = document.querySelector('#item-card-13')!.getBoundingClientRect().top;
+    return top >= 0 && top < innerHeight / 2;
+  }, undefined, { timeout: 5000 });
+  // Nine problems fit without a button that would hide only one of them
+  await page.goto('about:blank');
+  await page.goto(`${webAppOrigin}/?invoiceId=2`);
+  await chips.first().waitFor({ timeout: 5000 });
+  assert.equal(await chips.count(), 9);
+  assert.equal(await more.count(), 0);
+});
+
+test('Playwright: checking sent invoices goes on with the next ones instead of repeating the first', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }] }) });
+  for (let index = 0; index < 35; index++) {
+    const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+      items: [{ name: 'Лук', iiko_product_id: 'onion', qty: 1, price: 100 + index, sum: 100 + index, unit: 'кг' }] });
+    assert.equal((await workflow.confirmAndSync(invoiceId)).success, true);
+  }
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-check-sent';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  const asked: number[][] = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/api/invoices/check-sent')) asked.push(request.postDataJSON().invoiceIds);
+  });
+  await page.goto(`${webAppOrigin}/?view=cabinet`);
+  await page.locator('.cabinet-tab[data-filter="synced"]').click();
+  const button = page.locator('#btn-check-sent-batch');
+  for (const label of ['Сверить ещё 15 (осталось 20)', 'Сверить ещё 5', 'Сверить статусы с iiko', 'Сверить статусы с iiko']) {
+    const answer = page.waitForResponse(response => response.url().endsWith('/api/invoices/check-sent'), { timeout: 5000 });
+    await button.click();
+    await answer;
+    await page.waitForFunction(text => {
+      const btn = document.querySelector<HTMLButtonElement>('#btn-check-sent-batch')!;
+      return !btn.disabled && btn.textContent === `🔍 ${text}`;
+    }, label, { timeout: 5000 });
+  }
+  const range = (from: number, to: number) => Array.from({ length: from - to + 1 }, (_, index) => from - index);
+  // After the last ones it starts over with those checked longest ago
+  assert.deepEqual(asked, [range(35, 21), range(20, 6), range(5, 1).concat(range(35, 26)), range(25, 11)]);
+});
+
+test('Playwright: checking sent invoices tells when iiko did not answer', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  for (let index = 0; index < 3; index++) {
+    const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+      items: [{ name: 'Лук', iiko_product_id: 'onion', qty: 1, price: 100 + index, sum: 100 + index, unit: 'кг' }] });
+    assert.equal((await workflow.confirmAndSync(invoiceId)).success, true);
+  }
+  const read = iiko.getDocument.bind(iiko);
+  let answers = 0;
+  iiko.getDocument = async id => {
+    if (answers-- > 0) return read(id);
+    throw new Error('iiko is down');
+  };
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-check-failed';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?view=cabinet`);
+  await page.locator('.cabinet-tab[data-filter="synced"]').click();
+  for (const [working, message, label, icon] of [
+    [0, 'Сверить не удалось. Причина указана в карточках.', 'Сверить статусы с iiko', '⚠️'],
+    [1, 'Сверено 1 из 3, с ошибкой: 2', 'Сверить ещё 2', '⚠️'],
+    [3, 'Сверено накладных: 3', 'Сверить статусы с iiko', '✅']
+  ] as const) {
+    answers = working;
+    await page.locator('#btn-check-sent-batch').click();
+    await page.locator('#toast-text').filter({ hasText: message }).waitFor({ timeout: 5000 });
+    assert.equal(await page.locator('#toast-icon').innerText(), icon);
+    await page.locator('#btn-check-sent-batch').filter({ hasText: label }).waitFor({ timeout: 5000 });
+  }
+});
