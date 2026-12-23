@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from 'node:sqlite';
 
 const MINUTE_MS = 60 * 1000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -8,6 +8,8 @@ const DAY_MS = 24 * HOUR_MS;
 const MSK_OFFSET_MS = 3 * HOUR_MS;
 /** Telegram Bot API limit for documents sent by a bot. */
 const TELEGRAM_DOCUMENT_LIMIT_BYTES = 50 * 1024 * 1024;
+/** Daily copies kept on the server; older ones are deleted. */
+const KEEP_DAILY_COPIES = 7;
 
 /** Delivers a backup file somewhere outside the server (Telegram in production). */
 export interface BackupSender {
@@ -47,6 +49,17 @@ export function createSnapshot(db: DatabaseSync, dir: string, now = new Date()):
   return file;
 }
 
+/** Nobody looks at the daily copy, so a damaged one must be noticed right away. */
+function checkSnapshot(file: string): void {
+  const copy = new DatabaseSync(file, { readOnly: true });
+  try {
+    const result = Object.values(copy.prepare('PRAGMA quick_check(1)').get() ?? {})[0];
+    if (result !== 'ok') throw new Error(`копия повреждена: ${result}`);
+  } finally {
+    copy.close();
+  }
+}
+
 /** Milliseconds until the next `hourMsk`:00 in Moscow time, strictly in the future. */
 export function msUntilNextRun(now: Date, hourMsk: number): number {
   const mskNow = now.getTime() + MSK_OFFSET_MS;
@@ -62,18 +75,21 @@ export interface DailyBackupOptions {
   chatId: number;
   hourMsk: number;
   tmpDir: string;
+  /** Daily copies stay here. Not tmpDir: /backup deletes its file after sending. */
+  dailyDir: string;
+  /** Called when the daily copy failed twice in a row. */
+  onFailure?: (reason: string) => Promise<void>;
   log?: (message: string) => void;
   now?: () => Date;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
 }
 
-/** Sends a database snapshot to the admin once a day, with one retry an hour after a failure. */
+/** Keeps a daily database copy on the server and stays silent unless it fails twice. /backup sends a copy on demand. */
 export class DailyBackup {
   private timer: unknown = null;
   private running = false;
-  /** Bumped by start()/stop(): a run from an older generation must not schedule anything. */
-  private generation = 0;
+  private lastError = '';
   private readonly log: (message: string) => void;
   private readonly now: () => Date;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
@@ -129,35 +145,57 @@ export class DailyBackup {
     }
   }
 
+  /** Makes the daily copy, checks it and deletes old ones. Sends nothing. Never throws. */
+  runDaily(now = this.now()): boolean {
+    let file: string | null = null;
+    try {
+      file = createSnapshot(this.opts.db, this.opts.dailyDir, now);
+      checkSnapshot(file);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      this.log(`⚠️ Резервная копия не создана: ${this.lastError}`);
+      try {
+        if (file) removeFile(file); // a damaged copy must not push out a good one
+      } catch { /* the failure is already reported */ }
+      return false;
+    }
+    try {
+      const copies = fs.readdirSync(this.opts.dailyDir).filter(name => /^invoices-\d{4}-\d{2}-\d{2}\.db$/.test(name)).sort();
+      for (const name of copies.slice(0, -KEEP_DAILY_COPIES)) removeFile(path.join(this.opts.dailyDir, name));
+    } catch (err) {
+      this.log(`⚠️ Не удалось удалить старые копии: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return true;
+  }
+
   start(): void {
     this.stop();
     this.schedule(msUntilNextRun(this.now(), this.opts.hourMsk), false);
   }
 
   stop(): void {
-    this.generation++;
     if (this.timer !== null) this.clearTimer(this.timer);
     this.timer = null;
   }
 
   private schedule(ms: number, isRetry: boolean): void {
-    const generation = this.generation;
     this.timer = this.setTimer(() => {
       if (this.running) {
-        // A manual /backup is already sending today's copy: just plan the next day.
-        // If that manual run fails, the admin sees its error and can repeat /backup; no auto retry.
-        this.schedule(msUntilNextRun(new Date(this.now().getTime() + MINUTE_MS), this.opts.hourMsk) + MINUTE_MS, false);
+        // /backup is sending its own copy right now; the daily one is still needed on the server.
+        this.schedule(MINUTE_MS, isRetry);
         return;
       }
-      void this.runOnce().then(ok => {
-        if (generation !== this.generation) return;
-        if (!ok && !isRetry) {
-          this.schedule(HOUR_MS, true);
-        } else {
-          // +1 minute: a timer that fires slightly early must not schedule today's run again
-          this.schedule(msUntilNextRun(new Date(this.now().getTime() + MINUTE_MS), this.opts.hourMsk) + MINUTE_MS, false);
-        }
-      });
+      const ok = this.runDaily();
+      if (!ok && !isRetry) {
+        this.schedule(HOUR_MS, true);
+        return;
+      }
+      if (!ok) {
+        void this.opts.onFailure?.(this.lastError).catch(err =>
+          this.log(`⚠️ Не удалось сообщить о сбое резервной копии: ${err instanceof Error ? err.message : String(err)}`));
+      }
+      // +1 minute: a timer that fires slightly early must not schedule today's run again
+      this.schedule(msUntilNextRun(new Date(this.now().getTime() + MINUTE_MS), this.opts.hourMsk) + MINUTE_MS, false);
     }, ms);
   }
 }

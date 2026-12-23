@@ -719,8 +719,8 @@ async function handleModelsOverviewCallback(ctx: Context, reports: InvoiceReport
 const backupsByApi = new WeakMap<Bot['api'], DailyBackup>();
 
 /**
- * Database backup delivered to the admin as a Telegram document. One instance per bot,
- * shared by the daily schedule and /backup, so their runs never overlap.
+ * Database backup: a silent daily copy on the server and a Telegram document on /backup.
+ * One instance per bot, so the two never overlap.
  */
 export function createTelegramBackup(api: Bot['api'], adminId: number): DailyBackup {
   const existing = backupsByApi.get(api);
@@ -730,6 +730,12 @@ export function createTelegramBackup(api: Bot['api'], adminId: number): DailyBac
     chatId: adminId,
     hourMsk: config.backup.hourMsk,
     tmpDir: path.join(path.dirname(config.db.path), 'backups'),
+    dailyDir: path.join(path.dirname(config.db.path), 'backups', 'daily'),
+    // Without sound: the copy is made at night.
+    onFailure: async reason => {
+      await api.sendMessage(adminId, `⚠️ Резервная копия базы не создаётся: ${reason}\n\nБот пробовал дважды и повторит завтра. Проверьте место на диске сервера. Копию можно запросить командой /backup.`,
+        { disable_notification: true });
+    },
     sender: {
       async sendDocument(chatId, filePath, caption) {
         // Buffer, not a path: no read stream keeps the temp file open after sending

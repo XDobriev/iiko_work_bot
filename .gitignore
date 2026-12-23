@@ -33,7 +33,6 @@ Thumbs.db
 temp/
 tmp/
 .playwright-mcp/
-cloudflared.exe
 
 # Local agent notes
 *.handoff.md
