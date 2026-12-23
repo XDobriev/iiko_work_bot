@@ -155,12 +155,12 @@ async function main() {
     }
   }
 
-  // 7. Daily database backup to the admin
+  // 7. Silent daily database copy on the server, the admin hears only about failures
   const adminId = backupAdminId();
   const dailyBackup = config.backup.enabled && adminId !== null ? createTelegramBackup(bot.api, adminId) : null;
   if (dailyBackup) {
     dailyBackup.start();
-    console.log(`🗄 Резервная копия базы: ежедневно в ${config.backup.hourMsk}:00 МСК пользователю ${adminId}`);
+    console.log(`🗄 Резервная копия базы: ежедневно в ${config.backup.hourMsk}:00 МСК на сервере, о сбое бот напишет пользователю ${adminId}`);
   } else {
     console.log('ℹ️ Резервная копия базы выключена (BACKUP_ENABLED=false или пуст ALLOWED_USER_IDS)');
   }

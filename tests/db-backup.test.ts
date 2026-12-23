@@ -56,7 +56,7 @@ test('DailyBackup.runOnce sends the snapshot to the admin and removes the temp f
     }
   };
 
-  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, log: () => {} });
+  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, dailyDir: path.join(dir, 'daily'), log: () => {} });
   const ok = await backup.runOnce(new Date('2026-12-03T00:00:00Z'));
 
   assert.strictEqual(ok, true);
@@ -76,7 +76,7 @@ test('DailyBackup.runOnce reports failure without throwing and cleans up', async
     }
   };
 
-  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, log: m => errors.push(m) });
+  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, dailyDir: path.join(dir, 'daily'), log: m => errors.push(m) });
   const ok = await backup.runOnce(new Date('2026-12-03T00:00:00Z'));
 
   assert.strictEqual(ok, false);
@@ -84,45 +84,10 @@ test('DailyBackup.runOnce reports failure without throwing and cleans up', async
   assert.deepStrictEqual(fs.readdirSync(dir), []);
 });
 
-test('DailyBackup retries once an hour after a failed scheduled run', async () => {
-  const dir = tempDir();
-  let calls = 0;
-  const sender: BackupSender = {
-    async sendDocument() {
-      calls++;
-      if (calls === 1) throw new Error('network down');
-    }
-  };
-  const timers: { ms: number; fn: () => void }[] = [];
-  const backup = new DailyBackup({
-    db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, log: () => {},
-    now: () => new Date('2026-12-03T00:00:00Z'),
-    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-    clearTimer: () => {}
-  });
-
-  backup.start();
-  assert.strictEqual(timers.length, 1);
-  assert.strictEqual(timers[0].ms, 24 * 60 * 60 * 1000);
-
-  timers[0].fn();
-  await new Promise(r => setImmediate(r));
-  await new Promise(r => setImmediate(r));
-  assert.strictEqual(calls, 1);
-  assert.strictEqual(timers[1].ms, 60 * 60 * 1000, 'retry in one hour');
-
-  timers[1].fn();
-  await new Promise(r => setImmediate(r));
-  await new Promise(r => setImmediate(r));
-  assert.strictEqual(calls, 2);
-  assert.strictEqual(timers[2].ms, 24 * 60 * 60 * 1000, 'back to daily schedule');
-  backup.stop();
-});
-
 test('DailyBackup cleans up and can run again in a directory with a non-ASCII name', async () => {
   const dir = path.join(tempDir(), 'резервные копии');
   const sender: BackupSender = { async sendDocument() {} };
-  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, log: () => {} });
+  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, dailyDir: path.join(dir, 'daily'), log: () => {} });
   const now = new Date('2026-12-03T00:00:00Z');
 
   assert.strictEqual(await backup.runOnce(now), true);
@@ -140,7 +105,7 @@ test('DailyBackup skips a run that starts while another one is in progress', asy
       await new Promise<void>(r => { release = r; });
     }
   };
-  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, log: () => {} });
+  const backup = new DailyBackup({ db: seededDb(), sender, chatId: 42, hourMsk: 3, tmpDir: dir, dailyDir: path.join(dir, 'daily'), log: () => {} });
   const first = backup.runOnce();
   assert.strictEqual(await backup.runOnce(), false);
   release();
@@ -148,27 +113,11 @@ test('DailyBackup skips a run that starts while another one is in progress', asy
   assert.strictEqual(sends, 1);
 });
 
-test('DailyBackup does not reschedule after stop() during a run', async () => {
-  const timers: { ms: number; fn: () => void }[] = [];
-  const backup = new DailyBackup({
-    db: seededDb(), sender: { async sendDocument() {} }, chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
-    now: () => new Date('2026-12-03T00:00:00Z'),
-    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
-    clearTimer: () => {}
-  });
-  backup.start();
-  timers[0].fn();
-  backup.stop();
-  await new Promise(r => setImmediate(r));
-  await new Promise(r => setImmediate(r));
-  assert.strictEqual(timers.length, 1);
-});
-
 test('DailyBackup schedules tomorrow even when the timer fires a moment early', async () => {
   const timers: { ms: number; fn: () => void }[] = [];
   // 02:59:59.999 MSK: one millisecond before the planned 03:00 run
   const backup = new DailyBackup({
-    db: seededDb(), sender: { async sendDocument() {} }, chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
+    db: seededDb(), sender: { async sendDocument() {} }, chatId: 42, hourMsk: 3, tmpDir: tempDir(), dailyDir: tempDir(), log: () => {},
     now: () => new Date('2026-12-02T23:59:59.999Z'),
     setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimer: () => {}
@@ -181,44 +130,108 @@ test('DailyBackup schedules tomorrow even when the timer fires a moment early', 
   backup.stop();
 });
 
-test('stop() then start() during a run leaves exactly one schedule', async () => {
+/** A daily run with hand-driven timers. dailyDir may be blocked by a file to make copies fail. */
+function daily(now: () => Date = () => new Date('2026-12-03T00:00:00Z')) {
+  const dir = tempDir();
+  const dailyDir = path.join(dir, 'daily');
   const timers: { ms: number; fn: () => void }[] = [];
-  let release: () => void = () => {};
+  const documents: string[] = [];
+  const failures: string[] = [];
   const backup = new DailyBackup({
-    db: seededDb(), chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
-    sender: { async sendDocument() { await new Promise<void>(r => { release = r; }); } },
-    now: () => new Date('2026-12-03T00:00:00Z'),
+    db: seededDb(), chatId: 42, hourMsk: 3, tmpDir: dir, dailyDir, log: () => {}, now,
+    sender: { async sendDocument(_chatId, filePath) { documents.push(filePath); } },
+    onFailure: async reason => { failures.push(reason); },
     setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimer: () => {}
   });
+  return { backup, dailyDir, timers, documents, failures };
+}
+
+test('the daily copy stays on the server and nothing is sent', () => {
+  const { backup, dailyDir, timers, documents, failures } = daily();
   backup.start();
-  timers[0].fn();             // run in progress
-  backup.stop();
-  backup.start();             // timers[1]
-  release();
-  await new Promise(r => setImmediate(r));
-  await new Promise(r => setImmediate(r));
-  assert.strictEqual(timers.length, 2, 'the old run must not add its own timer');
-  backup.stop();
+  timers[0].fn();
+  assert.deepStrictEqual(fs.readdirSync(dailyDir), ['invoices-2026-12-03.db']);
+  const copy = new DatabaseSync(path.join(dailyDir, 'invoices-2026-12-03.db'));
+  assert.strictEqual((copy.prepare('SELECT COUNT(*) AS n FROM product_mappings').get() as { n: number }).n, 2);
+  copy.close();
+  assert.deepStrictEqual([documents, failures], [[], []]);
+  assert.strictEqual(timers[1].ms, 24 * 60 * 60 * 1000);
 });
 
-test('a scheduled run skipped because /backup is running is not retried an hour later', async () => {
+test('only the last seven daily copies are kept, other files are left alone', () => {
+  const { backup, dailyDir } = daily();
+  fs.mkdirSync(dailyDir);
+  fs.writeFileSync(path.join(dailyDir, 'notes.txt'), 'mine');
+  for (let day = 1; day <= 9; day++) assert.strictEqual(backup.runDaily(new Date(`2026-12-0${day}T00:00:00Z`)), true);
+  assert.deepStrictEqual(fs.readdirSync(dailyDir).sort(),
+    [...[3, 4, 5, 6, 7, 8, 9].map(day => `invoices-2026-12-0${day}.db`), 'notes.txt']);
+});
+
+test('a failed daily copy is retried in an hour, and only a second failure is reported', () => {
+  const { backup, dailyDir, timers, failures } = daily();
+  fs.writeFileSync(dailyDir, 'a file where the folder should be');
+  backup.start();
+  timers[0].fn();
+  assert.deepStrictEqual(failures, []);
+  assert.strictEqual(timers[1].ms, 60 * 60 * 1000, 'retry in one hour');
+  timers[1].fn();
+  assert.strictEqual(failures.length, 1);
+  assert.ok(failures[0]);
+  assert.strictEqual(timers[2].ms, 24 * 60 * 60 * 1000, 'back to the daily schedule');
+
+  fs.unlinkSync(dailyDir);
+  timers[2].fn();
+  assert.strictEqual(failures.length, 1);
+  assert.strictEqual(fs.readdirSync(dailyDir).length, 1);
+});
+
+test('/backup does not touch the daily copy of the same day', async () => {
+  const { backup, dailyDir, documents } = daily();
+  assert.strictEqual(backup.runDaily(), true);
+  assert.strictEqual(await backup.runOnce(), true);
+  assert.strictEqual(documents.length, 1);
+  assert.deepStrictEqual(fs.readdirSync(dailyDir), ['invoices-2026-12-03.db']);
+});
+
+test('stop() then start() leaves exactly one active schedule', () => {
+  const active = new Map<number, () => void>();
+  let id = 0;
+  const backup = new DailyBackup({
+    db: seededDb(), sender: { async sendDocument() {} }, chatId: 42, hourMsk: 3, tmpDir: tempDir(), dailyDir: tempDir(), log: () => {},
+    now: () => new Date('2026-12-03T00:00:00Z'),
+    setTimer: fn => { active.set(++id, fn); return id; },
+    clearTimer: handle => { active.delete(handle as number); }
+  });
+  const fire = () => { const [[handle, fn]] = active; active.delete(handle); fn(); };
+  backup.start();
+  fire();
+  backup.stop();
+  assert.strictEqual(active.size, 0);
+  backup.start();
+  fire();
+  assert.strictEqual(active.size, 1);
+});
+
+test('a daily copy that meets a running /backup is made a minute later', async () => {
+  const dir = tempDir();
+  const dailyDir = path.join(dir, 'daily');
   const timers: { ms: number; fn: () => void }[] = [];
   let release: () => void = () => {};
   const backup = new DailyBackup({
-    db: seededDb(), chatId: 42, hourMsk: 3, tmpDir: tempDir(), log: () => {},
+    db: seededDb(), chatId: 42, hourMsk: 3, tmpDir: dir, dailyDir, log: () => {},
     sender: { async sendDocument() { await new Promise<void>(r => { release = r; }); } },
     now: () => new Date('2026-12-03T00:00:00Z'),
     setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
     clearTimer: () => {}
   });
   backup.start();
-  const manual = backup.runOnce();  // /backup in progress
-  timers[0].fn();                   // daily timer fires meanwhile
-  await new Promise(r => setImmediate(r));
+  const manual = backup.runOnce();
+  timers[0].fn();
+  assert.strictEqual(timers[1].ms, 60 * 1000);
   release();
   await manual;
-  await new Promise(r => setImmediate(r));
-  assert.strictEqual(timers[1].ms, 24 * 60 * 60 * 1000, 'next run is tomorrow, not a retry in an hour');
-  backup.stop();
+  timers[1].fn();
+  assert.deepStrictEqual(fs.readdirSync(dailyDir), ['invoices-2026-12-03.db']);
+  assert.strictEqual(timers[2].ms, 24 * 60 * 60 * 1000);
 });
