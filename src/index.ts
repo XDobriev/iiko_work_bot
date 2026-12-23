@@ -2,6 +2,7 @@ import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
 import { downloadTelegramFile, showMiniAppIikoResult, showMiniAppInvoiceRejected, showSendQueueEvent, showSentUpdate } from './bot/invoice-card.js';
+import { EveningReminder } from './bot/evening-reminder.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -163,6 +164,20 @@ async function main() {
     console.log('ℹ️ Резервная копия базы выключена (BACKUP_ENABLED=false или пуст ALLOWED_USER_IDS)');
   }
 
+  // 8. Evening reminder about unsent invoices and unposted drafts
+  const eveningReminder = config.reminders.enabled ? new EveningReminder({
+    workflow,
+    hourMsk: config.reminders.hourMsk,
+    allowedUserIds: config.telegram.allowedUserIds,
+    send: ({ chatId, text, keyboard }) => bot.api.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: keyboard })
+  }) : null;
+  if (eveningReminder) {
+    eveningReminder.start();
+    console.log(`🔔 Напоминание о накладных: ежедневно в ${config.reminders.hourMsk}:00 МСК`);
+  } else {
+    console.log('ℹ️ Напоминание о накладных выключено (REMINDERS_ENABLED=false)');
+  }
+
   console.log('🚀 Запуск Telegram Polling...');
   const polling = bot.start({
     onStart: async (botInfo) => {
@@ -217,6 +232,7 @@ async function main() {
     }
     bot.stop();
     dailyBackup?.stop();
+    eveningReminder?.stop();
     workflow.sendQueue.stop();
     if (webappInstance) {
       await webappInstance.stop().catch(() => {});

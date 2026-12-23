@@ -95,6 +95,20 @@ export interface IikoDocumentRef {
 
 type EditBlockReason = 'not_found' | 'synced' | 'rejected' | 'needs_review' | 'partially_synced';
 
+/** An invoice somebody may still have to send, or to post in iiko. */
+export interface ReminderInvoice {
+  id: number;
+  chatId: number;
+  date: string | null;
+  supplier: string | null;
+  total: number;
+  status: InvoiceStatus;
+  document: string | null;
+}
+
+/** Older invoices stay in /work and /sent, but the bot stops reminding about them. */
+const REMINDER_DAYS = 14;
+
 export type CommitEditOutcome =
   | { ok: true; data: InvoiceData }
   | { ok: false; reason: EditBlockReason | 'invalid_household' | 'no_snapshot' | 'write_failed' | 'stale' };
@@ -675,6 +689,34 @@ export class InvoicesRepository {
 
   forgetIikoDocuments(invoiceId: number): void {
     this.db.prepare('DELETE FROM iiko_documents WHERE invoice_id = ?').run(invoiceId);
+  }
+
+  markDocumentsSettled(invoiceId: number): void {
+    this.db.prepare('UPDATE iiko_documents SET settled = 1 WHERE invoice_id = ?').run(invoiceId);
+  }
+
+  /** Recent invoices of chats that had no reminder on the given day. Queued sends report their result themselves. */
+  getReminderInvoices(now: Date, day: string): ReminderInvoice[] {
+    const rows = this.db.prepare(`
+      SELECT i.id, i.telegram_chat_id AS chatId, i.date, i.supplier, i.total_calculated AS total, i.status,
+        i.iiko_document_id AS document
+      FROM invoices i
+      WHERE i.telegram_chat_id IS NOT NULL
+        AND i.created_at >= datetime(?, 'localtime', '-${REMINDER_DAYS} days')
+        AND (
+          (i.status IN ('pending', 'confirmed', 'needs_review')
+            AND NOT EXISTS (SELECT 1 FROM iiko_send_queue q WHERE q.invoice_id = i.id))
+          OR (i.status = 'synced' AND i.iiko_document_id NOT LIKE '%MOCK-%'
+            AND NOT EXISTS (SELECT 1 FROM iiko_documents d WHERE d.invoice_id = i.id AND d.settled = 1))
+        )
+        AND NOT EXISTS (SELECT 1 FROM evening_reminders r WHERE r.chat_id = i.telegram_chat_id AND r.day = ?)
+      ORDER BY (i.status = 'needs_review') DESC, i.id DESC
+    `).all(now.toISOString(), day);
+    return rows.map(row => ({ ...(row as unknown as ReminderInvoice) }));
+  }
+
+  markReminded(chatId: number, day: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO evening_reminders (chat_id, day) VALUES (?, ?)').run(chatId, day);
   }
 
   getSentInvoices(chatId: number, limit: number, offset: number) {

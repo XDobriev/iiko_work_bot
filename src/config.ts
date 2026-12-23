@@ -61,6 +61,10 @@ export interface Config {
     enabled: boolean;
     hourMsk: number;
   };
+  reminders: {
+    enabled: boolean;
+    hourMsk: number;
+  };
 }
 
 const parseAllowedUserIds = (raw?: string): number[] => {
@@ -104,6 +108,11 @@ const generalModels = parseModelList(process.env.GEMINI_MODELS, primaryModel, [
   'gemini-3.5-flash-lite',
   'gemini-3-flash-preview'
 ]);
+
+const parseHour = (raw: string | undefined, fallback: number): number => {
+  const hour = parseInt(raw || '', 10);
+  return hour >= 0 && hour <= 23 ? hour : fallback;
+};
 
 export const normalizeWebappUrl = (raw?: string): string => {
   if (!raw || !raw.trim()) return '';
@@ -151,7 +160,11 @@ export const config: Config = {
   },
   backup: {
     enabled: process.env.BACKUP_ENABLED !== 'false',
-    hourMsk: (h => (Number.isInteger(h) && h >= 0 && h <= 23 ? h : 3))(parseInt(process.env.BACKUP_HOUR || '3', 10))
+    hourMsk: parseHour(process.env.BACKUP_HOUR, 3)
+  },
+  reminders: {
+    enabled: process.env.REMINDERS_ENABLED !== 'false',
+    hourMsk: parseHour(process.env.REMINDER_HOUR, 20)
   }
 };
 
