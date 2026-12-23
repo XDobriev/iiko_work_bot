@@ -48,6 +48,8 @@ test('the only iiko container converts packages, a box never applies to pieces',
   const bucket = { id: 'b', name: 'Ведро 2,5 кг', count: 2.5 };
   assert.deepEqual(guessPackage('Сметана', 'шт', kg([bucket])), { unitsPerPackage: 2.5, container: bucket, guess: 'container' });
   assert.equal(guessPackage('Сметана', 'шт', kg([bucket, { ...bucket, id: 'c', count: 5 }])), undefined);
+  assert.equal(guessPackage('Сметана 2,5 кг', 'шт', kg([bucket]))?.guess, 'container');
+  assert.equal(guessPackage('Сметана 0,5 кг', 'шт', kg([bucket])), undefined, 'the name contradicts the container');
   const box = { id: 'x', name: 'ящ-6 шт', count: 5.4 };
   const kefir = { id: 'k', name: 'Кефир', unit: 'л', containers: [box] };
   assert.equal(guessPackage('Кефир', 'шт', kefir), undefined);

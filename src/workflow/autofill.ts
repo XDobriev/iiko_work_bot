@@ -97,11 +97,11 @@ export function guessPackage(name: string, unit: string | undefined, product: Ca
   if (!unit || !product.unit || unit === product.unit || getUnitCategory(unit) !== 'piece') return undefined;
   const category = getUnitCategory(product.unit);
   if (category === 'unknown' || (category === 'piece' && !PACKAGE.test(unit))) return undefined;
+  const amount = category === 'piece' ? undefined : amountInName(name, product.unit);
   const container = only(product.containers || []);
   if (container && container.count > 0 && (!BOX.test(container.name) || BOX.test(unit))) {
+    if (amount && amount !== container.count) return undefined;
     return { unitsPerPackage: container.count, container, guess: 'container' };
   }
-  if (category === 'piece' || (product.containers?.length || 0) > 1) return undefined;
-  const amount = amountInName(name, product.unit);
-  return amount ? { unitsPerPackage: amount, guess: 'name' } : undefined;
+  return amount && (product.containers?.length || 0) <= 1 ? { unitsPerPackage: amount, guess: 'name' } : undefined;
 }
