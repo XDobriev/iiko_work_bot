@@ -824,13 +824,24 @@ export class IikoClient implements IikoTransport {
     return res.data;
   }
 
-  async findDraftId(number: string, date: string): Promise<string | undefined> {
+  /** Incoming invoices with the bot's mark within so many days of the date. */
+  private async botDocuments(date: string, days: number): Promise<Array<Record<string, any>>> {
     const store = await this.getDefaultStoreId(false);
     const res = await this.request<{ data?: { documents?: Array<Record<string, any>> } }>(
-      `/api/documents/list?dateFrom=${shiftDay(date, -31)}&dateTo=${shiftDay(date, 31)}&store=${store}`
+      `/api/documents/list?dateFrom=${shiftDay(date, -days)}&dateTo=${shiftDay(date, days)}&store=${store}`
     );
-    const ours = (res.data?.documents || []).filter(d => d.type === 'INCOMING_INVOICE' && d.documentNumber === number
-      && String(d.comment || '').startsWith(DOCUMENT_MARK));
+    // An answer without the list must not look like "no such documents".
+    if (!Array.isArray(res.data?.documents)) throw new Error('iiko не вернул список документов');
+    return res.data.documents.filter(d => d.type === 'INCOMING_INVOICE' && String(d.comment || '').startsWith(DOCUMENT_MARK));
+  }
+
+  async listBotDocuments(date: string): Promise<Array<{ id: string; number: string }>> {
+    return (await this.botDocuments(date, 1)).filter(d => d.status !== 'DELETED')
+      .map(d => ({ id: String(d.id), number: String(d.documentNumber) }));
+  }
+
+  async findDraftId(number: string, date: string): Promise<string | undefined> {
+    const ours = (await this.botDocuments(date, 31)).filter(d => d.documentNumber === number);
     const alive = ours.filter(d => d.status !== 'DELETED');
     const found = alive.length ? alive : ours;
     return found.length === 1 ? String(found[0].id) : undefined;

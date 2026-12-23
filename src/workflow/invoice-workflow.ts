@@ -20,6 +20,8 @@ import {
 } from '../types/index.js';
 import { InvoiceMutationEngine } from './mutation-engine.js';
 import { SendQueue } from './send-queue.js';
+import { DraftSearchRunner } from './draft-search.js';
+import { LostDrafts } from '../iiko/lost-draft.js';
 import { SentCheckResult, SentInvoices, SentUpdateResult } from '../iiko/sent-invoices.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
@@ -144,6 +146,7 @@ export class InvoiceWorkflow {
   private recognizer: InvoiceRecognizer;
   private iikoSync: IikoInvoiceSync;
   readonly sendQueue: SendQueue;
+  readonly draftSearch: DraftSearchRunner;
   private sentInvoices: SentInvoices;
   private mutationEngine: InvoiceMutationEngine;
   private presenter: InvoicePresentationAdapter;
@@ -158,6 +161,8 @@ export class InvoiceWorkflow {
     const iiko = deps.iiko || defaultIikoTransport();
     this.iikoSync = new IikoInvoiceSync(iiko, this.repo);
     this.sentInvoices = new SentInvoices(this.repo, iiko, this.iikoSync);
+    const lostDrafts = new LostDrafts(this.repo, iiko, this.iikoSync);
+    this.draftSearch = new DraftSearchRunner(id => lostDrafts.find(id), () => this.repo.getUnconfirmedSends());
     this.sendQueue = new SendQueue(
       this.repo,
       (id, version) => this.send(id, version),
@@ -1185,6 +1190,7 @@ export class InvoiceWorkflow {
     if (result.success || result.inProgress || result.alreadySynced || result.stale || result.rejected) return result;
     const kind = result.retryable ? 'send_no_connection' : result.requiresReview ? 'send_uncertain' : 'send_rejected';
     this.repo.recordEvent(kind, invoiceId, result.message);
+    if (result.requiresReview) this.draftSearch.schedule(invoiceId);
     return result;
   }
 
@@ -1216,6 +1222,15 @@ export class InvoiceWorkflow {
       kitchenOnly: isMixed && !kitchen,
       documentLabel: kitchen ? formatSplitDocumentLabel(kitchen, documentNumber) : undefined
     });
+  }
+
+  /** Links the draft the user confirmed. iiko is read again: the draft may have changed since it was shown. */
+  async linkFoundDraft(invoiceId: number, token: string, number: string): Promise<boolean> {
+    const search = await this.draftSearch.run(invoiceId);
+    if (search?.token !== token || search.outcome.status !== 'found' || search.outcome.document.number !== number) return false;
+    if (!this.confirmIikoDraftFound(invoiceId, token, number)) return false;
+    this.repo.saveIikoDocument(invoiceId, { warehouse: search.warehouse, number, documentId: search.outcome.document.id });
+    return true;
   }
 
   rejectInvoice(invoiceId: number): { success: boolean; error?: string } {

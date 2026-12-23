@@ -179,6 +179,14 @@ export class IikoInvoiceSync {
     }
   }
 
+  /** Reads iiko in the same queue as sends, without marking an invoice as being sent. */
+  reading<T>(work: () => Promise<T>): Promise<T> {
+    return this.serialized(() => {
+      this.hydrateClientFromCache();
+      return work();
+    });
+  }
+
   /** The drafts a send of this data would create. Safe to call inside `exclusive`: it never queues. */
   async planDrafts(data: InvoiceData): Promise<{ drafts: SyncPlan['drafts'] } | { message: string }> {
     const cached = this.usesPersistentCache ? this.readCachedList<CatalogProduct>('products') : null;

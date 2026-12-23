@@ -687,6 +687,27 @@ export class InvoicesRepository {
     return rows.map(row => ({ ...(row as unknown as IikoDocumentRef) }));
   }
 
+  /** Whether another invoice already owns this iiko document. Older sends have only its number. */
+  isIikoDocumentTaken(invoiceId: number, documentId: string, number: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM iiko_documents WHERE invoice_id <> ? AND document_id = ?
+      UNION ALL
+      SELECT 1 FROM invoices WHERE id <> ? AND status <> 'rejected'
+        AND (iiko_document_id = ? OR iiko_kitchen_document = ? OR iiko_document_id LIKE '%Хоз: ' || ?)
+      LIMIT 1
+    `).get(invoiceId, documentId, invoiceId, number, number, number));
+  }
+
+  /** Recent invoices whose send iiko never confirmed. */
+  getUnconfirmedSends(): number[] {
+    const rows = this.db.prepare(`
+      SELECT id FROM invoices WHERE status = 'needs_review' AND iiko_attempt_token IS NOT NULL
+        AND created_at >= datetime('now', 'localtime', '-${REMINDER_DAYS} days')
+      ORDER BY id DESC
+    `).all() as Array<{ id: number }>;
+    return rows.map(row => row.id);
+  }
+
   forgetIikoDocuments(invoiceId: number): void {
     this.db.prepare('DELETE FROM iiko_documents WHERE invoice_id = ?').run(invoiceId);
   }

@@ -54,6 +54,12 @@ test('a bot draft is found by number within 31 days of the invoice date', async 
   assert.equal(list.url, '?dateFrom=2026-11-01&dateTo=2027-01-02&store=140485');
 });
 
+test('bot documents around a date are listed without deleted and foreign ones', async t => {
+  const { client, calls } = server(t);
+  assert.deepEqual(await client.listBotDocuments('2026-12-02'), [{ id: 'd1', number: '0967' }]);
+  assert.equal(calls.find(c => c.key === 'GET /api/documents/list')!.url, '?dateFrom=2026-12-01&dateTo=2026-12-03&store=140485');
+});
+
 test('a document is read with supplier and storage names', async t => {
   const { client } = server(t);
   assert.deepEqual(await client.getDocument('d1'), {

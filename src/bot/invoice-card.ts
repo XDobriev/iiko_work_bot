@@ -2,6 +2,7 @@ import { Api, Bot, InlineKeyboard } from 'grammy';
 import { config } from '../config.js';
 import type { InvoiceWorkflow, SentUpdateResult, SyncInvoiceResult } from '../workflow/invoice-workflow.js';
 import type { SendQueueEvent } from '../workflow/send-queue.js';
+import type { DraftSearch } from '../iiko/lost-draft.js';
 import { escapeHtml, clampTelegramHtml } from './formatter.js';
 
 const TELEGRAM_TEXT_LIMIT = 4096;
@@ -141,10 +142,17 @@ export function createRejectConfirmKeyboard(invoiceId: number): InlineKeyboard {
     .text('Не отклонять', `reject_no:${invoiceId}`);
 }
 
-export function createIikoReviewKeyboard(invoiceId: number, token: string, hasPhoto = false): InlineKeyboard {
-  const keyboard = new InlineKeyboard()
+export function createIikoReviewKeyboard(invoiceId: number, token: string, hasPhoto = false, search?: DraftSearch): InlineKeyboard {
+  const keyboard = new InlineKeyboard();
+  const number = search?.outcome.status === 'found' ? search.outcome.document.number : undefined;
+  const link = `link_draft:${invoiceId}:${token}:${number}`;
+  // Telegram accepts up to 64 bytes; a longer number is entered by hand.
+  const canLink = number !== undefined && !number.includes(':') && Buffer.byteLength(link) <= 64;
+  if (canLink) keyboard.text(`✅ Это он, №${number}`, link).row();
+  keyboard
     .text('Черновика нет', `retry_reviewed:${invoiceId}:${token}`)
-    .text('Черновик найден', `review_found:${invoiceId}:${token}`);
+    .text(canLink ? 'Указать другой номер' : 'Черновик найден', `review_found:${invoiceId}:${token}`);
+  if (!canLink) keyboard.row().text('🔎 Найти в iiko', `find_draft:${invoiceId}:${token}`);
   if (hasPhoto) keyboard.row().text('🖼 Фото', `view_photo:${invoiceId}`);
   return keyboard;
 }
@@ -168,11 +176,11 @@ export function createQueuedKeyboard(invoiceId: number, hasPhoto = false, chatId
 }
 
 export function iikoResultKeyboard(
-  card: NonNullable<ReturnType<InvoiceWorkflow['getInvoiceCard']>>, result: SyncInvoiceResult, chatId?: number
+  card: NonNullable<ReturnType<InvoiceWorkflow['getInvoiceCard']>>, result: SyncInvoiceResult, chatId?: number, search?: DraftSearch
 ): InlineKeyboard | undefined {
   const { id } = card.domain.invoice;
   if (result.queued) return createQueuedKeyboard(id, card.hasPhoto, chatId);
-  if (result.requiresReview && result.reviewToken) return createIikoReviewKeyboard(id, result.reviewToken, card.hasPhoto);
+  if (result.requiresReview && result.reviewToken) return createIikoReviewKeyboard(id, result.reviewToken, card.hasPhoto, search);
   if (result.partial && !result.requiresReview) return createIikoResumeKeyboard(id, card.version, card.hasPhoto, chatId);
   return createPhotoKeyboard(id, card.hasPhoto, chatId);
 }
@@ -182,10 +190,11 @@ export async function showMiniAppIikoResult(
 ): Promise<void> {
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card) return;
-  const view = renderSyncOutcome(card.cardText, result);
+  const search = workflow.draftSearch.last(invoiceId, result.reviewToken);
+  const view = renderSyncOutcome(card.cardText, result, search);
   const { telegram_chat_id: chatId, card_message_id: messageId } = card.domain.invoice;
   if (!view.cardText || !chatId) return;
-  const options = { parse_mode: 'HTML' as const, reply_markup: iikoResultKeyboard(card, result, chatId) };
+  const options = { parse_mode: 'HTML' as const, reply_markup: iikoResultKeyboard(card, result, chatId, search) };
   if (messageId) {
     try {
       await bot.api.editMessageText(chatId, messageId, view.cardText, options);
@@ -352,8 +361,36 @@ export interface SyncOutcomeView {
   queued?: boolean;
 }
 
+const searchTime = new Intl.DateTimeFormat('ru-RU', { timeZone: 'Europe/Moscow', hour: '2-digit', minute: '2-digit' });
+
+/** What the search for a lost draft found and what to do next, as HTML. */
+export function draftSearchText({ outcome, at }: DraftSearch): string {
+  const list = (numbers: string[]) => numbers.map(n => `№<code>${escapeHtml(n)}</code>`).join(', ');
+  const time = `\n<i>Искал в ${searchTime.format(at)} МСК.</i>`;
+  switch (outcome.status) {
+    case 'found': {
+      const { number, lineCount, sum, posted } = outcome.document;
+      return `🔎 <b>Нашёл ${posted ? 'проведённый документ' : 'черновик'} №<code>${escapeHtml(number)}</code></b>: `
+        + `${lineCount} поз. на ${sum.toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽.\n`
+        + `Поставщик, дата, склад и строки совпадают. Если это он, подтвердите кнопкой ниже.${time}`;
+    }
+    case 'incomplete':
+      return `🔎 <b>В iiko есть черновик ${list(outcome.numbers)} без позиций.</b>\n`
+        + `Похоже, связь пропала до сохранения строк. Удалите его в iikoWeb и нажмите «Черновика нет», чтобы отправить накладную заново.${time}`;
+    case 'different':
+      return `🔎 <b>Точного совпадения нет.</b> У ${list(outcome.numbers)} другие строки или реквизиты. Сверьте в iikoWeb.${time}`;
+    case 'many':
+      return `🔎 <b>Подходят несколько черновиков:</b> ${list(outcome.numbers)}. Сверьте их в iikoWeb и укажите номер через «Черновик найден».${time}`;
+    case 'none':
+      return `🔎 <b>Похожий черновик в iiko не нашёл.</b> Перед повторной отправкой сверьте «Документы» в iikoWeb.${time}`;
+    case 'unavailable':
+      return `🔎 <b>Поискать в iiko не удалось:</b> ${escapeHtml(outcome.reason)}.${time}`;
+  }
+}
+
 /** How a sync result is shown in the chat. */
-export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResult): SyncOutcomeView {
+export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResult, search?: DraftSearch): SyncOutcomeView {
+  const found = result.requiresReview && search ? `\n\n${draftSearchText(search)}` : '';
   const timing = result.durationMs == null || result.isMock ? ''
     : `\n${result.success ? 'Отправка в iiko заняла' : 'Время попытки'} ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
   if (result.success) {
@@ -412,7 +449,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
       react: '⚠️',
       keepButtons: false,
       reviewButton: result.requiresReview,
-      cardText: withStatus(fullCardText, `\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>${householdStatus}</i>\n\n<i>${nextStep}</i>`),
+      cardText: withStatus(fullCardText, `\n\n⚠️ <b>Частично создано в iiko!</b>\n• 🍽 Склад Кухня: <code>${kitchenDoc}</code>\n• 🏠 Хоз склад: <i>${householdStatus}</i>\n\n<i>${nextStep}</i>${found}`),
       reply: result.message ? `⚠️ <b>Частичное создание в iiko:</b>\n\n${escapeHtml(result.message)}${timing}` : undefined
     };
   }
@@ -424,7 +461,7 @@ export function renderSyncOutcome(fullCardText: string, result: SyncInvoiceResul
       keepButtons: false,
       reviewButton: true,
       cardText: withStatus(fullCardText,
-        `\n\n⚠️ <b>Проверьте черновик в iikoWeb</b>${reference}\nОткройте «Документы» и проверьте наличие накладной. Затем выберите результат проверки ниже.`)
+        `\n\n⚠️ <b>Проверьте черновик в iikoWeb</b>${reference}\nОткройте «Документы» и проверьте наличие накладной. Затем выберите результат проверки ниже.${found}`)
     };
   }
 
