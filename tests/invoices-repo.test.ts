@@ -414,3 +414,25 @@ test('InvoicesRepository persists and manages bot edit sessions', () => {
   assert.strictEqual(deleted, true);
   assert.strictEqual(repo.editSessions.get(999), null);
 });
+
+test('InvoicesRepository: the unmatched counter respects mappings learned after the invoice was saved', () => {
+  const db = getDatabase(':memory:');
+  const repo = new InvoicesRepository(db);
+  const save = (...items: Array<Partial<InvoiceData['items'][number]> & { name: string }>) => repo.saveInvoice({
+    date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: null,
+    items: items.map(item => ({ qty: 1, price: 100, sum: 100, unit: 'кг', ...item }))
+  }).invoiceId;
+  const learned = save({ name: 'соль пов. каменная' });
+  const mixed = save({ name: 'Соль пов. каменная' }, { name: 'Неизвестный корень' });
+  const doubtful = save({ name: 'Соль пов. каменная', ocr_uncertain_fields: ['name'] });
+  const count = (id: number) => repo.getRecentInvoicesWithData().find(invoice => invoice.id === id)?.unmatchedCount;
+  assert.deepEqual([learned, mixed, doubtful].map(count), [1, 2, 1]);
+
+  repo.saveProductMapping('Соль пов. каменная', 'Соль', 'salt');
+  assert.deepEqual([learned, mixed, doubtful].map(count), [0, 1, 1]);
+  assert.equal('rawJson' in repo.getRecentInvoicesWithData()[0], false);
+
+  repo.deleteProductMapping('Соль пов. каменная');
+  assert.deepEqual([learned, mixed, doubtful].map(count), [1, 2, 1]);
+  db.close();
+});
