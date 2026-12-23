@@ -1256,3 +1256,141 @@ test('Playwright: notifications are visible in the cabinet, where the editor is 
   await page.locator('#toast.show').waitFor({ state: 'visible', timeout: 5000 });
   assert.match(await page.locator('#toast').innerText(), /Сопоставление удалено/);
 });
+
+test('Playwright: the cabinet explains a failed load, offers a retry and keeps a loaded list', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  let failure: 500 | 401 | 'network' | null = 500;
+  await page.route('**/api/invoices/recent*', route => {
+    if (failure === null) return route.fallback();
+    return failure === 'network' ? route.abort() : route.fulfill({ status: failure, body: '{}' });
+  });
+  await page.goto(`${webAppOrigin}/`);
+  const alert = page.locator('#cabinet-list [role="alert"]');
+  await alert.waitFor({ timeout: 5000 });
+  assert.match(await alert.innerText(), /Не удалось загрузить накладные/);
+  failure = 401;
+  await alert.getByRole('button', { name: 'Повторить' }).click();
+  await alert.getByText('Нет доступа к накладным').waitFor({ timeout: 5000 });
+  failure = null;
+  await alert.getByRole('button', { name: 'Повторить' }).click();
+  await page.locator('.cabinet-card').waitFor({ timeout: 5000 });
+  assert.equal(await alert.count(), 0);
+  failure = 'network';
+  await page.locator('#cabinet-refresh-btn').click();
+  await page.locator('#toast.show').waitFor({ timeout: 5000 });
+  assert.match(await page.locator('#toast').innerText(), /Не удалось обновить список/);
+  assert.equal(await page.locator('.cabinet-card').count(), 1);
+});
+
+test('Playwright: the mappings tab explains a failed load and recovers on retry', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const workflow = new InvoiceWorkflow({ repo: new InvoicesRepository(db), iiko: new InMemoryIikoTransport() });
+  workflow.saveProductMapping('Лук крупный', 'Лук репчатый', 'onion');
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  let failure: 500 | 401 | 'network' | null = 500;
+  await page.route('**/api/mappings', route => {
+    if (failure === null) return route.fallback();
+    return failure === 'network' ? route.abort() : route.fulfill({ status: failure, body: '{}' });
+  });
+  await page.goto(`${webAppOrigin}/`);
+  await page.getByRole('button', { name: 'Сопоставления' }).click();
+  const alert = page.locator('#cabinet-list [role="alert"]');
+  await alert.getByText('Попробуйте ещё раз').waitFor({ timeout: 5000 });
+  failure = 'network';
+  await alert.getByRole('button', { name: 'Повторить' }).click();
+  await alert.getByText('Проверьте соединение').waitFor({ timeout: 5000 });
+  failure = 401;
+  await alert.getByRole('button', { name: 'Повторить' }).click();
+  await alert.getByText('Нет доступа').waitFor({ timeout: 5000 });
+  failure = null;
+  await alert.getByRole('button', { name: 'Повторить' }).click();
+  await page.locator('.mapping-row-card').waitFor({ timeout: 5000 });
+  assert.equal(await alert.count(), 0);
+});
+
+test('Playwright: a long item name is fully visible on a phone, stays single-line data and is locked when read-only', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100, items: [
+    { name: 'Говядина охлаждённая бескостная высшего сорта мраморная, вакуумная упаковка', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const name = page.locator('.item-name-input');
+  await name.waitFor({ timeout: 5000 });
+  const cut = () => name.evaluate(el => el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth);
+  assert.equal(await cut(), false);
+  await name.fill('Говядина охлаждённая\nбескостная высшего сорта мраморная зернового откорма');
+  assert.equal(await cut(), false);
+  await name.press('Enter');
+  await page.evaluate(() => (window as any).saveInvoice());
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].name, 'Говядина охлаждённая бескостная высшего сорта мраморная зернового откорма');
+  assert.equal(workflow.rejectInvoice(invoiceId).success, true);
+  await page.reload();
+  await name.waitFor({ timeout: 5000 });
+  assert.equal(await name.isDisabled(), true);
+});
+
+test('Playwright: item card controls are large enough for a finger on the narrowest phone', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1234.567, price: 1, sum: 1234.57, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor({ timeout: 5000 });
+  for (const selector of ['.btn-del', '.btn-toggle-mapping', '.stepper-container', '.unit-select', '.price-input', '.sum-input']) {
+    const box = await page.locator(`#item-card-0 ${selector}`).boundingBox();
+    assert.ok(box && box.height >= 43.5, `${selector} is ${box?.height}px high`);
+  }
+  assert.equal(await page.locator('.stepper-input').evaluate(el => el.scrollWidth <= el.clientWidth), true, 'quantity is cut');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.locator('#item-wh-btn-0').evaluate(el => el.scrollIntoView({ block: 'center' }));
+  const badge = (await page.locator('#item-wh-btn-0').boundingBox())!;
+  await page.mouse.click(badge.x + badge.width / 2, badge.y - 8);
+  assert.match(await page.locator('#item-wh-btn-0').innerText(), /Хоз/);
+});
+
+test('Playwright: cabinet and editor navigation is large enough for a finger', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = () => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }).invoiceId;
+  save();
+  const invoiceId = save();
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  const assertTall = async (selector: string) => {
+    for (const box of await page.locator(selector).evaluateAll(els => els.map(el => el.getBoundingClientRect().height))) {
+      assert.ok(box >= 43.5, `${selector} is ${box}px high`);
+    }
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  };
+  await page.goto(`${webAppOrigin}/`);
+  await page.locator('.cabinet-card').first().waitFor({ timeout: 5000 });
+  await assertTall('#cabinet-refresh-btn, .cabinet-tab');
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#btn-next-work').waitFor({ timeout: 5000 });
+  await assertTall('#btn-next-work, #btn-open-cabinet, #invoice-picker');
+});
