@@ -328,25 +328,26 @@ test('approved photo corrections teach supplier packaging without a remember com
   record('02.12.2026', 10, 'synced', true); // A result the bot filled in is not new evidence.
   const suggestion = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('one independent example') });
   assert.equal(suggestion.data.items[0].iiko_product_id, 'chicken-fillet');
-  assert.equal(suggestion.data.items[0].qty, 1);
-  assert.equal(suggestion.data.items[0].package_suggestion?.unitsPerPackage, 10);
-  assert.match(workflow.getInvoiceCard(suggestion.invoiceId)?.cardText || '', /фасовка 1: 10 кг/);
+  assert.deepEqual([suggestion.data.items[0].qty, suggestion.data.items[0].unit, suggestion.data.items[0].sum], [10, 'кг', 5200]);
+  assert.equal(suggestion.data.items[0].package_conversion?.guess, 'history');
+  assert.match(workflow.getInvoiceCard(suggestion.invoiceId)?.cardText || '', /№1: подставлено 1 шт = 10 кг, проверьте/);
 
   record('03.12.2026', 10);
   const filled = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('two independent dates') });
   assert.deepEqual([filled.data.items[0].qty, filled.data.items[0].unit, filled.data.items[0].price], [10, 'кг', 520]);
+  assert.equal(filled.data.items[0].package_conversion?.guess, undefined);
   const other = new InvoiceWorkflow({ repo, iiko, recognizer: new MockRecognizer({ ...source, supplier: 'Другой поставщик' }), photosDir });
   assert.equal((await other.processPhotoInvoice({ photoBuffer: Buffer.from('different supplier') })).data.items[0].qty, 1);
 
   record('05.12.2026', 8);
   const conflict = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('conflicting confirmed weight') });
   assert.equal(conflict.data.items[0].qty, 1);
-  assert.equal(conflict.data.items[0].package_suggestion, undefined);
+  assert.equal(conflict.data.items[0].package_conversion, undefined);
   const reset = await workflow.editCatalogLine(filled.invoiceId, 0, filled.version!, { forget: true });
   assert.equal(reset.success, true);
   const after = await workflow.processPhotoInvoice({ photoBuffer: Buffer.from('after reset') });
   assert.equal(after.data.items[0].qty, 1);
-  assert.equal(after.data.items[0].package_suggestion, undefined);
+  assert.equal(after.data.items[0].package_conversion, undefined);
 });
 
 test('the legacy filename fallback cannot attach an archived photo to a voice invoice', t => {

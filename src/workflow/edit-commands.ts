@@ -325,6 +325,8 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     const supMatch = single.match(/^поставщик\s*[:\-–]\s*(.+)$/i);
     if (supMatch) {
       updated.supplier = supMatch[1].trim();
+      // Naming the supplier, even the same one, is the user's own confirmation.
+      delete updated.supplier_guess;
       return { success: true, data: updated, message: `Поставщик изменен на «${updated.supplier}».` };
     }
 

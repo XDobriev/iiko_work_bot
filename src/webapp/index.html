@@ -619,6 +619,7 @@
     .catalog-unit select { flex: 1 1 175px; }
     .catalog-unit input { width: 110px; }
     .catalog-unit button { color: #e6bf87; cursor: pointer; }
+    .supplier-accept { min-height: 44px; padding: 0 14px; border: 1px solid currentColor; border-radius: 10px; background: none; color: #e6bf87; font: inherit; cursor: pointer; }
     .catalog-unit small { flex-basis: 100%; font-size: 12px; color: #e6bf87; }
     .catalog-unit .container-info { line-height: 1.5; overflow-wrap: anywhere; color: var(--text-color); }
 
@@ -1462,7 +1463,7 @@
         <div class="form-group" style="flex: 1.4;">
           <label class="form-label" for="supplier-input">Поставщик</label>
           <div class="combobox-wrap">
-            <input type="text" id="supplier-input" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" onfocus="openSupplierAutocomplete()" oninput="markDirty(); renderSupplierStatus(); openSupplierAutocomplete()" onchange="offerGloveRule()">
+            <input type="text" id="supplier-input" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" onfocus="openSupplierAutocomplete()" oninput="markDirty(); renderSupplierStatus(); openSupplierAutocomplete()" onchange="onSupplierChosen()">
             <div class="autocomplete-list" id="supplier-autocomplete" role="listbox" hidden></div>
           </div>
           <datalist id="suppliers-list"></datalist>
@@ -2087,6 +2088,7 @@
       markDirty(index);
       updateItemMatcherBox(index);
       calculateTotals();
+      if (found?.unit && invoiceData.items[index].unit !== found.unit) void prefillLines(index);
     }
 
     function applyIikoMapping(index, val) {
@@ -2170,6 +2172,88 @@
         box.innerHTML = renderItemMatcherBox(item, index);
       }
       renderCatalogUnit(index);
+    }
+
+    function onSupplierChosen() {
+      const supplier = normalizeName(document.getElementById('supplier-input').value);
+      if (supplierNames.filter(n => normalizeName(n) === supplier).length === 1) {
+        acceptSupplier();
+        void prefillLines();
+      }
+      renderSupplierStatus();
+      offerGloveRule();
+    }
+
+    // The supplier is confirmed by the user, so it is no longer a guess of the bot or the photo.
+    function acceptSupplier() {
+      delete invoiceData.supplier_guess;
+      const fields = (invoiceData.ocr_uncertain_fields || []).filter(field => field !== 'supplier');
+      invoiceData.ocr_uncertain_fields = fields.length ? fields : undefined;
+      markDirty();
+      renderSupplierStatus();
+    }
+
+    let prefillRequest = 0;
+
+    // Asks the server to complete the unsaved form: every line for a new supplier, one line for a new product.
+    async function prefillLines(index) {
+      if (!invoiceId || !invoiceVersion || isReadOnly || householdOnly || iikoEditing) return;
+      const request = ++prefillRequest;
+      const id = invoiceId;
+      const version = invoiceVersion;
+      const form = () => { collectEditorData(); return JSON.stringify(invoiceData); };
+      const sent = form();
+      try {
+        const res = await apiFetch(`/api/invoice/${id}/prefill`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version, data: JSON.parse(sent), ...(index === undefined ? {} : { index }) })
+        });
+        const outdated = () => request !== prefillRequest || invoiceId !== id || invoiceVersion !== version || isSaving || isSending || isLoading;
+        if (outdated()) return;
+        const filled = await res.json();
+        if (outdated()) return;
+        if (!res.ok) {
+          showToast(filled.message || 'Не удалось дополнить строки', '⚠️');
+          return;
+        }
+        // Something was typed meanwhile: complete the current form instead of overwriting it.
+        if (form() !== sent) return void prefillLines(index);
+        const shown = item => JSON.stringify([item.qty, item.unit || '', item.price, item.iiko_product_id || '', item.warehouse]);
+        let completed = 0;
+        filled.data.items.forEach((item, at) => {
+          const old = invoiceData.items[at];
+          if (shown(item) !== shown(old)) completed++;
+          item.iikoMapping = item.iiko_product_name || '';
+          if ((item.iiko_product_id || '') === (old.iiko_product_id || '')) item.saveMapping = old.saveMapping;
+        });
+        invoiceData = filled.data;
+        document.getElementById('supplier-input').value = invoiceData.supplier || '';
+        renderSupplierStatus();
+        renderItems();
+        if (completed) showToast(`Дополнено строк: ${completed}. Проверьте`, '✨');
+      } catch (err) {
+        console.warn('Не удалось дополнить строки:', err);
+      }
+    }
+
+    function acceptPackage(index) {
+      const pack = invoiceData.items[index]?.package_conversion;
+      if (!pack) return;
+      delete pack.guess;
+      pack.manual = true;
+      markDirty(index);
+      renderCatalogUnit(index);
+      calculateTotals();
+    }
+
+    function revertPackage(index) {
+      const item = invoiceData.items[index];
+      const pack = item?.package_conversion;
+      if (!pack || !updateAmounts(index, pack.sourceQty, pack.sourceUnit, item.sum)) return;
+      delete item.package_conversion;
+      renderCatalogUnit(index);
+      calculateTotals();
     }
 
     function offerGloveRule() {
@@ -2269,6 +2353,11 @@
         if (!source) html += `<small class="container-info">${labels.join('<br>')}</small>`;
       }
       if (source) html += `<small>${escapeHtml(source.containerName || 'Фасовка поставщика')} · ${sourceQty} ${escapeHtml(sourceUnit)} × ${source.unitsPerPackage} ${base} = ${item.qty} ${base}</small>`;
+      if (source?.guess) {
+        const origin = { history: 'по прошлой накладной', container: 'единственная тара iiko', name: 'из названия' }[source.guess];
+        html += `<small>Подставлено, проверьте · ${origin}</small>` + (isReadOnly ? '' : `<button type="button" onclick="acceptPackage(${index})">Верно</button>
+          <button type="button" onclick="revertPackage(${index})">Вернуть ${sourceQty} ${escapeHtml(sourceUnit)}</button>`);
+      }
       if (item.unit && item.unit !== unit && !isReadOnly) {
         const hint = item.package_suggestion;
         const suggested = hint?.productId === product.id && hint.supplier === invoiceData.supplier && hint.targetUnit === unit
@@ -2563,7 +2652,7 @@
       container.innerHTML = '';
       document.getElementById('items-count').innerText = invoiceData.items.length;
       const headerNote = document.getElementById('ocr-invoice-note');
-      const headerFields = status === 'synced' ? [] : (invoiceData.ocr_uncertain_fields || []).map(field => ocrInvoiceLabels[field]).filter(Boolean);
+      const headerFields = status === 'synced' ? [] : (invoiceData.ocr_uncertain_fields || []).filter(field => field !== 'supplier' || !invoiceData.supplier_guess).map(field => ocrInvoiceLabels[field]).filter(Boolean);
       headerNote.hidden = !headerFields.length;
       headerNote.textContent = headerFields.length ? `Сверка с фото · ${headerFields.join(', ')}` : '';
 
@@ -2852,7 +2941,7 @@
         invoiceData.items.forEach((item, index) => {
           const product = catalogById.get(item.iiko_product_id);
           const reason = showAmountConflict(item, index) ? 'сумма' : !product ? 'товар' : item.unit !== product.unit && product.unit ? 'единица'
-            : item.supplier_price?.filled ? 'цена' : item.ocr_uncertain_fields?.length ? 'фото' : '';
+            : item.package_conversion?.guess ? 'фасовка' : item.supplier_price?.filled ? 'цена' : item.ocr_uncertain_fields?.length ? 'фото' : '';
           if (!reason) return;
           const link = document.createElement('button');
           link.type = 'button';
@@ -3373,8 +3462,7 @@
         if (input) {
           input.value = chosen;
           markDirty();
-          renderSupplierStatus();
-          offerGloveRule();
+          onSupplierChosen();
         }
         closeAllAutocompletes();
         haptic('selection');
@@ -3490,7 +3578,19 @@
       } else if (!supplierNames.length) {
         status.textContent = 'Справочник поставщиков iiko недоступен';
       } else if (name && name !== 'не указан' && supplierNames.filter(value => normalizeName(value) === name).length === 1) {
-        status.textContent = 'Есть в справочнике iiko';
+        const guess = invoiceData.supplier_guess;
+        if (guess && normalizeName(guess.name) === name) {
+          const paper = guess.recognized && guess.recognized !== 'Не указан' ? `на фото «${guess.recognized}»` : 'на фото не прочитан';
+          status.textContent = `Подставлено, проверьте · ${paper} `;
+          if (!isReadOnly) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'supplier-accept';
+            button.textContent = 'Верно';
+            button.onclick = acceptSupplier;
+            status.append(button);
+          }
+        } else status.textContent = 'Есть в справочнике iiko';
       } else {
         status.textContent = 'Сверьте с фото и выберите поставщика из iiko';
       }

@@ -256,6 +256,62 @@ test('Playwright: displays the photo and edits while iiko loads, then lists new 
   }
 });
 
+test('Mini App shows guesses for review and completes the lines after a supplier is chosen', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [
+    { id: 'fillet', name: 'Куриное филе', unit: 'кг' }, { id: 'rice', name: 'Рис', unit: 'кг' }
+  ] });
+  Object.assign(iiko, { getSuppliers: async () => [{ name: 'Ферма' }, { name: 'ИП Оздоев (Пчелка)' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const paper: InvoiceData = { date: '01.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Филе упаковка', qty: 1, unit: 'шт', price: 5200, sum: 5200 }] };
+  const approved: InvoiceData = { ...paper, items: [{ ...paper.items[0], qty: 10, unit: 'кг', price: 520,
+    iiko_product_id: 'fillet', iiko_product_name: 'Куриное филе' }] };
+  repo.updateInvoiceStatus(repo.saveInvoice(approved, { recognitionSource: paper }).invoiceId, 'synced', '101');
+  const supplier = 'ИП Оздоев (Пчелка)';
+  const source: InvoiceData = { ...paper, date: '05.12.2026', supplier, items: [paper.items[0],
+    { name: 'Рис 20 кг', qty: 40, unit: 'кг', price: 19, sum: 760, iiko_product_id: 'rice', iiko_product_name: 'Рис',
+      package_conversion: { supplier, productId: 'rice', sourceQty: 2, sourceUnit: 'шт', unitsPerPackage: 20, targetUnit: 'кг', guess: 'name' } }],
+    supplier_guess: { name: supplier, recognized: 'ИП Озодов', source: 'similar' } };
+  const { invoiceId } = repo.saveInvoice(source, { userId: 123, chatId: 123, recognitionSource: { ...paper, supplier: 'ИП Озодов' } });
+
+  const context = await browser.newContext({ viewport: { width: 360, height: 760 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-autofill';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const status = page.locator('#supplier-status');
+  await status.getByRole('button', { name: 'Верно' }).waitFor({ timeout: 5000 });
+  assert.match(await status.innerText(), /Подставлено, проверьте · на фото «ИП Озодов»/);
+  await status.getByRole('button', { name: 'Верно' }).click();
+  assert.match(await status.innerText(), /Есть в справочнике iiko/);
+
+  const rice = page.locator('#item-card-1');
+  assert.match(await rice.locator('.catalog-unit').innerText(), /Подставлено, проверьте · из названия/);
+  assert.match(await page.locator('#review-links').innerText(), /№2 · фасовка/);
+  await rice.getByRole('button', { name: 'Вернуть 2 шт' }).click();
+  assert.equal(await rice.locator('.stepper-input').inputValue(), '2');
+  assert.equal(await rice.locator('.unit-select').inputValue(), 'шт');
+
+  await page.locator('#supplier-input').fill('Ферма');
+  await page.locator('#supplier-autocomplete .autocomplete-item').first().click();
+  const fillet = page.locator('#item-card-0');
+  await fillet.getByRole('button', { name: 'Верно' }).waitFor({ timeout: 5000 });
+  assert.equal(await fillet.locator('.stepper-input').inputValue(), '10');
+  assert.equal(await fillet.locator('.sum-input').inputValue(), '5200');
+  await fillet.getByRole('button', { name: 'Верно' }).click();
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.evaluate(() => (window as any).saveInvoice());
+  const saved = repo.getInvoiceData(invoiceId)!;
+  assert.equal(saved.supplier, 'Ферма');
+  assert.equal(saved.supplier_guess, undefined);
+  assert.deepEqual([saved.items[0].iiko_product_id, saved.items[0].qty, saved.items[0].package_conversion?.manual,
+    saved.items[0].package_conversion?.guess], ['fillet', 10, true, undefined]);
+});
+
 async function openLocalPage(context: BrowserContext, workflow: InvoiceWorkflow, options?: WebAppServerOptions) {
   const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow, options));
   const page = await context.newPage();

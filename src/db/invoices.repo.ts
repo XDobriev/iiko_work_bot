@@ -18,6 +18,7 @@ import {
   WarehouseType,
   ModelUsageStat,
   OcrInvoiceFields,
+  SupplierGuessSchema,
   OcrItemFields,
   PackageConversionSchema
 } from '../types/index.js';
@@ -27,7 +28,8 @@ import { IikoReferenceStore } from './iiko-reference.store.js';
 import { SendQueueStore } from './send-queue.store.js';
 import { TelegramInputStore } from './telegram-inputs.store.js';
 import { invoiceVersion, isCurrentVersion } from '../workflow/invoice-version.js';
-import { haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
+import type { ConfirmedSupplier } from '../workflow/autofill.js';
+import { hasUncheckedSupplier, haveItemsChanged, invoiceTotal, lineSum, normalizeInvoiceData, roundMoney } from '../workflow/invoice-rules.js';
 import { invoiceDateInMoscow, invoiceDateVariants, normalizeInvoiceDate } from '../workflow/invoice-date.js';
 import type { FailureEvent, FailureKind, QualityRow } from '../workflow/quality-report.js';
 
@@ -106,7 +108,7 @@ function recoverWriteFailed(err: unknown): EditFailure | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
 }
 
-function readRawInvoice(rawJson?: string | null): { date?: unknown; notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; items?: unknown } | undefined {
+function readRawInvoice(rawJson?: string | null): { date?: unknown; notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; supplier_guess?: unknown; items?: unknown } | undefined {
   if (!rawJson) return undefined;
   try {
     const parsed = JSON.parse(rawJson);
@@ -234,6 +236,7 @@ export class InvoicesRepository {
     const raw = readRawInvoice(invoice.raw_json);
     const rawItems = Array.isArray(raw?.items) ? raw.items : [];
     const headerFields = OcrInvoiceFields.parse(raw?.ocr_uncertain_fields);
+    const supplierGuess = SupplierGuessSchema.parse(raw?.supplier_guess);
 
     const data: InvoiceData = {
       // The column stores today's date when the invoice has none (sorting, reports). The card must not pass it off as read.
@@ -268,7 +271,8 @@ export class InvoicesRepository {
       })),
       total_written: invoice.total_written ?? null,
       model_used: invoice.model_used || undefined,
-      ...(headerFields ? { ocr_uncertain_fields: headerFields } : {})
+      ...(headerFields ? { ocr_uncertain_fields: headerFields } : {}),
+      ...(supplierGuess ? { supplier_guess: supplierGuess } : {})
     };
     if (typeof raw?.notes === 'string' && raw.notes) data.notes = raw.notes;
     if (typeof raw?.supplier_invoice_number === 'string' && raw.supplier_invoice_number.trim()) {
@@ -1326,7 +1330,7 @@ export class InvoicesRepository {
       } catch {
         continue;
       }
-      if (source.supplier && normalizeName(source.supplier) !== 'бейни' && verified.supplier) {
+      if (source.supplier && normalizeName(source.supplier) !== 'бейни' && verified.supplier && !hasUncheckedSupplier(verified)) {
         remember({ field: 'supplier', recognized: source.supplier, approved: verified.supplier });
       }
 
@@ -1349,6 +1353,30 @@ export class InvoicesRepository {
       }
     }
     return [...corrections.values()].filter((value): value is RecognitionCorrection => value !== null).slice(0, 20);
+  }
+
+  /** Suppliers the user approved, with what each photo said. Guesses nobody checked are left out. */
+  getConfirmedSuppliers(restaurantId = 'beyni'): ConfirmedSupplier[] {
+    const rows = this.db.prepare(`
+      SELECT recognition_source AS source, raw_json AS approved FROM invoices
+      WHERE restaurant_id = ? AND ${CONFIRMED_DELIVERY} AND raw_json IS NOT NULL AND supplier != 'Не указан'
+      ORDER BY id DESC LIMIT 300
+    `).all(restaurantId) as Array<{ source: string | null; approved: string }>;
+    return rows.flatMap(row => {
+      try {
+        const parsed = InvoiceDataSchema.safeParse(JSON.parse(row.approved));
+        if (!parsed.success || hasUncheckedSupplier(parsed.data)) return [];
+        const { supplier: approved, items } = parsed.data;
+        const source = row.source ? JSON.parse(row.source) as RecognitionSource : undefined;
+        const seen = typeof source?.supplier === 'string' ? normalizeName(source.supplier) : '';
+        const misread = seen && !['бейни', 'не указан', normalizeName(approved)].includes(seen);
+        const original = Array.isArray(source?.items) ? source.items : [];
+        return [{
+          ...(misread ? { recognized: source!.supplier } : {}), approved,
+          items: [...items, ...original].flatMap(item => typeof item?.name === 'string' ? [item.name] : [])
+        }];
+      } catch { return []; }
+    });
   }
 
   getKnownItems(limit: number = 100, restaurantId = 'beyni'): string[] {

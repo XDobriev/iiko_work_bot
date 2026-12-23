@@ -9,16 +9,25 @@ export const OcrInvoiceFields = z.array(z.enum(OCR_INVOICE_FIELDS)).optional().c
 export const OcrItemFields = z.array(z.enum(OCR_ITEM_FIELDS)).optional().catch(undefined)
   .transform(fields => fields?.length ? [...new Set(fields)] : undefined).optional();
 
+export const PACKAGE_TARGET_UNITS = ['кг', 'г', 'л', 'мл', 'шт', 'порц'] as const;
+
 export const PackageConversionSchema = z.object({
   supplier: z.string(),
   productId: z.string(),
   sourceQty: z.number().int().positive(),
   sourceUnit: z.string(),
   unitsPerPackage: z.number().finite().positive(),
-  targetUnit: z.enum(['кг', 'г', 'л', 'мл', 'шт', 'порц']),
+  targetUnit: z.enum(PACKAGE_TARGET_UNITS),
   containerId: z.string().min(1).optional(),
   containerName: z.string().optional(),
-  manual: z.boolean().optional()
+  manual: z.boolean().optional(),
+  /** Filled by the bot without a confirmed rule; shown for review until the user accepts or changes it. */
+  guess: z.enum(['history', 'container', 'name']).optional()
+}).optional().catch(undefined);
+
+/** The supplier was filled by the bot; valid while `supplier` still equals `name`. */
+export const SupplierGuessSchema = z.object({
+  name: z.string(), recognized: z.string(), source: z.enum(['correction', 'similar', 'items'])
 }).optional().catch(undefined);
 
 export const InvoiceItemSchema = z.object({
@@ -81,7 +90,10 @@ export const InvoiceDataSchema = z.object({
   }, z.number().finite().nullable().default(null)),
   notes: z.string().optional(),
   model_used: z.string().optional(),
-  ocr_uncertain_fields: OcrInvoiceFields
+  ocr_uncertain_fields: OcrInvoiceFields,
+  supplier_guess: SupplierGuessSchema,
+  /** Only for the current request: the supplier whose rules are already applied to the lines. Never persisted. */
+  rules_supplier: z.string().optional()
 }).refine(data => Number.isFinite(data.items.reduce((total, item) => total + item.qty * item.price, 0) * 100), {
   path: ['items'],
   message: 'Сумма позиций слишком велика'

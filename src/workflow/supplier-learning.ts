@@ -3,7 +3,7 @@ import { getUnitCategory, normalizeIikoName } from '../iiko/matcher.js';
 import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { InvoiceDataSchema, type InvoiceItem, type WarehouseType } from '../types/index.js';
 import { normalizeInvoiceDate } from './invoice-date.js';
-import { roundMoney } from './invoice-rules.js';
+import { hasUncheckedSupplier, roundMoney } from './invoice-rules.js';
 
 type Packaging = Required<Pick<SupplierItemRule, 'targetUnit' | 'unitsPerPackage'>> & { containerId?: string };
 type Observation = {
@@ -14,6 +14,8 @@ type LearningReset = { productThrough: number; packageThrough: number };
 type LearnedRule = SupplierItemRule & {
   confirmationDates: number; containerId?: string; warehouse?: WarehouseType;
   prior?: { date: string; price: number };
+  /** Approved invoices disagree about the package, so nothing may be guessed. */
+  packageConflict?: boolean;
 };
 
 export function isSizedGlove(name: string): boolean {
@@ -52,7 +54,7 @@ export function collectSupplierObservations(history: Iterable<ConfirmedSupplierP
       if (!Array.isArray(recognized?.items)) continue;
       verified = InvoiceDataSchema.safeParse(JSON.parse(approved));
     } catch { continue; }
-    if (!verified.success) continue;
+    if (!verified.success || hasUncheckedSupplier(verified.data)) continue;
 
     const confirmed = uniqueNames(verified.data.items);
     for (const [name, original] of uniqueNames(recognized.items)) {
@@ -129,7 +131,10 @@ export function learnedSupplierRule(
     variant.dates.add(entry.date);
     variants.set(identity, variant);
   }
-  if (variants.size > 1) delete result.prior;
+  if (variants.size > 1) {
+    delete result.prior;
+    result.packageConflict = true;
+  }
   if (variants.size !== 1) return result;
   const [variant] = variants.values();
   return { ...result, ...variant.packaging, confirmationDates: variant.dates.size };
