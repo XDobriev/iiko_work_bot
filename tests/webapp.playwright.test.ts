@@ -2045,6 +2045,7 @@ test('Playwright: the date accepts usual spellings and points out a wrong one be
   const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
   t.after(() => context.close());
   const page = await openLocalPage(context, workflow);
+  await page.clock.setFixedTime(new Date('2026-12-10T12:00:00Z'));
   await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
   const date = page.locator('#date-input');
   await page.locator('#item-card-0').waitFor();
@@ -2284,6 +2285,92 @@ test('Playwright: declining and restoring without an answer show the real status
   reached = true;
   await page.evaluate(() => (window as any).restoreCurrentInvoice());
   await badge.filter({ hasText: 'Черновик' }).waitFor();
+});
+
+test('Playwright: a line without a price is listed for review until the price is entered', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ products: [
+    { id: 'onion', name: 'Лук', unit: 'кг' }, { id: 'rice', name: 'Рис', unit: 'кг' }
+  ] }) });
+  const line = (name: string, id: string, price: number) => ({ name, qty: 2, price, sum: 2 * price, unit: 'кг',
+    warehouse: 'kitchen' as const, iiko_product_id: id, iiko_product_name: name });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [line('Лук', 'onion', 50), line('Рис', 'rice', 0)]
+  }, { userId: 123, chatId: 123 });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const links = page.locator('#review-links button');
+  await links.filter({ hasText: '№2 · цена 0 ₽' }).waitFor();
+  assert.equal(await links.count(), 1);
+  await page.locator('#item-card-1 .price-input').fill('80');
+  await links.first().waitFor({ state: 'detached' });
+});
+
+test('Playwright: a cleared date is saved empty and asked for, a sent invoice keeps its date', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
+  }, { userId: 123, chatId: 123 });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+
+  const kept = await page.evaluate(`(() => {
+    const input = document.getElementById('date-input');
+    input.value = '';
+    iikoEditing = true;
+    collectEditorData();
+    iikoEditing = false;
+    input.value = invoiceData.date;
+    return invoiceData.date;
+  })()`);
+  assert.equal(kept, '16.11.2026');
+
+  await page.locator('#date-input').fill('');
+  await page.evaluate(() => (window as any).saveInvoice());
+  await page.locator('#toast.show #toast-text').filter({ hasText: 'Сохранено в базу' }).waitFor();
+  assert.equal(repo.getInvoiceData(invoiceId)!.date, '');
+  await page.reload();
+  await page.locator('.readiness-chip').filter({ hasText: 'Указать дату' }).waitFor();
+  assert.equal(await page.locator('#date-input').inputValue(), '');
+});
+
+test('Playwright: a date far from today asks to check it without blocking the invoice', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2062', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
+  }, { userId: 123, chatId: 123 });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.clock.setFixedTime(new Date('2026-12-10T12:00:00Z'));
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  const date = page.locator('#date-input');
+  const status = page.locator('#date-status');
+  for (const [value, hint] of [['16.11.2062', 'Дата в будущем'], ['10.12.2025', 'больше полугода'], ['17.12.2026', ''], ['16.11.2026', '']]) {
+    await date.fill(value);
+    await date.blur();
+    if (hint) assert.match(await status.innerText(), new RegExp(hint));
+    else assert.equal(await status.isHidden(), true);
+    assert.equal(await date.getAttribute('aria-invalid'), 'false');
+    assert.doesNotMatch(await page.locator('#readiness-checklist').textContent() ?? '', /дату/);
+  }
 });
 
 test('Playwright: after a recognition without an answer the editor shows the lines the server has', async t => {
