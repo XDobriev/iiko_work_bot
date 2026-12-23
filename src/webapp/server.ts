@@ -164,6 +164,7 @@ function resolveAmountsPath(): string | null {
 export interface WebAppServerOptions {
   onInvoiceUpdated?: (invoiceId: number, cardText: string, hasPhoto: boolean) => Promise<void> | void;
   onInvoiceRejected?: (invoiceId: number) => Promise<void> | void;
+  onInvoiceRestored?: (invoiceId: number) => Promise<void> | void;
   onIikoResult?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['confirmAndSync']>>) => Promise<void> | void;
   downloadInvoicePhoto?: (fileId: string) => Promise<Buffer>;
   onIikoUpdated?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['updateSentInvoice']>>) => Promise<void> | void;
@@ -196,13 +197,14 @@ export function createWebAppRequestHandler(
     const invoiceConfirmation = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/confirm$/);
     const sentDocuments = (req.method === 'GET' || req.method === 'POST') && pathname.match(/^\/api\/invoice\/(\d+)\/iiko$/);
     const rejectMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/reject$/);
+    const restoreMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/restore$/);
     const reprocessMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/reprocess$/);
     const prefillMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/prefill$/);
     const mergeMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/merge$/);
     const deleteMappingRoute = req.method === 'DELETE' && pathname === '/api/mappings';
     const batchSentCheckRoute = req.method === 'POST' && pathname === '/api/invoices/check-sent';
     const requiresStrictAuth = Boolean(
-      invoiceConfirmation || sentDocuments || rejectMatch || reprocessMatch || mergeMatch || deleteMappingRoute || batchSentCheckRoute
+      invoiceConfirmation || sentDocuments || rejectMatch || restoreMatch || reprocessMatch || mergeMatch || deleteMappingRoute || batchSentCheckRoute
     );
     const allowedIds = options?.allowedUserIds ?? config.telegram.allowedUserIds;
 
@@ -274,7 +276,7 @@ export function createWebAppRequestHandler(
         return;
       }
 
-      let payload: { version?: unknown; reviewedItems?: unknown } | null;
+      let payload: { version?: unknown; reviewedItems?: unknown; duplicateAccepted?: unknown } | null;
       try {
         payload = JSON.parse(await readRequestBody(req));
       } catch (err) {
@@ -313,6 +315,11 @@ export function createWebAppRequestHandler(
         : domain.data.items.length;
       if (reviewed.length !== expectedCount) {
         sendJson(res, 400, { success: false, message: 'Сверьте все позиции накладной перед отправкой' });
+        return;
+      }
+      const duplicateOf = payload.duplicateAccepted === true ? undefined : workflow.findSentDuplicate(invoiceId);
+      if (duplicateOf) {
+        sendJson(res, 409, { success: false, duplicateOf, message: `Похоже на дубль накладной #${duplicateOf}. Подтвердите, что это другая поставка.` });
         return;
       }
       const result = await workflow.confirmAndSync(invoiceId, payload.version);
@@ -541,6 +548,23 @@ export function createWebAppRequestHandler(
         console.warn('[WebApp] Не удалось обновить отклонённую карточку в Telegram:', err);
       }
       sendJson(res, 200, { success: true, message: 'Накладная отклонена' });
+      return;
+    }
+
+    // 10.1. POST /api/invoice/:id/restore — return a rejected invoice to work
+    if (restoreMatch) {
+      const invoiceId = Number(restoreMatch[1]);
+      const result = workflow.restoreInvoice(invoiceId);
+      if (!result.success) {
+        sendJson(res, 409, { success: false, message: result.error || 'Не удалось вернуть накладную' });
+        return;
+      }
+      try {
+        await options?.onInvoiceRestored?.(invoiceId);
+      } catch (err) {
+        console.warn('[WebApp] Не удалось обновить возвращённую карточку в Telegram:', err);
+      }
+      sendJson(res, 200, { success: true, message: 'Накладная снова в работе' });
       return;
     }
 

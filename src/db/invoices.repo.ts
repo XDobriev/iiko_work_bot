@@ -613,6 +613,13 @@ export class InvoicesRepository {
     return res.changes > 0;
   }
 
+  /** Reopens a rejected invoice. A sheet merged into another one stays closed: its lines are already there. */
+  restoreRejected(id: number): boolean {
+    return this.db.prepare(
+      "UPDATE invoices SET status = 'pending' WHERE id = ? AND status = 'rejected' AND merged_into IS NULL"
+    ).run(id).changes === 1;
+  }
+
   /** Check other cards and acquire the write reservation under the same SQLite lock. */
   reserveUniqueInvoice({ invoice, data }: InvoiceDomainRecord): { token?: string | null; duplicateId?: number } {
     return this.inTransaction<{ token?: string | null; duplicateId?: number }>(() => {
@@ -874,11 +881,13 @@ export class InvoicesRepository {
    * Enhanced duplicate detection: checks if an invoice with same supplier and date exists,
    * comparing item composition and totals to distinguish separate deliveries from actual duplicates.
    * If excludeInvoiceId is provided (e.g. during edit/toggle of an existing invoice), that invoice is excluded.
+   * `sentOnly` looks only at invoices that reached iiko or wait in the send queue; demo drafts do not count.
    */
   checkDuplicate(
     data: InvoiceData,
     restaurantId = 'beyni',
-    excludeInvoiceId?: number
+    excludeInvoiceId?: number,
+    sentOnly = false
   ): { isDuplicate: boolean; duplicateInvoiceId?: number; duplicateDate?: string } {
     if (!data.supplier || data.supplier === 'Не указан') {
       return { isDuplicate: false };
@@ -902,6 +911,9 @@ export class InvoicesRepository {
       WHERE restaurant_id = ? AND status != 'rejected'
         AND (? IS NULL OR id != ?)
         AND date IN (${nearbyDates.map(() => '?').join(', ')})
+        ${sentOnly ? `AND (status IN ('synced', 'needs_review') OR iiko_kitchen_document IS NOT NULL
+          OR id IN (SELECT invoice_id FROM iiko_send_queue))
+        AND COALESCE(iiko_document_id, '') NOT LIKE '%MOCK-%'` : ''}
       ORDER BY id DESC
     `);
 

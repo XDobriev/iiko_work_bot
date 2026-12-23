@@ -37,6 +37,8 @@ function webAppLink(invoiceId: number, webAppUrl?: string): string | null {
   return url.href;
 }
 
+const SEND_LABEL = '✅ Сверено · Создать в iiko';
+
 export function createInvoiceKeyboard(
   invoiceId: number,
   hasPhoto = true,
@@ -46,7 +48,7 @@ export function createInvoiceKeyboard(
   chatId?: number
 ): InlineKeyboard {
   const confirmData = version ? `confirm:${invoiceId}:${version}` : `confirm:${invoiceId}`;
-  const kb = new InlineKeyboard().text('✅ Сверено · Создать в iiko', confirmData).row();
+  const kb = new InlineKeyboard().text(SEND_LABEL, confirmData).row();
 
   const link = webAppLink(invoiceId, webAppUrl);
   const hasEditor = addEditorButton(kb, invoiceId, 'Сверить и исправить', link, chatId);
@@ -84,8 +86,11 @@ export function createInvoiceEditorKeyboard(invoiceId: number, chatId: number | 
   return addEditorButton(kb, invoiceId, editable ? 'Сверить и исправить' : 'Сверить накладную', link, chatId) ? kb : undefined;
 }
 
-export function createEditKeyboard(invoiceId: number, canUndo = false, webAppUrl?: string, cardUpdated = true): InlineKeyboard {
-  const kb = new InlineKeyboard();
+/** `sendVersion` adds the send button, so an edited invoice can be sent without scrolling back to its card. */
+export function createEditKeyboard(
+  invoiceId: number, canUndo = false, webAppUrl?: string, cardUpdated = true, sendVersion?: string
+): InlineKeyboard {
+  const kb = createSendKeyboard(invoiceId, sendVersion);
   const link = webAppLink(invoiceId, webAppUrl);
   if (link) kb.webApp('📱 Открыть в Mini App', link).row();
   if (canUndo) kb.text('↩️ Отменить правку', `undo:${invoiceId}`).row();
@@ -101,9 +106,26 @@ export function createPhotoKeyboard(invoiceId: number, hasPhoto?: boolean, chatI
   return kb;
 }
 
-/** A rejected invoice can only be looked at: the original photo, nothing to review or send. */
-export function createRejectedKeyboard(invoiceId: number, hasPhoto?: boolean): InlineKeyboard | undefined {
-  return hasPhoto ? new InlineKeyboard().text('🖼 Фото', `view_photo:${invoiceId}`) : undefined;
+export function createSendKeyboard(invoiceId: number, sendVersion?: string): InlineKeyboard {
+  const kb = new InlineKeyboard();
+  return sendVersion ? kb.text(SEND_LABEL, `confirm:${invoiceId}:${sendVersion}`).row() : kb;
+}
+
+export function createDuplicateConfirmKeyboard(invoiceId: number, version: string, duplicateId: number): InlineKeyboard {
+  return new InlineKeyboard()
+    .text('Это другая поставка · Создать', `confirm_dup:${invoiceId}:${version}`).row()
+    .text(`Открыть #${duplicateId}`, `work_invoice:${duplicateId}`)
+    .text('Не отправлять', `confirm_no:${invoiceId}`);
+}
+
+/** A rejected invoice can be looked at or returned to work; a merged sheet can only be looked at. */
+export function createRejectedKeyboard(
+  invoice: { id: number; merged_into?: number | null }, hasPhoto?: boolean
+): InlineKeyboard | undefined {
+  const kb = new InlineKeyboard();
+  if (!invoice.merged_into) kb.text('↩️ Вернуть в работу', `restore:${invoice.id}`);
+  if (hasPhoto) kb.text('🖼 Фото', `view_photo:${invoice.id}`);
+  return kb.inline_keyboard.flat().length ? kb : undefined;
 }
 
 /** Status line of a closed invoice: a sheet merged into another one was not rejected. */
@@ -217,7 +239,7 @@ export async function showMiniAppInvoiceRejected(
   if (!chatId) return;
   const status = closedStatusText(card.domain.invoice);
   const text = `${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`;
-  const reply_markup = createRejectedKeyboard(invoiceId, card.hasPhoto);
+  const reply_markup = createRejectedKeyboard(card.domain.invoice, card.hasPhoto);
   if (messageId) {
     try {
       await bot.api.editMessageText(chatId, messageId, text, { parse_mode: 'HTML', reply_markup });
@@ -304,15 +326,16 @@ export function editPromptText(invoiceId: number, editableText: string): string 
   );
 }
 
-/** Confirmation after a text/voice edit was applied. */
-export function editAppliedText(invoiceId: number, message: string, editableText: string, cardUpdated = true): string {
+/** Confirmation after a text/voice edit was applied. `summary` is HTML: the total and the open checks. */
+export function editAppliedText(
+  invoiceId: number, message: string, editableText: string, cardUpdated = true, summary = ''
+): string {
   const status = cardUpdated
     ? `⬆️ <b>Карточка накладной #${invoiceId} выше обновлена!</b>`
     : 'Правка сохранена.';
-  // The card above already shows the result; the full text is only needed when the card could not be updated.
-  return cardUpdated
-    ? `✅ ${escapeHtml(message)}\n\n${status}`
-    : withEditableBlock(`✅ ${escapeHtml(message)}\n\n${status}`, editableText, 'Текущий состав');
+  const text = [`✅ ${escapeHtml(message)}`, summary, status].filter(Boolean).join('\n\n');
+  // The card above already shows the lines; the full text is only needed when the card could not be updated.
+  return cardUpdated ? clampTelegramHtml(text) : withEditableBlock(text, editableText, 'Текущий состав');
 }
 
 export interface SyncOutcomeView {

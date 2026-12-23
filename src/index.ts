@@ -135,6 +135,9 @@ async function main() {
         },
         onInvoiceRejected: async (invoiceId) => {
           await showMiniAppInvoiceRejected(bot, workflow, invoiceId);
+        },
+        onInvoiceRestored: async (invoiceId) => {
+          await updateTelegramInvoiceCard(bot, workflow, invoiceId);
         }
       });
       webappInstance.server.once('listening', () => {
