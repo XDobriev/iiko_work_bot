@@ -94,6 +94,18 @@ test('an edit cannot add or remove a document', async () => {
   assert.equal([...iiko.documents.values()][0].lines.length, 1);
 });
 
+test('an edit without a real date is refused before anything is written', async () => {
+  const { iiko, update, current } = await sent();
+  for (const [date, message] of [['', /Укажите дату/], ['   ', /Укажите дату/], ['31.11.2026', /дату «31\.11\.2026»/]] as const) {
+    const result = await update({ ...kitchen, date, items: [{ ...tomatoes, qty: 5, sum: 500 }] });
+    assert.equal(result.success, false);
+    assert.match(result.message, message);
+  }
+  const document = [...iiko.documents.values()][0];
+  assert.deepEqual([document.date, document.lines[0].qty], ['2026-12-02', 2]);
+  assert.deepEqual([current().data.date, current().data.items[0].qty], ['02.12.2026', 2]);
+});
+
 test('an unmatched line stops the edit before anything is written', async () => {
   const { iiko, update } = await sent();
   const result = await update({ ...kitchen, items: [tomatoes, { ...tomatoes, name: 'Неведомый овощ' }] });

@@ -179,6 +179,9 @@ export class SentInvoices {
     const { transport } = this;
     if (!transport.getDocument || !transport.previewDraft || !transport.updateDraft) return refuse('Изменение документов iiko недоступно.');
 
+    // Without a date the client would write today's.
+    if (!data.date?.trim()) return refuse('Укажите дату накладной.');
+    if (!normalizeInvoiceDate(data.date)) return refuse(`Проверьте дату «${data.date}». Нужен вид ДД.ММ.ГГГГ.`);
     if (!data.items.length) return refuse('В накладной нет позиций. Удалить документ можно только в iikoWeb.');
     const badQuantity = data.items.find(item => !Number.isFinite(item.qty) || item.qty <= 0);
     if (badQuantity) return refuse(`Укажите количество больше нуля для позиции «${badQuantity.name}».`);
