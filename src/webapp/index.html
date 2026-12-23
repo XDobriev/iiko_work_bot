@@ -205,6 +205,7 @@
     }
 
     .invoice-picker-select {
+      min-height: 44px;
       background: var(--chip-bg);
       border: 1px solid var(--border-color);
       color: var(--text-color);
@@ -249,7 +250,7 @@
       gap: 10px;
     }
 
-    input, select {
+    input, select, .item-name-input {
       width: 100%;
       background: #121215;
       border: 1px solid var(--border-color);
@@ -262,7 +263,7 @@
       font-family: inherit;
     }
 
-    input:focus, select:focus {
+    input:focus, select:focus, .item-name-input:focus {
       border-color: var(--btn-color);
       box-shadow: 0 0 0 2px rgba(212, 163, 115, 0.15);
     }
@@ -352,7 +353,20 @@
     .item-name-input {
       font-weight: 600;
       font-size: 14px;
+      line-height: 1.35;
       flex: 1;
+      display: block;
+      resize: none;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+
+    /* On a phone the name takes its own full-width row and wraps instead of being cut */
+    @media (max-width: 600px) {
+      .item-card-header { flex-wrap: wrap; }
+      .item-card-header .btn-del { margin-left: auto; }
+      .item-card-header { margin-top: -6px; row-gap: 2px; }
+      .item-card-header .item-name-input { order: 1; flex: 1 1 100%; }
     }
 
     .btn-del {
@@ -360,7 +374,9 @@
       border: none;
       color: var(--danger-color);
       font-size: 16px;
-      padding: 4px 6px;
+      min-width: 44px;
+      min-height: 44px;
+      margin-right: -8px;
       cursor: pointer;
       border-radius: 6px;
       display: flex;
@@ -390,6 +406,10 @@
       background: #121215;
       color: var(--text-color);
     }
+
+    /* The badge stays compact, its touch area does not */
+    .item-wh-badge { position: relative; }
+    .item-wh-badge::after { content: ''; position: absolute; inset: -11px -4px; }
 
     .item-wh-badge.kitchen {
       background: rgba(56, 189, 248, 0.12);
@@ -502,6 +522,8 @@
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      min-height: 44px;
+      margin: -6px 0; /* reaches into the box padding instead of growing the box */
       padding: 2px 6px;
       border-radius: 4px;
       white-space: nowrap;
@@ -560,8 +582,9 @@
       color: var(--btn-color);
       font-size: 15px;
       font-weight: 700;
-      width: 26px;
-      height: 32px;
+      flex: 0 1 40px;
+      min-width: 0;
+      height: 42px;
       cursor: pointer;
       display: flex;
       align-items: center;
@@ -574,24 +597,30 @@
     }
 
     .stepper-input {
+      flex: 1 0 66px;
       min-width: 0;
+      appearance: textfield; /* − and + are already there */
+      -moz-appearance: textfield;
       border: none;
       background: transparent;
       text-align: center;
-      padding: 4px 2px;
+      padding: 4px 0;
       font-size: 13px;
       font-weight: 600;
-      width: 100%;
+      width: 66px;
+      height: 42px;
       font-family: var(--mono-font);
       color: var(--text-color);
       font-variant-numeric: tabular-nums;
     }
 
+    .stepper-input::-webkit-inner-spin-button, .stepper-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+
     .unit-select {
       padding: 4px 6px;
       font-size: 12px;
       font-weight: 500;
-      height: 32px;
+      height: 44px;
       background: #121215;
       border: 1px solid var(--border-color);
       border-radius: 7px;
@@ -634,7 +663,7 @@
       padding-right: 20px;
       font-size: 13px;
       font-weight: 600;
-      height: 32px;
+      height: 44px;
       text-align: right;
       font-family: var(--mono-font);
       font-variant-numeric: tabular-nums;
@@ -929,6 +958,7 @@
 
     /* Personal Cabinet (All Invoices) */
     .btn-back-cabinet {
+      min-height: 44px;
       background: var(--chip-bg);
       border: 1px solid var(--border-color);
       color: var(--text-color);
@@ -997,6 +1027,7 @@
     }
 
     .cabinet-tab {
+      min-height: 44px;
       background: #121215;
       border: 1px solid var(--border-color);
       color: var(--hint-color);
@@ -1123,6 +1154,8 @@
       border: 1px dashed var(--border-color);
       border-radius: var(--card-radius);
     }
+
+    .cabinet-empty .btn-secondary { margin-top: 14px; }
 
     .cabinet-card-body {
       display: flex;
@@ -1260,6 +1293,7 @@
     }
 
     .btn-next-work {
+      min-height: 44px;
       background: rgba(212, 163, 115, 0.14);
       border: 1px solid rgba(212, 163, 115, 0.4);
       color: var(--btn-color);
@@ -1678,8 +1712,10 @@
     let mergedInto = null; // this sheet was closed because its lines moved to another invoice
     let photoSheet = null; // the invoice whose photo is shown: itself or a merged sheet
     let cabinetMappingsData = null;
+    let cabinetMappingsError = '';
     let cabinetSentChecks = {};
     let cabinetLoaded = false;
+    let cabinetLoadError = ''; // why the first load failed; a loaded list stays visible instead
     let cabinetSignature = '';
     const cabinetThumbUrls = new Map();
     const cabinetThumbInFlight = new Set();
@@ -2683,8 +2719,9 @@
         card.innerHTML = `
           <div class="item-card-header">
             <span class="item-num">#${index + 1}</span>
-            <input type="text" class="item-name-input" autocomplete="off" value="${escapeHtml(item.name || '')}"
-              placeholder="Наименование товара" oninput="onItemNameInput(${index}, this.value)">
+            <textarea class="item-name-input" rows="1" autocomplete="off" enterkeyhint="done" aria-label="Наименование товара"
+              placeholder="Наименование товара" onkeydown="if (event.key === 'Enter') { event.preventDefault(); this.blur(); }"
+              oninput="if (/[\\r\\n]/.test(this.value)) this.value = this.value.replace(/\\s*[\\r\\n]+\\s*/g, ' '); fitNameField(this); onItemNameInput(${index}, this.value)">${escapeHtml(item.name || '')}</textarea>
             <button type="button" class="item-wh-badge ${itemWh === 'household' ? 'household' : 'kitchen'}"
               id="item-wh-btn-${index}" onclick="toggleItemWarehouse(${index})" title="Склад позиции" ${householdOnly ? 'disabled' : ''}>
               ${itemWh === 'household' ? '🏠 Хоз' : '🍽 Кухня'}
@@ -2743,7 +2780,26 @@
       calculateTotals();
       renderReview();
       renderReadinessChecklist();
+      fitNameFields();
     }
+
+    function fitNameField(field) {
+      field.style.height = 'auto';
+      if (field.scrollHeight) field.style.height = `${field.scrollHeight + 2}px`; // + borders
+    }
+
+    function fitNameFields() {
+      document.querySelectorAll('.item-name-input').forEach(fitNameField);
+    }
+    let nameFieldsWidth = 0;
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(([entry]) => {
+        if (entry.contentRect.width === nameFieldsWidth) return;
+        nameFieldsWidth = entry.contentRect.width;
+        requestAnimationFrame(fitNameFields);
+      }).observe(document.getElementById('items-list'));
+    }
+    document.fonts?.ready.then(fitNameFields);
 
     function onItemNameInput(index, val) {
       markDirty(index);
@@ -3540,7 +3596,7 @@
           : iikoDocument ? `iiko: ${iikoDocument}` : '';
       documentStatus.hidden = !iikoDocument && !iikoKitchenDocument;
       document.querySelectorAll('.item-reviewed').forEach(label => { label.hidden = isReadOnly || iikoEditing; });
-      document.querySelectorAll('.input-row input, #notes-input, #written-total-input, .warehouse-toggle button, #items-list :is(button,input,select), .btn-add-item, .btn-save-main')
+      document.querySelectorAll('.input-row input, #notes-input, #written-total-input, .warehouse-toggle button, #items-list :is(button,input,select,textarea), .btn-add-item, .btn-save-main')
         .forEach(control => { control.disabled = isReadOnly; });
       document.querySelectorAll('.input-row input, #notes-input, #written-total-input, .warehouse-toggle button, .item-wh-badge')
         .forEach(control => { control.disabled = isReadOnly || householdOnly; });
@@ -3648,7 +3704,7 @@
             updateItemMatcherBox(index);
           });
           // Matcher controls have just been rendered again.
-          if (isReadOnly) document.querySelectorAll('#items-list :is(button,input,select)').forEach(control => { control.disabled = true; });
+          if (isReadOnly) document.querySelectorAll('#items-list :is(button,input,select,textarea)').forEach(control => { control.disabled = true; });
           calculateTotals();
         }
       } catch (err) {
@@ -4011,14 +4067,19 @@
     }
 
     async function loadCabinetMappings() {
+      const render = () => { if (currentView === 'cabinet' && cabinetFilter === 'mappings') renderCabinet(); };
+      cabinetMappingsError = '';
+      render();
       try {
         const res = await apiFetch('/api/mappings');
-        if (!res.ok) return;
-        cabinetMappingsData = await res.json();
-        if (currentView === 'cabinet' && cabinetFilter === 'mappings') {
-          renderCabinet();
-        }
-      } catch {}
+        if (res.ok) cabinetMappingsData = await res.json();
+        else cabinetMappingsError = res.status === 401 || res.status === 403
+          ? 'Нет доступа к сопоставлениям. Закройте окно и откройте кабинет заново из чата с ботом.'
+          : 'Не удалось загрузить сопоставления. Попробуйте ещё раз.';
+      } catch {
+        cabinetMappingsError = 'Не удалось загрузить сопоставления. Проверьте соединение.';
+      }
+      render();
     }
 
     async function deleteCabinetMapping(rawName) {
@@ -4177,7 +4238,9 @@
 
     function renderCabinetMappings(list, query) {
       if (!cabinetMappingsData) {
-        list.innerHTML = '<div class="cabinet-empty">Загружаем сохранённые сопоставления…</div>';
+        list.innerHTML = cabinetMappingsError
+          ? `<div class="cabinet-empty" role="alert"><p>${escapeHtml(cabinetMappingsError)}</p><button type="button" class="btn-secondary" onclick="loadCabinetMappings()">Повторить</button></div>`
+          : '<div class="cabinet-empty">Загружаем сохранённые сопоставления…</div>';
         return;
       }
       const mappings = (cabinetMappingsData.mappings || []).filter(m => {
@@ -4264,8 +4327,8 @@
 
       const query = normalizeName(cabinetSearch);
       const nextSig = cabinetFilter === 'mappings'
-        ? JSON.stringify(['mappings', query, cabinetMappingsData])
-        : JSON.stringify([cabinetFilter, query, cabinetLoaded, recognitionQueueCount, all, cabinetSentChecks]);
+        ? JSON.stringify(['mappings', query, cabinetMappingsData, cabinetMappingsError])
+        : JSON.stringify([cabinetFilter, query, cabinetLoaded, cabinetLoadError, recognitionQueueCount, all, cabinetSentChecks]);
       if (!forceRender && nextSig === cabinetSignature) return;
       cabinetSignature = nextSig;
 
@@ -4275,7 +4338,9 @@
       }
 
       if (!cabinetLoaded && !all.length) {
-        list.innerHTML = '<div class="cabinet-empty">Загружаем накладные…</div>';
+        list.innerHTML = cabinetLoadError
+          ? `<div class="cabinet-empty" role="alert"><p>${escapeHtml(cabinetLoadError)}</p><button type="button" class="btn-secondary" onclick="refreshRecentInvoices(true)">Повторить</button></div>`
+          : '<div class="cabinet-empty">Загружаем накладные…</div>';
         return;
       }
 
@@ -4410,23 +4475,41 @@
       picker.style.display = visibleInvoices.length > 1 ? 'inline-block' : 'none';
     }
 
+    function showCabinetLoadError(requested, message = 'Не удалось загрузить накладные. Проверьте соединение.') {
+      if (!cabinetLoaded) cabinetLoadError = message;
+      if (currentView !== 'cabinet') return;
+      renderCabinet();
+      if (requested && cabinetLoaded) showToast('Не удалось обновить список. Показаны прежние данные.', '⚠️');
+    }
+
     let refreshingRecent = false;
     async function refreshRecentInvoices(force = false) {
       if ((!force && document.hidden) || isLoading || refreshingRecent) return;
       refreshingRecent = true;
+      if (force && cabinetLoadError) {
+        cabinetLoadError = '';
+        if (currentView === 'cabinet') renderCabinet();
+      }
       try {
         const response = await apiFetch('/api/invoices/recent?limit=200');
-        if (!response.ok || isLoading) return;
+        if (!response.ok) {
+          showCabinetLoadError(force, response.status === 401 || response.status === 403
+            ? 'Нет доступа к накладным. Закройте окно и откройте кабинет заново из чата с ботом.' : undefined);
+          return;
+        }
+        if (isLoading) return;
         const payload = await response.json();
         if (isLoading) return;
         const invoices = payload.invoices || [];
         recognitionQueueCount = Number(payload.recognitionQueueCount) || 0;
         cabinetLoaded = true;
+        cabinetLoadError = '';
         cabinetInvoices = invoices;
         if (currentView === 'cabinet') renderCabinet();
         if (invoiceId) renderRecentInvoices(invoices);
       } catch {
         // A temporary connection failure leaves the current list and edits visible.
+        showCabinetLoadError(force);
       } finally {
         refreshingRecent = false;
       }
