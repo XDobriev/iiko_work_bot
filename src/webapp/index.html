@@ -134,6 +134,7 @@
     }
 
     #photo-status { padding: 2px 14px; }
+    #date-status { color: var(--warning-color); }
 
     #supplier-status { margin-bottom: 0; }
     .ocr-review-note, .amount-conflict { margin: 8px 0; color: var(--accent-house); font-size: 13px; }
@@ -820,6 +821,8 @@
       transition: opacity 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
     }
 
+    .container[inert] :is(.btn-save-main, .inline-save-btn) { opacity: 0.65; }
+
     .btn-save-main:active, .btn-submit-iiko:active {
       transform: scale(0.98);
       opacity: 0.92;
@@ -900,6 +903,22 @@
     .toast.show {
       transform: translateX(-50%) translateY(0);
     }
+
+    #toast-text { min-width: 0; overflow-wrap: anywhere; }
+
+    #toast-action {
+      flex-shrink: 0;
+      min-height: 44px;
+      margin: -8px -12px -8px 4px;
+      padding: 0 12px;
+      background: none;
+      border: none;
+      color: var(--btn-color);
+      font: inherit;
+      cursor: pointer;
+    }
+
+    #toast-action[hidden] { display: none; }
 
     datalist {
       display: none;
@@ -1178,6 +1197,9 @@
 
     .cabinet-empty .btn-secondary { margin-top: 14px; }
 
+    /* Nothing of the previous invoice may stay on screen when the requested one did not load */
+    .container.load-failed > :not(#load-error) { display: none; }
+
     .cabinet-card-body {
       display: flex;
       gap: 10px;
@@ -1227,6 +1249,9 @@
     }
 
     .cabinet-actions-bar[hidden] { display: none; }
+
+    .btn-del:disabled { opacity: 0.4; cursor: default; }
+    .mapping-row-card:has(.btn-del[aria-busy]) .mapping-row-info { opacity: 0.5; }
 
     .mapping-row-card {
       background: var(--secondary-bg);
@@ -1476,6 +1501,11 @@
   </section>
 
   <div class="container read-only" id="editor-view">
+    <section class="cabinet-empty" id="load-error" role="alert" hidden>
+      <p id="load-error-text"></p>
+      <button type="button" class="btn-secondary" id="load-retry">Повторить</button>
+      <button type="button" class="btn-secondary" id="load-error-cabinet" onclick="openCabinet(true)">← Все накладные</button>
+    </section>
     <details class="photo-review" id="photo-review" open hidden>
       <summary>Фото накладной</summary>
       <div class="photo-toolbar" id="photo-sheets" role="group" aria-label="Листы накладной" hidden></div>
@@ -1550,7 +1580,8 @@
         </div>
         <div class="form-group" style="flex: 1;">
           <label class="form-label" for="date-input">Дата</label>
-          <input type="text" id="date-input" placeholder="ДД.ММ.ГГГГ" oninput="markDirty()">
+          <input type="text" id="date-input" placeholder="ДД.ММ.ГГГГ" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
+          <p class="reference-status" id="date-status" role="status" hidden></p>
         </div>
       </div>
 
@@ -1647,9 +1678,10 @@
   </div>
 
   <!-- Toast Notification: outside both views, the cabinet hides the editor -->
-  <div id="toast" class="toast">
+  <div id="toast" class="toast" role="status" onclick="hideToast()">
     <span id="toast-icon">✅</span>
     <span id="toast-text">Сохранено</span>
+    <button type="button" id="toast-action" hidden></button>
   </div>
 
   <datalist id="products-list"></datalist>
@@ -1754,6 +1786,7 @@
     let photoSheet = null; // the invoice whose photo is shown: itself or a merged sheet
     let cabinetMappingsData = null;
     let cabinetMappingsError = '';
+    const deletingEntries = new Set(); // mappings and supplier rules being deleted now
     let cabinetSentChecks = {};
     let cabinetLoaded = false;
     let cabinetLoadError = ''; // why the first load failed; a loaded list stays visible instead
@@ -2290,6 +2323,7 @@
         if (outdated()) return;
         const filled = await res.json();
         if (outdated()) return;
+        if (filled.stale) return void offerFreshVersion(id);
         if (!res.ok) {
           showToast(filled.message || 'Не удалось дополнить строки', '⚠️');
           return;
@@ -2522,6 +2556,45 @@
       try { tg?.disableClosingConfirmation?.(); } catch {}
     }
 
+    // Same rule as the server (invoice-date.ts), plus the usual ways to write a date: 16/11/2026, 16-11-26.
+    function parseInvoiceDate(value) {
+      const text = String(value || '').trim();
+      const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      const local = text.match(/^(\d{1,2})[.\/ -](\d{1,2})[.\/ -](\d{4}|\d{2})\.?$/);
+      if (!iso && !local) return null;
+      const [day, month, year] = iso ? [iso[3], iso[2], iso[1]] : local.slice(1);
+      const full = `${year.length === 2 ? `20${year}` : year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+      const parsed = new Date(`${full}T00:00:00Z`);
+      if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== full) return null;
+      return full.split('-').reverse().join('.');
+    }
+
+    function normalizeDateField() {
+      const input = document.getElementById('date-input');
+      const date = parseInvoiceDate(input.value);
+      if (date && !input.disabled) input.value = date;
+      renderDateStatus();
+    }
+
+    // A real date can still be a misread year. Only a hint: old invoices are sometimes entered on purpose.
+    function unusualDate(date) {
+      const [day, month, year] = date.split('.').map(Number);
+      const days = (Date.UTC(year, month - 1, day) - Date.now()) / 86400000;
+      return days > 7 ? 'Дата в будущем. Проверьте её по фото' : days < -183 ? 'Накладной больше полугода. Проверьте дату' : '';
+    }
+
+    function renderDateStatus() {
+      const input = document.getElementById('date-input');
+      const checked = !isReadOnly && !householdOnly && document.activeElement !== input && Boolean(input.value.trim());
+      const date = parseInvoiceDate(input.value);
+      const wrong = checked && !date;
+      const text = wrong ? 'Такой даты нет. Нужен вид 16.11.2026' : checked ? unusualDate(date) : '';
+      const status = document.getElementById('date-status');
+      status.textContent = text;
+      status.hidden = !text;
+      input.setAttribute('aria-invalid', String(wrong));
+    }
+
     function onNotesInput(val) {
       invoiceData.notes = val;
       markDirty();
@@ -2597,15 +2670,23 @@
 
     // Helper: Show toast
     let toastTimer;
-    function showToast(text, icon = '✅') {
+    function showToast(text, icon = '✅', action = null) {
       const toast = document.getElementById('toast');
+      const button = document.getElementById('toast-action');
+      button.hidden = !action;
+      button.textContent = action?.label || '';
+      button.onclick = action?.run || null; // the click then reaches the toast and closes it
       document.getElementById('toast-icon').innerText = icon;
       document.getElementById('toast-text').innerText = text;
       toast.classList.add('show');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => {
-        toast.classList.remove('show');
-      }, 2500);
+      // Long explanations stay long enough to be read; a tap closes any message.
+      toastTimer = setTimeout(hideToast, Math.min(10000, Math.max(action ? 7000 : 2500, String(text).length * 70)));
+    }
+
+    function hideToast() {
+      clearTimeout(toastTimer);
+      document.getElementById('toast').classList.remove('show');
     }
 
     // Правила сумм общие с сервером: тот же файл /amounts.js (src/shared/amounts.js).
@@ -2829,6 +2910,14 @@
       if (status) renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument);
       invoiceData.items.forEach((_, index) => renderCatalogUnit(index));
       if (isReadOnly) document.querySelectorAll('.catalog-unit :is(input,select,button)').forEach(control => { control.disabled = true; });
+      if (!invoiceData.items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'cabinet-empty';
+        empty.textContent = 'В накладной нет позиций.' + (isReadOnly ? ''
+          : document.getElementById('photo-reprocess').hidden ? ' Добавьте их вручную.'
+            : ' Добавьте их вручную или нажмите «Перераспознать» под фото.');
+        container.append(empty);
+      }
       renderDuplicateWarning();
       renderNotesPreview();
       calculateTotals();
@@ -2938,6 +3027,14 @@
     function validAmounts() {
       for (const [index, item] of invoiceData.items.entries()) {
         const card = document.getElementById(`item-card-${index}`);
+        const nameField = card.querySelector('.item-name-input');
+        if (!nameField.value.trim()) {
+          // The server would store such a line as «Товар».
+          nameField.focus();
+          nameField.scrollIntoView({ block: 'center' });
+          showToast(`Строка №${index + 1}. Укажите название или удалите строку`, '⚠️');
+          return false;
+        }
         const invalid = card.querySelector('.item-card-body input:invalid');
         const missingQty = item.amount_input === 'sum' && !(item.qty > 0 && Number.isFinite(item.price));
         if (!invalid && !missingQty) continue;
@@ -2971,8 +3068,25 @@
       haptic('warning');
       markDirty();
       syncItemsFromDom();
-      invoiceData.items.splice(index, 1);
+      const [removed] = invoiceData.items.splice(index, 1);
       renderItems();
+      if (!removed) return;
+      const name = removed.name ? `«${removed.name.length > 40 ? `${removed.name.slice(0, 39)}…` : removed.name}»` : `№${index + 1}`;
+      showToast(`Позиция ${name} удалена`, '🗑', undoAction(() => {
+        invoiceData.items.splice(index, 0, removed);
+        renderItems();
+        document.getElementById(`item-card-${Math.min(index, invoiceData.items.length - 1)}`)?.scrollIntoView({ block: 'center' });
+      }));
+    }
+
+    function undoAction(restore) {
+      const id = invoiceId;
+      return { label: 'Вернуть', run: () => {
+        if (invoiceId !== id || isReadOnly || isLoading || isSaving || isSending) return;
+        syncItemsFromDom();
+        markDirty();
+        restore();
+      } };
     }
 
     function addItem() {
@@ -3051,7 +3165,9 @@
         invoiceData.items.forEach((item, index) => {
           const product = catalogById.get(item.iiko_product_id);
           const reason = showAmountConflict(item, index) ? 'сумма' : !product ? 'товар' : item.unit !== product.unit && product.unit ? 'единица'
-            : item.package_conversion?.guess ? 'фасовка' : item.supplier_price?.filled ? 'цена' : item.ocr_uncertain_fields?.length ? 'фото' : '';
+            : item.package_conversion?.guess ? 'фасовка' : item.supplier_price?.filled ? 'цена'
+            : !lineSum(item) ? 'цена 0 ₽' // a free bonus is allowed, a missed price must not slip through
+            : item.ocr_uncertain_fields?.length ? 'фото' : '';
           if (!reason) return;
           const link = document.createElement('button');
           link.type = 'button';
@@ -3130,6 +3246,7 @@
     }
 
     function renderReadinessChecklist() {
+      renderDateStatus();
       const box = document.getElementById('readiness-checklist');
       if (!box) return;
       if (isReadOnly || !invoiceId) {
@@ -3148,8 +3265,15 @@
       const dateVal = (document.getElementById('date-input')?.value || '').trim();
       if (!dateVal) {
         problems.push({ label: 'Указать дату', target: '#date-input' });
+      } else if (!householdOnly && !parseInvoiceDate(dateVal)) {
+        problems.push({ label: 'Исправить дату', target: '#date-input' });
       }
+      if (!invoiceData.items.length) problems.push({ label: 'Добавить позицию', target: '.btn-add-item' });
       invoiceData.items.forEach((item, index) => {
+        if (!item.name?.trim()) {
+          problems.push({ label: `№${index + 1}: название`, target: `#item-card-${index} .item-name-input` });
+          return;
+        }
         if (!Number.isFinite(item.qty) || item.qty <= 0) {
           problems.push({ label: `№${index + 1}: количество`, target: `#item-card-${index}` });
           return;
@@ -3292,15 +3416,37 @@
         return;
       }
       if (!validAmounts()) return;
+      const id = invoiceId;
+      let result;
       isSaving = true;
       document.querySelector('.container').inert = true;
+      showSaving(true);
       try {
-        await saveInvoiceNow();
+        result = await saveInvoiceNow();
       } finally {
         isSaving = false;
+        showSaving(false);
         document.querySelector('.container').inert = false;
         renderReview();
       }
+      if (result === 'stale') await offerFreshVersion(id);
+    }
+
+    // The form is locked meanwhile, so a slow connection must not look like a frozen window.
+    function showSaving(busy) {
+      for (const button of document.querySelectorAll('.btn-save-main, .inline-save-btn')) {
+        if (busy) button.dataset.label = button.textContent;
+        button.textContent = busy ? '⏳ Сохраняем…' : button.dataset.label;
+      }
+      try { tg?.MainButton?.[busy ? 'showProgress' : 'hideProgress']?.(); } catch {}
+    }
+
+    // The invoice was changed in the chat or another window. Declining keeps the form, so the edits can be copied.
+    async function offerFreshVersion(id) {
+      const load = await askConfirm('Накладную изменили в чате или в другом окне, правки не сохранены. Загрузить свежую версию? Ваши несохранённые правки пропадут.');
+      if (invoiceId !== id) return;
+      if (load) await loadInvoiceData(id);
+      else showToast('Правки не сохранены. Чтобы загрузить свежую версию, нажмите «Сохранить» ещё раз.', '⚠️');
     }
 
     // Reads the form into invoiceData and returns the mappings to remember.
@@ -3309,7 +3455,10 @@
 
       invoiceData.supplier = document.getElementById('supplier-input').value.trim() || 'Не указан';
       invoiceData.supplier_invoice_number = document.getElementById('supplier-number-input').value.trim() || null;
-      invoiceData.date = document.getElementById('date-input').value.trim() || invoiceData.date;
+      const dateText = document.getElementById('date-input').value.trim();
+      // A cleared date stays empty and is asked for before sending. A draft already in iiko keeps its date:
+      // without one the server would write today's.
+      invoiceData.date = parseInvoiceDate(dateText) || dateText || (iikoEditing ? invoiceData.date : '');
       const notesVal = (document.getElementById('notes-input')?.value || '').trim();
       invoiceData.notes = notesVal || undefined;
 
@@ -3343,6 +3492,7 @@
 
     async function saveInvoiceNow() {
       let ok = false;
+      const id = invoiceId;
       const mappingsToSave = collectEditorData();
 
       const payload = {
@@ -3387,11 +3537,16 @@
 
         } else {
           const err = await res.json().catch(() => ({}));
+          if (err.stale) return 'stale';
           showToast(err.message || 'Ошибка сохранения', '⚠️');
         }
       } catch (err) {
         console.error('Fetch error:', err);
-        showToast('Ошибка сети', '❌');
+        showToast('Нет связи с сервером. Правки остались на экране. Проверьте интернет и повторите.', '❌', {
+          label: 'Повторить',
+          // After the tap has closed this message, so that it cannot close the next one.
+          run: () => setTimeout(() => { if (invoiceId === id) saveInvoice(); })
+        });
       }
       return ok;
     }
@@ -3687,6 +3842,7 @@
         if (mergePanel) mergePanel.hidden = true;
       }
       updateNextWorkButtons();
+      renderReferencesRetry();
     }
 
     function renderSupplierStatus() {
@@ -3722,11 +3878,10 @@
       referencesLoading = true;
       renderReview();
       const catalogStatus = document.getElementById('catalog-status');
-      const retry = document.getElementById('retry-references');
       let refreshIssue = '';
       catalogStatus.textContent = 'Загружаем каталог товаров iiko…';
       catalogStatus.hidden = false;
-      retry.hidden = true;
+      renderReferencesRetry();
       renderSupplierStatus();
       try {
         const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products');
@@ -3786,8 +3941,13 @@
           ? 'Каталог товаров iiko недоступен. Названия в накладной можно исправить вручную.'
           : [refreshIssue, refreshIssue ? 'Показаны сохранённые данные' : '', missing ? 'Список тары ещё не загружен'
             : `Товаров с тарой в iiko — ${withTare} из ${catalogProducts.length}`].filter(Boolean).join('. ');
-        retry.hidden = isReadOnly;
+        renderReferencesRetry();
       }
+    }
+
+    // The references may finish loading before an editable invoice is opened, so its status decides too.
+    function renderReferencesRetry() {
+      document.getElementById('retry-references').hidden = isReadOnly || referencesLoading;
     }
 
     function applyPhotoTransform() {
@@ -3870,6 +4030,8 @@
           body: JSON.stringify(body)
         });
         const json = await res.json().catch(() => ({}));
+        // Our server always explains a refusal. Without a message this is a proxy that did not wait for the answer.
+        if (!res.ok && !json.message) throw new Error(`HTTP ${res.status}`);
         if (res.ok && json.success) {
           shouldReload = true;
           photoRotations.set(id, 0);
@@ -3881,13 +4043,32 @@
           showToast(json.message || 'Не удалось перераспознать накладную', '⚠️');
         }
       } catch {
-        showToast('Ошибка сети при перераспознавании', '❌');
+        const current = await invoiceOnServer(id);
+        if (current && current.version !== invoiceVersion) {
+          shouldReload = true; // replacing the edits was confirmed before the start
+          photoRotations.set(id, 0);
+          revokeCabinetThumb(id);
+          showToast('Связь прервалась, но накладная обновилась. Проверьте позиции.', '⚠️');
+        } else {
+          showToast(current ? 'Связь прервалась, распознавание может ещё идти. Откройте накладную заново через минуту.'
+            : 'Нет связи с сервером. Проверьте интернет и откройте накладную заново.', '⚠️');
+        }
       } finally {
         isSending = false;
         container.inert = false;
         if (!shouldReload) applyPhotoTransform();
       }
       if (shouldReload) await loadInvoiceData(id);
+    }
+
+    // The answer to an action was lost: the server may have done it anyway. Null means there is still no connection.
+    async function invoiceOnServer(id) {
+      try {
+        const res = await apiFetch(`/api/invoice/${id}?includeReferences=0`);
+        return res.ok ? await res.json() : null;
+      } catch {
+        return null;
+      }
     }
 
     async function rejectCurrentInvoice() {
@@ -3898,20 +4079,26 @@
       const container = document.querySelector('.container');
       container.inert = true;
       let rejected = false;
+      let problem = '';
       try {
-        const res = await apiFetch(`/api/invoice/${id}/reject`, { method: 'POST' });
-        const json = await res.json().catch(() => ({}));
-        rejected = res.ok && json.success;
+        try {
+          const res = await apiFetch(`/api/invoice/${id}/reject`, { method: 'POST' });
+          const json = await res.json().catch(() => ({}));
+          rejected = res.ok && json.success;
+          problem = json.message || 'Не удалось отклонить накладную';
+        } catch {
+          const status = (await invoiceOnServer(id))?.status;
+          rejected = status === 'rejected';
+          problem = status ? 'Связь прервалась, накладная не отклонена. Попробуйте ещё раз.' : 'Нет связи с сервером. Проверьте интернет и повторите.';
+        }
         if (rejected) {
           haptic('warning');
           showToast(`Накладная #${id} отклонена`, '🗑');
           clearDirty();
           await refreshRecentInvoices(true);
         } else {
-          showToast(json.message || 'Не удалось отклонить накладную', '⚠️');
+          showToast(problem, '⚠️');
         }
-      } catch {
-        showToast('Ошибка сети при отклонении накладной', '❌');
       } finally {
         isSending = false;
         container.inert = false;
@@ -3926,19 +4113,25 @@
       const container = document.querySelector('.container');
       container.inert = true;
       let restored = false;
+      let problem = '';
       try {
-        const res = await apiFetch(`/api/invoice/${id}/restore`, { method: 'POST' });
-        const json = await res.json().catch(() => ({}));
-        restored = res.ok && json.success;
+        try {
+          const res = await apiFetch(`/api/invoice/${id}/restore`, { method: 'POST' });
+          const json = await res.json().catch(() => ({}));
+          restored = res.ok && json.success;
+          problem = json.message || 'Не удалось вернуть накладную';
+        } catch {
+          const status = (await invoiceOnServer(id))?.status;
+          restored = Boolean(status) && status !== 'rejected';
+          problem = status ? 'Связь прервалась, накладная не возвращена. Попробуйте ещё раз.' : 'Нет связи с сервером. Проверьте интернет и повторите.';
+        }
         if (restored) {
           haptic('success');
           showToast(`Накладная #${id} снова в работе`, '↩️');
           await refreshRecentInvoices(true);
         } else {
-          showToast(json.message || 'Не удалось вернуть накладную', '⚠️');
+          showToast(problem, '⚠️');
         }
-      } catch {
-        showToast('Ошибка сети при возврате накладной', '❌');
       } finally {
         isSending = false;
         container.inert = false;
@@ -4022,6 +4215,9 @@
       isSending = true;
       const container = document.querySelector('.container');
       container.inert = true;
+      let merged = false;
+      let stale = false;
+      let lost = false;
       try {
         const res = await apiFetch(`/api/invoice/${targetId}/merge`, {
           method: 'POST',
@@ -4032,20 +4228,34 @@
           })
         });
         const json = await res.json().catch(() => ({}));
-        if (res.ok && json.success) {
+        merged = res.ok && json.success;
+        if (merged) {
           document.getElementById('merge-panel').hidden = true;
           showToast(json.message || 'Накладные объединены', '✅');
           haptic('success');
           await refreshRecentInvoices(true);
-          await loadInvoiceData(targetId);
         } else {
+          stale = json.stale === true;
           showToast(json.message || 'Не удалось объединить накладные', '⚠️');
         }
       } catch {
-        showToast('Ошибка сети при объединении накладных', '❌');
+        lost = true;
+        showToast('Связь прервалась. Проверяем, объединились ли накладные…', '⚠️');
       } finally {
         isSending = false;
         container.inert = false;
+      }
+      if (merged) await loadInvoiceData(targetId);
+      if (stale || lost) {
+        // Merging starts only without unsaved edits, so nothing is lost by reloading.
+        // Without an answer the server may already have merged them: show what it really has.
+        const versionBefore = invoiceVersion;
+        await refreshRecentInvoices(true);
+        await loadInvoiceData(targetId);
+        if (invoiceId !== targetId) return; // the loading error is already on screen
+        if (stale) showToast('Накладная изменилась, загружена свежая версия. Проверьте её и объедините ещё раз.', '⚠️');
+        else if (invoiceVersion === versionBefore) showToast('Связь прервалась, накладные не объединены. Попробуйте ещё раз.', '⚠️');
+        else showToast('Связь прервалась, но накладная обновилась. Проверьте, добавились ли позиции.', '⚠️');
       }
     }
 
@@ -4199,45 +4409,45 @@
       render();
     }
 
+    const mappingKey = rawName => ({ kind: 'product_mapping', rawName });
+    const ruleKey = (supplier, item, sourceUnit) => ({ kind: 'supplier_rule', supplier, item, sourceUnit });
+    const isDeletingEntry = key => deletingEntries.has(JSON.stringify(key));
+
     async function deleteCabinetMapping(rawName) {
       if (!rawName) return;
-      if (!await askConfirm(`Удалить сопоставление «${rawName}»?`)) return;
-      try {
-        const res = await apiFetch('/api/mappings', {
-          method: 'DELETE',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ kind: 'product_mapping', rawName })
-        });
-        if (res.ok) {
-          showToast('Сопоставление удалено', '🗑');
-          existingMappings = existingMappings.filter(m => m.raw_name !== rawName);
-          await loadCabinetMappings();
-        } else {
-          const err = await res.json().catch(() => ({}));
-          showToast(err.message || 'Не удалось удалить', '⚠️');
-        }
-      } catch {
-        showToast('Ошибка сети', '❌');
+      if (await deleteCabinetEntry(mappingKey(rawName), `Удалить сопоставление «${rawName}»?`, 'Сопоставление удалено')) {
+        existingMappings = existingMappings.filter(m => m.raw_name !== rawName);
       }
     }
 
     async function deleteCabinetRule(supplier, item, sourceUnit) {
-      if (!await askConfirm(`Удалить правило поставщика «${supplier}» для «${item}»?`)) return;
+      await deleteCabinetEntry(ruleKey(supplier, item, sourceUnit), `Удалить правило поставщика «${supplier}» для «${item}»?`, 'Правило удалено');
+    }
+
+    // The row stays locked from the question to the refreshed list, so a second tap cannot send a second request.
+    async function deleteCabinetEntry(key, question, doneText) {
+      const id = JSON.stringify(key);
+      if (deletingEntries.has(id)) return false;
+      deletingEntries.add(id);
       try {
+        if (!await askConfirm(question)) return false;
+        renderCabinet();
         const res = await apiFetch('/api/mappings', {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ kind: 'supplier_rule', supplier, item, sourceUnit })
+          body: id
         });
-        if (res.ok) {
-          showToast('Правило удалено', '🗑');
-          await loadCabinetMappings();
-        } else {
-          const err = await res.json().catch(() => ({}));
-          showToast(err.message || 'Не удалось удалить правило', '⚠️');
-        }
+        const reply = await res.json().catch(() => ({}));
+        if (res.ok) showToast(doneText, '🗑');
+        else showToast(reply.message || 'Не удалось удалить', '⚠️');
+        await loadCabinetMappings();
+        return res.ok;
       } catch {
         showToast('Ошибка сети', '❌');
+        return false;
+      } finally {
+        deletingEntries.delete(id);
+        renderCabinet();
       }
     }
 
@@ -4376,6 +4586,7 @@
         return;
       }
 
+      const deleteState = key => isDeletingEntry(key) ? 'disabled aria-busy="true"' : '';
       const blocks = [];
       for (const m of mappings) {
         blocks.push(`
@@ -4385,7 +4596,7 @@
               <span class="mapping-row-target">→ ${escapeHtml(m.iiko_product_name)}</span>
               <span class="mapping-row-meta">Справочник ресторана</span>
             </div>
-            <button type="button" class="btn-del" data-del-mapping="${escapeHtml(m.raw_name)}" title="Удалить сопоставление">🗑</button>
+            <button type="button" class="btn-del" data-del-mapping="${escapeHtml(m.raw_name)}" title="Удалить сопоставление" ${deleteState(mappingKey(m.raw_name))}>🗑</button>
           </div>
         `);
       }
@@ -4402,7 +4613,7 @@
               data-del-rule-supplier="${escapeHtml(r.supplier)}"
               data-del-rule-item="${escapeHtml(r.item)}"
               data-del-rule-unit="${escapeHtml(r.sourceUnit || '')}"
-              title="Удалить правило">🗑</button>
+              title="Удалить правило" ${deleteState(ruleKey(r.supplier, r.item, r.sourceUnit || ''))}>🗑</button>
           </div>
         `);
       }
@@ -4444,7 +4655,7 @@
 
       const query = normalizeName(cabinetSearch);
       const nextSig = cabinetFilter === 'mappings'
-        ? JSON.stringify(['mappings', query, cabinetMappingsData, cabinetMappingsError])
+        ? JSON.stringify(['mappings', query, cabinetMappingsData, cabinetMappingsError, [...deletingEntries]])
         : JSON.stringify([cabinetFilter, query, cabinetLoaded, cabinetLoadError, recognitionQueueCount, all, cabinetSentChecks]);
       if (!forceRender && nextSig === cabinetSignature) return;
       cabinetSignature = nextSig;
@@ -4519,6 +4730,8 @@
       document.getElementById('cabinet-view').hidden = !isCabinet;
       document.getElementById('editor-view').hidden = isCabinet;
       closeAllAutocompletes();
+      // An undo offered for one invoice must not act on the next one.
+      if (!document.getElementById('toast-action').hidden) hideToast();
       if (isCabinet) {
         tg?.MainButton?.hide();
       } else if (tg?.MainButton && !isReadOnly && !iikoEditing && invoiceId) {
@@ -4556,7 +4769,6 @@
     function openInvoiceFromCabinet(id) {
       if (!id || isLoading || isSaving || isSending) return;
       haptic('selection');
-      showView('editor');
       void loadInvoiceData(Number(id));
     }
 
@@ -4632,13 +4844,41 @@
       }
     }
 
+    // Shown instead of the form. Without retry the problem is not the connection.
+    function showLoadError(message, retry) {
+      invoiceId = null;
+      invoiceVersion = null;
+      clearDirty();
+      renderInvoiceStatus('unavailable');
+      document.getElementById('load-error-text').textContent = message;
+      const button = document.getElementById('load-retry');
+      button.hidden = !retry;
+      button.onclick = retry;
+      setLoadFailed(true);
+    }
+
+    function setLoadFailed(failed) {
+      document.getElementById('load-error').hidden = !failed;
+      document.getElementById('editor-view').classList.toggle('load-failed', failed);
+    }
+
     // Load invoice data
     async function loadInvoiceData(id) {
       if (isLoading || isSaving || isSending) return;
       isLoading = true;
+      // Switching inside the editor: on failure the current invoice and its unsaved edits stay.
+      const staysOn = currentView === 'editor' && invoiceId !== id ? invoiceId : null;
+      const fail = (message, retry) => {
+        if (staysOn && invoiceId === staysOn) showToast(message, '⚠️');
+        else showLoadError(message, retry);
+      };
       showView('editor');
       const container = document.querySelector('.container');
       container.inert = true;
+      const name = id ? `Накладная #${id}` : 'Накладная';
+      // Visible only when this is a retry after a failure.
+      document.getElementById('load-error-text').textContent = 'Загружаем…';
+      document.getElementById('load-retry').hidden = true;
       try {
         const url = id ? `/api/invoice/${id}` : '/api/invoice/latest';
         const res = await apiFetch(url + '?includeReferences=0');
@@ -4677,16 +4917,19 @@
           clearDirty(false);
           renderItems(json.status, json.iikoDocument, json.iikoKitchenDocument);
           renderRecentInvoices(json.recentInvoices);
+          setLoadFailed(false);
           if (json.status === 'synced' && tg?.initData) void checkSentInvoice();
+        } else if (res.status === 401 || res.status === 403) {
+          fail('Нет доступа к накладной. Закройте окно и откройте её заново из чата с ботом.');
+        } else if (res.status === 404) {
+          fail(id ? `Накладная #${id} не найдена.` : 'Накладных пока нет.');
         } else {
-          const errJson = await res.json().catch(() => ({}));
-          if (!invoiceId) renderInvoiceStatus('unavailable');
-          showToast(errJson.message || 'Накладная не найдена', '⚠️');
+          const { message } = await res.json().catch(() => ({}));
+          fail(message || `${name} не загрузилась. Попробуйте ещё раз.`, () => loadInvoiceData(id));
         }
       } catch (err) {
         console.warn('Ошибка загрузки данных накладной:', err);
-        if (!invoiceId) renderInvoiceStatus('unavailable');
-        showToast('Не удалось загрузить накладную. Проверьте соединение и откройте редактор снова.', '⚠️');
+        fail(`${name} не загрузилась. Проверьте соединение.`, () => loadInvoiceData(id));
       } finally {
         isLoading = false;
         container.inert = false;
@@ -4707,8 +4950,8 @@
       setInterval(() => refreshRecentInvoices(), 5000);
     }, err => {
       console.warn('Не удалось загрузить правила сумм:', err);
-      renderInvoiceStatus('unavailable');
-      showToast('Не удалось загрузить редактор. Откройте его снова.', '⚠️');
+      showLoadError('Редактор не загрузился. Проверьте соединение.', () => location.reload());
+      document.getElementById('load-error-cabinet').hidden = true;
     });
   </script>
 </body>
