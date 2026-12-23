@@ -1199,6 +1199,16 @@ export class InvoiceWorkflow {
     return { success: this.repo.updateInvoiceStatus(invoiceId, 'rejected') };
   }
 
+  restoreInvoice(invoiceId: number): { success: boolean; error?: string } {
+    const invoice = this.repo.getInvoice(invoiceId)?.invoice;
+    if (!invoice) return { success: false, error: 'Накладная не найдена' };
+    if (invoice.merged_into) {
+      return { success: false, error: `Позиции этого листа уже в накладной #${invoice.merged_into}.` };
+    }
+    if (!this.repo.restoreRejected(invoiceId)) return { success: false, error: 'Накладная не отклонена, возвращать её не нужно.' };
+    return { success: true };
+  }
+
   // --- Cards, photos, sessions -----------------------------------------------
 
   getInvoiceCard(invoiceId: number): InvoiceCard | null {
@@ -1213,6 +1223,31 @@ export class InvoiceWorkflow {
       hasPhoto: this.hasPhoto(domain),
       version: invoiceVersion(domain.invoice.raw_json)
     };
+  }
+
+  /** The total and the open checks of an invoice, as HTML. */
+  getInvoiceSummary(invoiceId: number): string {
+    const domain = this.repo.getInvoice(invoiceId);
+    return domain ? this.presenter.formatSummary(domain.data, this.repo.compareWithHistory(domain.data, 'beyni', invoiceId)) : '';
+  }
+
+  /**
+   * A similar invoice that already went to iiko, so sending this one needs a separate confirmation.
+   * The household part of a half-sent invoice was confirmed together with its kitchen part.
+   */
+  findSentDuplicate(invoiceId: number): number | undefined {
+    const domain = this.repo.getInvoice(invoiceId);
+    if (!domain || (domain.invoice.status !== 'pending' && domain.invoice.status !== 'confirmed')
+      || domain.invoice.iiko_kitchen_document) return undefined;
+    return this.repo.checkDuplicate(domain.data, 'beyni', invoiceId, true).duplicateInvoiceId;
+  }
+
+  /** Version to send from outside the card; undefined when the invoice has no ordinary send step now. */
+  sendableVersion(invoiceId: number): string | undefined {
+    const invoice = this.repo.getInvoice(invoiceId)?.invoice;
+    if (!invoice || (invoice.status !== 'pending' && invoice.status !== 'confirmed') || invoice.iiko_kitchen_document
+      || this.sendQueue.has(invoiceId) || this.isSyncInProgress(invoiceId)) return undefined;
+    return invoiceVersion(invoice.raw_json);
   }
 
   getPhotoPath(invoiceId: number): string | null {
