@@ -20,6 +20,7 @@ import {
 } from '../types/index.js';
 import { InvoiceMutationEngine } from './mutation-engine.js';
 import { SendQueue } from './send-queue.js';
+import { isPdf, PdfError, renderPdf } from './pdf-preview.js';
 import { DraftSearchRunner } from './draft-search.js';
 import { LostDrafts } from '../iiko/lost-draft.js';
 import { SentCheckResult, SentInvoices, SentUpdateResult } from '../iiko/sent-invoices.js';
@@ -27,7 +28,7 @@ import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from 
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
 import { guessPackage, resolveSupplier } from './autofill.js';
 import { classifyItemWarehouse, HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
-import { currentPackageConversion, lineSum, normalizeInvoiceData, removePreviousSupplierRules, roundMoney } from './invoice-rules.js';
+import { currentPackageConversion, lineSum, normalizeInvoiceData, priceFromPrintedSum, removePreviousSupplierRules, roundMoney } from './invoice-rules.js';
 import { normalizeInvoiceDate } from './invoice-date.js';
 import { applySupplierPrice, approvedGloves, collectSupplierObservations, isSizedGlove, learnedSupplierRule } from './supplier-learning.js';
 import {
@@ -225,6 +226,8 @@ export class InvoiceWorkflow {
     caption?: string;
     onProgress?: (progress: RecognizerProgress) => void;
   }): Promise<ProcessInvoiceResult> {
+    // A file nobody can open is refused before the model is asked.
+    const preview = isPdf(input.photoBuffer) ? await this.previewPdf(input.photoBuffer) : undefined;
     const data = await this.recognizing(() => this.recognizer.recognize(input.photoBuffer, {
       knownItemsWithUnits: this.repo.getKnownItemsWithUnits(60),
       knownSuppliers: this.repo.getKnownSuppliers(30),
@@ -232,6 +235,7 @@ export class InvoiceWorkflow {
       userHint: input.caption?.trim(),
       onProgress: input.onProgress
     }));
+    if (preview !== undefined) data.items = data.items.map(priceFromPrintedSum);
     // The restaurant appears in the buyer field and on blank forms. It must
     // never become a learned alias for whichever supplier the user enters.
     if (normalizeIikoName(data.supplier) === 'бейни') {
@@ -272,9 +276,13 @@ export class InvoiceWorkflow {
 
     let localPhotoPath: string | undefined;
     try {
-      localPhotoPath = path.resolve(this.photosDir, `${invoiceId}.jpg`);
-      fs.writeFileSync(localPhotoPath, input.photoBuffer);
-      this.repo.updateLocalPhotoPath(invoiceId, localPhotoPath);
+      if (preview !== undefined) fs.writeFileSync(this.pdfPath(invoiceId), input.photoBuffer);
+      const image = preview === undefined ? input.photoBuffer : preview;
+      if (image) {
+        localPhotoPath = path.resolve(this.photosDir, `${invoiceId}.${preview ? 'png' : 'jpg'}`);
+        fs.writeFileSync(localPhotoPath, image);
+        this.repo.updateLocalPhotoPath(invoiceId, localPhotoPath);
+      }
     } catch (err) {
       console.warn('[Workflow] Не удалось сохранить локальное фото:', err);
       localPhotoPath = undefined;
@@ -948,12 +956,14 @@ export class InvoiceWorkflow {
     }
     const expectedRawJson = domain.invoice.raw_json ?? null;
 
-    let buffer = options?.photoBuffer;
-    const hasUploadedPhoto = Boolean(buffer?.length);
+    // The editor uploads a rotated picture. For a PDF that is only a copy of its pages, the file itself reads better.
+    const originalPdf = await this.originalPdf(invoiceId);
+    let buffer = originalPdf ?? options?.photoBuffer;
+    const hasUploadedPhoto = !originalPdf && Boolean(buffer?.length);
     if (hasUploadedPhoto && !isValidImageBuffer(buffer!)) {
       return { success: false, message: 'Некорректный формат изображения (ожидается JPEG, PNG или WebP).' };
     }
-    if (!hasUploadedPhoto) {
+    if (!buffer?.length) {
       const existingPath = this.getPhotoPath(invoiceId);
       if (existingPath) {
         buffer = await fs.promises.readFile(existingPath).catch(() => undefined);
@@ -975,6 +985,7 @@ export class InvoiceWorkflow {
         knownSuppliers: this.repo.getKnownSuppliers(30),
         recognitionCorrections: this.repo.getRecognitionCorrections()
       }));
+      if (isPdf(buffer)) data.items = data.items.map(priceFromPrintedSum);
       if (normalizeIikoName(data.supplier) === 'бейни') {
         data.supplier = 'Не указан';
         data.ocr_uncertain_fields = [...new Set([...(data.ocr_uncertain_fields || []), 'supplier' as const])];
@@ -993,7 +1004,7 @@ export class InvoiceWorkflow {
         data.notes = domain.data.notes;
       }
       await this.prefillCatalogMatches(data, true);
-      const normalized = normalizeInvoiceData(data);
+      const normalized = normalizeInvoiceData(data, data); // printed sums stay, so contradictions are still shown
       const outcome = this.repo.commitReprocess(invoiceId, domain.data, normalized, {
         expectedRawJson,
         recognitionSource
@@ -1318,6 +1329,27 @@ export class InvoiceWorkflow {
     if (!invoice || (invoice.status !== 'pending' && invoice.status !== 'confirmed') || invoice.iiko_kitchen_document
       || this.sendQueue.has(invoiceId) || this.isSyncInProgress(invoiceId)) return undefined;
     return invoiceVersion(invoice.raw_json);
+  }
+
+  private pdfPath(invoiceId: number): string {
+    return path.resolve(this.photosDir, `${invoiceId}.pdf`);
+  }
+
+  /** The file an invoice was sent as, when it was a PDF. */
+  async originalPdf(invoiceId: number): Promise<Buffer | undefined> {
+    const file = await fs.promises.readFile(this.pdfPath(invoiceId)).catch(() => undefined);
+    return file?.length ? file : undefined;
+  }
+
+  /** Null when the file is fine but its pages could not be drawn: the invoice is still worth reading. */
+  private async previewPdf(file: Buffer): Promise<Buffer | null> {
+    try {
+      return await renderPdf(file);
+    } catch (err) {
+      if (err instanceof PdfError) throw err;
+      console.warn('[Workflow] Не удалось показать страницы PDF:', err);
+      return null;
+    }
   }
 
   getPhotoPath(invoiceId: number): string | null {

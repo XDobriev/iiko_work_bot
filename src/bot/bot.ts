@@ -37,6 +37,7 @@ import {
 } from '../gemini/model-selection.js';
 import { InvoiceQueue, InvoiceProcessingError } from './invoice-queue.js';
 import { registerStaffAccess } from './staff-access.js';
+import { MAX_PDF_BYTES } from '../workflow/pdf-preview.js';
 import type { EditInvoiceResult } from '../workflow/invoice-workflow.js';
 import {
   deliverCardOnce,
@@ -240,6 +241,15 @@ async function handleViewPhoto(ctx: Context, workflow: InvoiceWorkflow, invoiceI
 }
 
 async function sendSheetPhoto(ctx: Context, workflow: InvoiceWorkflow, sheet: number, caption: string): Promise<boolean> {
+  const pdf = await workflow.originalPdf(sheet);
+  if (pdf) {
+    try {
+      await ctx.replyWithDocument(new InputFile(pdf, `Накладная ${sheet}.pdf`), { caption, parse_mode: 'HTML' });
+      return true;
+    } catch (err) {
+      console.warn(`[Bot] Не удалось отправить PDF накладной #${sheet}:`, err);
+    }
+  }
   const localPath = workflow.getPhotoPath(sheet);
   for (const candidate of [localPath ? new InputFile(localPath) : null, workflow.getPhotoFileId(sheet)]) {
     if (!candidate) continue;
@@ -250,7 +260,9 @@ async function sendSheetPhoto(ctx: Context, workflow: InvoiceWorkflow, sheet: nu
       console.warn(`[Bot] Не удалось показать фото накладной #${sheet}:`, err);
     }
   }
-  return false;
+  // Telegram refuses to send a file as a photo by its id, but sends it as the file it was.
+  const fileId = workflow.getPhotoFileId(sheet);
+  return Boolean(fileId && await ctx.replyWithDocument(fileId, { caption, parse_mode: 'HTML' }).catch(() => undefined));
 }
 
 /** Buttons under an applied edit: undo, further edits and, when possible, sending. */
@@ -897,7 +909,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   bot.command('start', async (ctx) => {
     await ctx.reply(
       '<b>Накладные ресторана «Бейни»</b>\n\n' +
-      'Отправьте фото накладной или продиктуйте её голосом.\n' +
+      'Отправьте фото или PDF накладной либо продиктуйте её голосом.\n' +
       'Проверьте карточку и нажмите <b>«Создать в iiko»</b>. Бот создаст черновик для проведения в iikoWeb.\n\n' +
       'В разделе «В работе» можно вернуться к незавершённым накладным.',
       { parse_mode: 'HTML', reply_markup: new InlineKeyboard()
@@ -910,7 +922,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     if (!chatId) return;
     const userId = ctx.from?.id;
     if (userId && workflow.editSessions.get(userId)?.chatId === chatId) workflow.editSessions.delete(userId);
-    await ctx.reply('Отправьте фото накладной или продиктуйте голосом поставщика, позиции, количество и цены.');
+    await ctx.reply('Отправьте фото или PDF накладной либо продиктуйте голосом поставщика, позиции, количество и цены.');
   }
 
   bot.command('new', startNewInvoice);
@@ -996,7 +1008,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     await ctx.reply(
       'ℹ️ <b>Что умеет бот</b>\n\n' +
       '<b>Накладная</b>\n' +
-      '• Пришлите фото (можно файлом) или наговорите накладную голосом: «Бойня, 10 кг говядины по 600 на кухню». Фото можно слать пачкой, каждое разбирается отдельно.\n' +
+      '• Пришлите фото, PDF от поставщика (одна накладная в файле, до 10 страниц) или наговорите накладную голосом: «Бойня, 10 кг говядины по 600 на кухню». Фото можно слать пачкой, каждое разбирается отдельно.\n' +
       '• Проверьте карточку и нажмите «Создать в iiko». Бот создаёт только черновик, проводит его человек в iikoWeb.\n' +
       '• 🔄 Склад переносит все позиции: Кухня ⇄ Хоз. Склад одной строки меняет правка <code>1: склад хоз</code>. 🖼 Фото показывает оригинал.\n\n' +
       '<b>Правка текстом или голосом</b> (кнопка «Правка в чате»)\n' +
@@ -1248,8 +1260,13 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   bot.on('message:document', ctx => receiveOnce(ctx, async () => {
     const document = ctx.message.document;
     const isImage = document.mime_type?.startsWith('image/') || /\.(jpe?g|png|webp|heic)$/i.test(document.file_name ?? '');
-    if (!isImage) {
-      await ctx.reply('Это не изображение. Пришлите накладную фотографией или файлом-картинкой (JPG, PNG), либо надиктуйте её голосом.');
+    const isPdfFile = document.mime_type === 'application/pdf' || /\.pdf$/i.test(document.file_name ?? '');
+    if (isPdfFile && (document.file_size ?? 0) > MAX_PDF_BYTES) {
+      await ctx.reply(`Этот PDF больше ${MAX_PDF_BYTES / 1024 / 1024} МБ, бот его не прочитает. Пришлите файл с одной накладной или её фото.`);
+      return;
+    }
+    if (!isImage && !isPdfFile) {
+      await ctx.reply('Это не изображение и не PDF. Пришлите накладную фотографией, файлом JPG, PNG или PDF, либо надиктуйте её голосом.');
       return;
     }
     await acceptInvoiceInput(ctx, {
@@ -1610,8 +1627,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     const answer = text?.startsWith('/')
       ? 'Не знаю такой команды. Список команд — /help.'
       : text
-        ? 'Не понял сообщение. Пришлите фото накладной или голосовое сообщение. Что умеет бот — /help.'
-        : 'Такое сообщение бот не разбирает. Пришлите фото накладной или голосовое сообщение. Что умеет бот — /help.';
+        ? 'Не понял сообщение. Пришлите фото или PDF накладной либо голосовое сообщение. Что умеет бот — /help.'
+        : 'Такое сообщение бот не разбирает. Пришлите фото или PDF накладной либо голосовое сообщение. Что умеет бот — /help.';
     await ctx.reply(answer);
   });
 

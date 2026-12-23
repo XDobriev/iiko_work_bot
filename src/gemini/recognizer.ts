@@ -2,6 +2,7 @@ import { config } from '../config.js';
 import type { RecognitionCorrection } from '../db/invoices.repo.js';
 import { InvoiceData, InvoiceDataSchema, OCR_INVOICE_FIELDS, OCR_ITEM_FIELDS } from '../types/index.js';
 import { classifyInvoiceItems } from '../workflow/warehouse-classifier.js';
+import { isPdf } from '../workflow/pdf-preview.js';
 import { roundMoney } from '../workflow/invoice-rules.js';
 import { GeminiAutopilot } from './model-selection.js';
 import { mergeOcrReview } from './ocr-review.js';
@@ -132,7 +133,10 @@ export const GEMINI_EDIT_RESPONSE_SCHEMA = {
   required: ['summary', 'data']
 };
 
+const PDF_MIME = 'application/pdf';
+
 export function detectImageMimeType(buffer: Buffer): string {
+  if (isPdf(buffer)) return PDF_MIME;
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return 'image/jpeg';
   }
@@ -694,6 +698,8 @@ ${userHintContext}
    */
   async recognize(imageBuffer: Buffer, options: RecognizerOptions = {}, mimeType?: string): Promise<InvoiceData> {
     const base64Image = imageBuffer.toString('base64');
+    const resolvedMime = mimeType || detectImageMimeType(imageBuffer);
+    const isPdfFile = resolvedMime === PDF_MIME;
     const systemPrompt = GeminiInvoiceRecognizer.buildRecognitionPrompt(options) +
       '\n9. Заполняй ocr_uncertain_fields в накладной и каждой строке. Отметь поле, если есть несколько правдоподобных прочтений или текст закрыт.' +
       ' Впиши items на уровне накладной, если часть строк не видна. Если количество совсем неразборчиво, поставь 0 и отметь qty.' +
@@ -703,8 +709,13 @@ ${userHintContext}
       ' Для ящика с пометкой о числе штук не умножай дважды. Если цена и сумма обе не видны, верни для них 0 и отметь price и sum.' +
       '\n11. Читай только передний документ. Бейни — покупатель. Если продавец не указан, верни «Не указан». ' +
       'Не переноси дату и товары с листа под чеком. Перепиши суммы из столбца без исправления арифметики поставщика. ' +
-      'Если количество × цена отличается от записанной суммы, пометь sum для сверки.';
-    const resolvedMime = mimeType || detectImageMimeType(imageBuffer);
+      'Если количество × цена отличается от записанной суммы, пометь sum для сверки.' +
+      (isPdfFile
+        ? '\n12. Это PDF, а не фото. Страницы относятся к одной накладной: собери строки со всех страниц по порядку, без повторов, ' +
+          'не считай промежуточные итоги страниц товарами, total_written возьми из общего итога с НДС. ' +
+          'Если суммы указаны и без НДС, и с НДС, возьми sum из стоимости с НДС, а price посчитай как sum / qty. ' +
+          'Если в файле несколько разных накладных, прочитай только первую и напиши в notes: «В PDF несколько накладных, прочитана первая».'
+        : '');
 
     const requestBody = {
       contents: [
@@ -730,7 +741,7 @@ ${userHintContext}
     const primary = { ...options, phase: 'primary' as const };
     if (options.vertexOnly && !this.vertexSettings) throw new Error('Для --vertex настройте дообученную модель в конфиге Gemini.');
     let initialResult: InvoiceData | undefined;
-    if (this.vertexSettings) {
+    if (this.vertexSettings && (!isPdfFile || options.vertexOnly)) { // tuned on photos only
       try {
         const vertex = this.vertexOcr ??= new VertexOcrTransport(this.vertexSettings);
         const tunedBody = {

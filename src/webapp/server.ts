@@ -10,6 +10,8 @@ import { config } from '../config.js';
 import { isCurrentVersion } from '../workflow/invoice-version.js';
 import { InvoiceWorkflow } from '../workflow/invoice-workflow.js';
 import { partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
+import { isPdf, renderPdf } from '../workflow/pdf-preview.js';
+import { detectImageMimeType } from '../gemini/recognizer.js';
 
 export interface TelegramAuthValidationResult {
   isValid: boolean;
@@ -396,7 +398,8 @@ export function createWebAppRequestHandler(
         sendJson(res, 404, { success: false, message: 'Фото накладной не найдено' });
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'X-Content-Type-Options': 'nosniff' });
+      if (isPdf(photo)) photo = await renderPdf(photo);
+      res.writeHead(200, { 'Content-Type': detectImageMimeType(photo), 'X-Content-Type-Options': 'nosniff' });
       res.end(photo);
       return;
     }
