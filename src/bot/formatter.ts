@@ -167,6 +167,22 @@ function cardChecks(
   return checks;
 }
 
+const MAX_SUMMARY_CHECKS = 5;
+
+/** What matters before sending, without the item list: the total and the open checks. */
+export function formatInvoiceSummary(
+  data: InvoiceData, comparison: HistoricalComparison, products: readonly CatalogProduct[] = []
+): string {
+  const total = invoiceTotal(data);
+  const checks = cardChecks(data, comparison, products, total);
+  const lines = [`Итого <b>${money(total)} ₽</b> · позиций: ${data.items.length}`];
+  if (checks.length) {
+    lines.push('⚠️ <b>Проверьте</b>', ...checks.slice(0, MAX_SUMMARY_CHECKS).map(check => `• ${check}`));
+    if (checks.length > MAX_SUMMARY_CHECKS) lines.push(`• ещё замечаний: ${checks.length - MAX_SUMMARY_CHECKS}, все видны в карточке`);
+  }
+  return lines.join('\n');
+}
+
 /** One line per item; sub-lines only when there is something to say about it. */
 function itemLines(
   item: InvoiceItem, index: number, data: InvoiceData, comparison: HistoricalComparison, sent: boolean

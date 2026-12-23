@@ -10,15 +10,17 @@ import { DailyBackup } from '../db/backup.js';
 import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
 import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
 import { clampTelegramHtml, formatDailyStats, formatQualityReport, escapeHtml } from './formatter.js';
-import { ModelUsageStat } from '../types/index.js';
+import type { InvoiceRecord, ModelUsageStat } from '../types/index.js';
 import {
   closedStatusText,
+  createDuplicateConfirmKeyboard,
   createEditKeyboard,
   createInvoiceEditorKeyboard,
   createInvoiceKeyboard,
   createPhotoKeyboard,
   createRejectConfirmKeyboard,
   createRejectedKeyboard,
+  createSendKeyboard,
   downloadTelegramFile,
   editAppliedText,
   editPromptText,
@@ -243,11 +245,42 @@ async function sendSheetPhoto(ctx: Context, workflow: InvoiceWorkflow, sheet: nu
   return false;
 }
 
+/** Buttons under an applied edit: undo, further edits and, when possible, sending. */
+function editedKeyboard(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, cardUpdated = true): InlineKeyboard {
+  return createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id), cardUpdated,
+    workflow.sendableVersion(invoiceId));
+}
+
+function isCardMessage(ctx: Context, invoice: InvoiceRecord): boolean {
+  return !invoice.card_message_id || invoice.card_message_id === ctx.callbackQuery?.message?.message_id;
+}
+
+/** The pressed message becomes the card, so the result appears where the user looks; the old card loses its buttons. */
+async function takeOverCard(ctx: Context, workflow: InvoiceWorkflow, invoice: InvoiceRecord): Promise<void> {
+  const pressed = ctx.callbackQuery?.message?.message_id;
+  const previous = invoice.card_message_id;
+  if (!pressed || !ctx.chat || !previous || previous === pressed || invoice.telegram_chat_id !== ctx.chat.id) return;
+  workflow.updateInvoiceTelegramMessage(invoice.id, ctx.chat.id, pressed);
+  await ctx.api.editMessageReplyMarkup(ctx.chat.id, previous, { reply_markup: new InlineKeyboard() }).catch(() => {});
+}
+
+async function askAboutDuplicate(
+  ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, version: string, duplicateId: number
+): Promise<void> {
+  const state = workflow.sendQueue.has(duplicateId) ? 'в очереди на отправку' : 'уже отправлялась в iiko';
+  await ctx.answerCallbackQuery({
+    text: `Похоже на дубль накладной #${duplicateId} (${state}): тот же поставщик и похожий состав. Отправляйте, только если это другая поставка.`,
+    show_alert: true
+  });
+  await ctx.editMessageReplyMarkup({ reply_markup: createDuplicateConfirmKeyboard(invoiceId, version, duplicateId) }).catch(() => {});
+}
+
 async function handleConfirm(
   ctx: Context,
   workflow: InvoiceWorkflow,
   invoiceId: number,
-  expectedVersion?: string
+  expectedVersion?: string,
+  duplicateAccepted = false
 ): Promise<void> {
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card) {
@@ -262,9 +295,16 @@ async function handleConfirm(
     return;
   }
 
+  const duplicateId = duplicateAccepted ? undefined : workflow.findSentDuplicate(invoiceId);
+  if (duplicateId) {
+    await askAboutDuplicate(ctx, workflow, invoiceId, card.version, duplicateId);
+    return;
+  }
+
   const [result] = await Promise.all([
     workflow.confirmAndSync(invoiceId, expectedVersion),
-    showSyncProgress(ctx, invoiceId)
+    showSyncProgress(ctx, invoiceId),
+    takeOverCard(ctx, workflow, card.domain.invoice)
   ]);
   if (result.success || result.partial || result.alreadySynced || result.rejected || result.requiresReview || result.queued) {
     finishInvoiceSession(ctx, workflow, invoiceId);
@@ -291,17 +331,20 @@ async function handleCancelSend(ctx: Context, bot: Bot, workflow: InvoiceWorkflo
 
 /** One tap must not lose an invoice: ask first, the card text stays as it was. */
 async function handleRejectAsk(ctx: Context, invoiceId: number): Promise<void> {
-  await ctx.answerCallbackQuery({ text: 'Отклонить накладную? Вернуть её потом нельзя.' });
+  await ctx.answerCallbackQuery({ text: 'Отклонить накладную?' });
   await ctx.editMessageReplyMarkup({ reply_markup: createRejectConfirmKeyboard(invoiceId) }).catch(() => {});
 }
 
-async function handleRejectCancel(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
+/** The user declined to reject or to send: the message gets its usual buttons back. */
+async function handleKeepInvoice(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
   await ctx.answerCallbackQuery({ text: 'Накладная осталась в работе' });
   const card = workflow.getInvoiceCard(invoiceId);
   if (!card || !['pending', 'confirmed'].includes(card.domain.invoice.status)) return;
   await ctx.editMessageReplyMarkup({
-    reply_markup: createInvoiceKeyboard(
-      invoiceId, card.hasPhoto, privateWebAppUrl(ctx.chat?.id), workflow.canUndo(invoiceId), card.version, ctx.chat?.id)
+    reply_markup: isCardMessage(ctx, card.domain.invoice)
+      ? createInvoiceKeyboard(
+        invoiceId, card.hasPhoto, privateWebAppUrl(ctx.chat?.id), workflow.canUndo(invoiceId), card.version, ctx.chat?.id)
+      : editedKeyboard(ctx, workflow, invoiceId)
   }).catch(() => {});
 }
 
@@ -322,7 +365,7 @@ async function handleReject(
   await ctx.answerCallbackQuery({ text: 'Накладная отклонена' });
 
   const baseText = card ? card.cardText : (ctx.callbackQuery?.message?.text ? escapeHtml(ctx.callbackQuery.message.text) : '');
-  const replyMarkup = createRejectedKeyboard(invoiceId, card?.hasPhoto);
+  const replyMarkup = createRejectedKeyboard({ id: invoiceId }, card?.hasPhoto);
   try {
     await ctx.editMessageText(`${clampTelegramHtml(baseText, 3500)}\n\n${closedStatusText({})}`, {
       parse_mode: 'HTML',
@@ -331,6 +374,18 @@ async function handleReject(
   } catch {
     await ctx.reply(`❌ <b>Накладная #${invoiceId} отклонена.</b>`, { parse_mode: 'HTML', reply_markup: replyMarkup });
   }
+}
+
+async function handleRestore(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
+  const result = workflow.restoreInvoice(invoiceId);
+  if (!result.success) {
+    await ctx.answerCallbackQuery({ text: result.error });
+    return;
+  }
+  await ctx.answerCallbackQuery({ text: 'Накладная снова в работе' });
+  const card = workflow.getInvoiceCard(invoiceId);
+  if (card) await takeOverCard(ctx, workflow, card.domain.invoice);
+  await refreshCardOrReopen(ctx, workflow, invoiceId);
 }
 
 async function handleIikoReview(ctx: Context, bot: Bot, workflow: InvoiceWorkflow, invoiceId: number, token?: string): Promise<void> {
@@ -382,11 +437,11 @@ async function handleUndo(
   if (clickedMsgId && cardMsgId && clickedMsgId !== cardMsgId && res.editableText) {
     try {
       await ctx.editMessageText(
-        withEditableBlock(`↩️ <b>Правка отменена!</b> Накладная #${invoiceId} возвращена к предыдущему состоянию.`,
+        withEditableBlock(`↩️ <b>Правка отменена!</b> Накладная #${invoiceId} возвращена к предыдущему состоянию.\n\n${workflow.getInvoiceSummary(invoiceId)}`,
           res.editableText, 'Текущий состав'),
         {
           parse_mode: 'HTML',
-          reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
+          reply_markup: editedKeyboard(ctx, workflow, invoiceId)
         }
       );
     } catch {}
@@ -484,11 +539,11 @@ async function handleDeleteItem(
 
   try {
     await ctx.editMessageText(
-      withEditableBlock(`🗑 Позиция <b>«${escapeHtml(res.removedItem.name)}»</b> удалена.`,
+      withEditableBlock(`🗑 Позиция <b>«${escapeHtml(res.removedItem.name)}»</b> удалена из накладной #${invoiceId}.\n\n${workflow.getInvoiceSummary(invoiceId)}`,
         res.editableText, 'Текущий состав накладной'),
       {
         parse_mode: 'HTML',
-        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
+        reply_markup: editedKeyboard(ctx, workflow, invoiceId)
       }
     );
   } catch {}
@@ -524,11 +579,11 @@ function finishInvoiceSession(ctx: Context, workflow: InvoiceWorkflow, invoiceId
 
 async function handleFinishEdit(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
   finishInvoiceSession(ctx, workflow, invoiceId);
+  const sendVersion = workflow.sendableVersion(invoiceId);
+  const text = [`✅ <b>Правка накладной #${invoiceId} завершена.</b>`, sendVersion && workflow.getInvoiceSummary(invoiceId)]
+    .filter(Boolean).join('\n\n');
   try {
-    await ctx.editMessageText(
-      `✅ <b>Редактирование завершено.</b> Карточка накладной обновлена выше и готова к созданию в iiko.`,
-      { parse_mode: 'HTML' }
-    );
+    await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: createSendKeyboard(invoiceId, sendVersion) });
   } catch {}
   await ctx.answerCallbackQuery({ text: 'Готово!' });
 }
@@ -1203,10 +1258,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
 
         await safeReact(ctx, '⚡');
         await ctx.reply(
-          editAppliedText(editInvoiceId, res.message, res.editableText, cardUpdated),
+          editAppliedText(editInvoiceId, res.message, res.editableText, cardUpdated, workflow.getInvoiceSummary(editInvoiceId)),
           {
             parse_mode: 'HTML',
-            reply_markup: createEditKeyboard(editInvoiceId, workflow.canUndo(editInvoiceId), privateWebAppUrl(ctx.chat?.id), cardUpdated)
+            reply_markup: editedKeyboard(ctx, workflow, editInvoiceId, cardUpdated)
           }
         );
         return;
@@ -1244,9 +1299,15 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   }>();
 
   const showCatalogEdit = async (ctx: Context, invoiceId: number, result: EditInvoiceResult) => {
-    if (result.success) await updateTelegramInvoiceCard(bot, workflow, invoiceId);
-    await ctx.reply(result.message, {
-      reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
+    if (!result.success) {
+      await ctx.reply(result.message, {
+        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
+      });
+      return;
+    }
+    const cardUpdated = await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+    await ctx.reply(`${escapeHtml(result.message)}\n\n${workflow.getInvoiceSummary(invoiceId)}`, {
+      parse_mode: 'HTML', reply_markup: editedKeyboard(ctx, workflow, invoiceId, cardUpdated)
     });
   };
 
@@ -1292,7 +1353,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     }
 
     const callbackLockKey = `${invoiceId}:${action}`;
-    if (inFlightCallbacks.has(callbackLockKey) || (action === 'confirm' && workflow.isSyncInProgress(invoiceId))) {
+    if (inFlightCallbacks.has(callbackLockKey) || ((action === 'confirm' || action === 'confirm_dup') && workflow.isSyncInProgress(invoiceId))) {
       await ctx.answerCallbackQuery({
         text: '⏳ Запрос уже обрабатывается, пожалуйста, подождите...',
         show_alert: false
@@ -1311,6 +1372,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
           return await handleUndo(ctx, workflow, invoiceId, bot);
         case 'confirm':
           return await handleConfirm(ctx, workflow, invoiceId, extra);
+        case 'confirm_dup':
+          return await handleConfirm(ctx, workflow, invoiceId, extra, true);
         case 'retry_reviewed':
           return await handleIikoReview(ctx, bot, workflow, invoiceId, extra);
         case 'review_found': {
@@ -1325,7 +1388,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         case 'reject':
           return await handleRejectAsk(ctx, invoiceId);
         case 'reject_no':
-          return await handleRejectCancel(ctx, workflow, invoiceId);
+        case 'confirm_no':
+          return await handleKeepInvoice(ctx, workflow, invoiceId);
+        case 'restore':
+          return await handleRestore(ctx, workflow, invoiceId);
         case 'reject_yes':
           return await handleReject(ctx, workflow, invoiceId);
         case 'edit':
@@ -1482,10 +1548,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     const cardUpdated = await updateTelegramInvoiceCard(bot, workflow, invoiceId);
 
     await ctx.reply(
-      editAppliedText(invoiceId, res.message, res.editableText, cardUpdated),
+      editAppliedText(invoiceId, res.message, res.editableText, cardUpdated, workflow.getInvoiceSummary(invoiceId)),
       {
         parse_mode: 'HTML',
-        reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id), cardUpdated)
+        reply_markup: editedKeyboard(ctx, workflow, invoiceId, cardUpdated)
       }
     );
   });

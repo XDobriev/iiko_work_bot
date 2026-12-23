@@ -89,7 +89,7 @@ export async function sendSavedInvoiceCard(
     await reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
       parse_mode: 'HTML',
       reply_markup: invoice.status === 'rejected'
-        ? createRejectedKeyboard(invoiceId, card.hasPhoto)
+        ? createRejectedKeyboard(invoice, card.hasPhoto)
         : createPhotoKeyboard(invoiceId, card.hasPhoto, chatId)
     });
     return;

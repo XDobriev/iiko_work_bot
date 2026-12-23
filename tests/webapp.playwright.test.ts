@@ -1239,6 +1239,54 @@ test('Playwright: a merged invoice lets the user switch between the photos of it
   assert.equal(await page.locator('#photo-sheets').isHidden(), true);
 });
 
+test('Playwright: a possible duplicate asks before sending and a rejected invoice returns to work', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const save = () => repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen',
+      iiko_product_id: 'onion', iiko_product_name: 'Лук' }]
+  }, { userId: 123, chatId: 123 }).invoiceId;
+  const [first, second] = [save(), save()];
+  repo.updateInvoiceStatus(first, 'synced', '0001');
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-duplicate-token';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  const questions: string[] = [];
+  let accept = false;
+  page.on('dialog', dialog => {
+    questions.push(dialog.message());
+    return accept ? dialog.accept() : dialog.dismiss();
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${second}`);
+  await page.locator('#review-all:not([disabled])').click();
+  const question = page.waitForEvent('dialog');
+  await page.locator('#send-iiko:not([disabled])').click();
+  await question;
+  assert.match(questions.at(-1) ?? '', new RegExp(`дубль накладной #${first}`));
+  assert.equal(repo.getInvoice(second)?.invoice.status, 'pending');
+  assert.equal(iiko.drafts.length, 0);
+
+  accept = true;
+  await page.locator('#btn-reject-invoice').click();
+  await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Отклонена');
+  assert.equal(await page.locator('#editor-extra-actions').isHidden(), true);
+  await page.locator('#btn-restore-invoice').click();
+  await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Черновик');
+  assert.equal(repo.getInvoice(second)?.invoice.status, 'pending');
+  assert.equal(await page.locator('#restore-panel').isHidden(), true);
+
+  await page.locator('#review-all:not([disabled])').click();
+  await page.locator('#send-iiko:not([disabled])').click();
+  await page.waitForFunction(() => document.getElementById('status-badge')?.textContent === 'Создана в iiko');
+  assert.equal(iiko.drafts.length, 1);
+});
+
 test('Playwright: notifications are visible in the cabinet, where the editor is hidden', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

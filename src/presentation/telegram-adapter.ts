@@ -1,5 +1,5 @@
 import { InvoiceData, HistoricalComparison } from '../types/index.js';
-import { formatInvoiceMessage } from '../bot/formatter.js';
+import { formatInvoiceMessage, formatInvoiceSummary } from '../bot/formatter.js';
 import type { CatalogProduct } from '../iiko/matcher.js';
 import { formatEditableInvoice } from '../workflow/edit-commands.js';
 
@@ -8,6 +8,8 @@ export interface InvoicePresentationAdapter {
   formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison, options?: { sent?: boolean }): string;
   formatVoiceCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string;
   formatEditable(data: InvoiceData): string;
+  /** The total and the open checks, for messages that offer to send without showing the whole card. */
+  formatSummary(data: InvoiceData, comparison: HistoricalComparison): string;
 }
 
 const DEFAULT_COMPARISON: HistoricalComparison = {
@@ -22,8 +24,15 @@ export class TelegramPresentationAdapter implements InvoicePresentationAdapter {
   constructor(private readonly productsForDisplay?: () => readonly CatalogProduct[]) {}
 
   formatCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison, options?: { sent?: boolean }): string {
-    const products = data.items.some(item => item.iiko_product_id) ? this.productsForDisplay?.() : undefined;
-    return formatInvoiceMessage(invoiceId, data, comparison || DEFAULT_COMPARISON, products, options);
+    return formatInvoiceMessage(invoiceId, data, comparison || DEFAULT_COMPARISON, this.productsFor(data), options);
+  }
+
+  formatSummary(data: InvoiceData, comparison: HistoricalComparison): string {
+    return formatInvoiceSummary(data, comparison, this.productsFor(data));
+  }
+
+  private productsFor(data: InvoiceData): readonly CatalogProduct[] | undefined {
+    return data.items.some(item => item.iiko_product_id) ? this.productsForDisplay?.() : undefined;
   }
 
   formatVoiceCard(invoiceId: number, data: InvoiceData, comparison?: HistoricalComparison): string {
@@ -47,5 +56,9 @@ export class HeadlessPresentationAdapter implements InvoicePresentationAdapter {
 
   formatEditable(data: InvoiceData): string {
     return (data.items || []).map((it, i) => `${i + 1}: ${it.name} ${it.qty} * ${it.price}`).join('\n');
+  }
+
+  formatSummary(data: InvoiceData): string {
+    return `${data.items.length} items`;
   }
 }

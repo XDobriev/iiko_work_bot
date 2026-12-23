@@ -1591,6 +1591,9 @@
           <button type="button" class="btn-back-cabinet" onclick="toggleMergePanel(false)">Отмена</button>
         </div>
       </div>
+      <div class="editor-extra-actions" id="restore-panel" hidden>
+        <button type="button" class="btn-secondary" id="btn-restore-invoice" onclick="restoreCurrentInvoice()">↩️ Вернуть в работу</button>
+      </div>
       <div class="editor-extra-actions" id="post-action-next" hidden>
         <button type="button" class="btn-submit-iiko" id="btn-post-next-work" onclick="openNextWorkInvoice()">Следующая накладная в работе →</button>
       </div>
@@ -3182,7 +3185,7 @@
       renderReadinessChecklist();
     }
 
-    async function sendReviewedInvoice() {
+    async function sendReviewedInvoice(duplicateAccepted = false) {
       if (document.getElementById('send-iiko').disabled || !invoiceId) return;
       const conflict = document.querySelector('.amount-conflict:not([hidden]):not(.rounding)');
       if (conflict) {
@@ -3193,6 +3196,7 @@
       }
       const id = invoiceId;
       let reload = false;
+      let duplicateOf = null;
       isSending = true;
       const container = document.querySelector('.container');
       container.inert = true;
@@ -3201,12 +3205,16 @@
         const response = await apiFetch(`/api/invoice/${id}/confirm`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ version: invoiceVersion, reviewedItems: [...reviewedItems].sort((a, b) => a - b) })
+          body: JSON.stringify({ version: invoiceVersion, reviewedItems: [...reviewedItems].sort((a, b) => a - b),
+            ...(duplicateAccepted ? { duplicateAccepted: true } : {}) })
         });
         const result = await response.json();
+        duplicateOf = result.duplicateOf || null;
         reload = Boolean(result.success || result.alreadySynced || result.requiresReview || result.partial || result.stale || result.queued);
         const duration = result.durationMs == null ? '' : ` · ${(result.durationMs / 1000).toFixed(1).replace('.', ',')} с`;
-        if (result.queued) {
+        if (duplicateOf) {
+          // Asked below, once the editor is unlocked.
+        } else if (result.queued) {
           showToast('Связи с iiko нет. Накладная в очереди, бот отправит её сам.', '🕓');
         } else if (result.success || result.alreadySynced) {
           showToast(result.isMock ? 'Черновик создан в демо-режиме' : `${result.isSplit ? 'Черновики' : 'Черновик'} в iiko ${result.documentNumber || 'создан'}${duration}`, '✅');
@@ -3222,6 +3230,8 @@
       }
       if (reload) await loadInvoiceData(id);
       else renderReview();
+      if (duplicateOf && await askConfirm(`Похоже на дубль накладной #${duplicateOf}: тот же поставщик и похожий состав. Это другая поставка, создать черновик?`)
+        && invoiceId === id) await sendReviewedInvoice(true);
     }
 
     async function saveInvoice() {
@@ -3616,6 +3626,8 @@
       const isEditablePending = !isReadOnly && !householdOnly && !iikoEditing && status === 'pending';
       const extraActions = document.getElementById('editor-extra-actions');
       if (extraActions) extraActions.hidden = !isEditablePending;
+      // The lines of a merged sheet already belong to another invoice.
+      document.getElementById('restore-panel').hidden = status !== 'rejected' || Boolean(mergedInto);
       const reprocessBtn = document.getElementById('photo-reprocess');
       if (reprocessBtn) reprocessBtn.hidden = !(isEditablePending && invoiceHasPhoto && !invoiceMerged);
       if (!isEditablePending) {
@@ -3828,20 +3840,21 @@
 
     async function rejectCurrentInvoice() {
       if (!invoiceId || isLoading || isSaving || isSending || isReadOnly) return;
-      if (!await askConfirm(`Отклонить накладную #${invoiceId}? Вернуть её в работу потом нельзя.`)) return;
+      if (!await askConfirm(`Отклонить накладную #${invoiceId}?`)) return;
       const id = invoiceId;
       isSending = true;
       const container = document.querySelector('.container');
       container.inert = true;
+      let rejected = false;
       try {
         const res = await apiFetch(`/api/invoice/${id}/reject`, { method: 'POST' });
         const json = await res.json().catch(() => ({}));
-        if (res.ok && json.success) {
+        rejected = res.ok && json.success;
+        if (rejected) {
           haptic('warning');
           showToast(`Накладная #${id} отклонена`, '🗑');
           clearDirty();
           await refreshRecentInvoices(true);
-          await loadInvoiceData(id);
         } else {
           showToast(json.message || 'Не удалось отклонить накладную', '⚠️');
         }
@@ -3851,6 +3864,34 @@
         isSending = false;
         container.inert = false;
       }
+      if (rejected) await loadInvoiceData(id);
+    }
+
+    async function restoreCurrentInvoice() {
+      if (!invoiceId || isLoading || isSaving || isSending || statusArgs[0] !== 'rejected') return;
+      const id = invoiceId;
+      isSending = true;
+      const container = document.querySelector('.container');
+      container.inert = true;
+      let restored = false;
+      try {
+        const res = await apiFetch(`/api/invoice/${id}/restore`, { method: 'POST' });
+        const json = await res.json().catch(() => ({}));
+        restored = res.ok && json.success;
+        if (restored) {
+          haptic('success');
+          showToast(`Накладная #${id} снова в работе`, '↩️');
+          await refreshRecentInvoices(true);
+        } else {
+          showToast(json.message || 'Не удалось вернуть накладную', '⚠️');
+        }
+      } catch {
+        showToast('Ошибка сети при возврате накладной', '❌');
+      } finally {
+        isSending = false;
+        container.inert = false;
+      }
+      if (restored) await loadInvoiceData(id);
     }
 
     function getOtherPendingInvoices() {
