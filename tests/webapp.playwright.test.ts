@@ -762,6 +762,7 @@ test('Playwright: moving a mixed invoice to one warehouse warns that it goes as 
     await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#items-list .item-card');
 
+    page.once('dialog', dialog => dialog.accept());
     await page.click('#wh-kitchen');
     await page.waitForSelector('#toast.show', { timeout: 4000 });
     const text = await page.$eval('#toast-text', (el: any) => el.innerText);
@@ -1393,4 +1394,308 @@ test('Playwright: cabinet and editor navigation is large enough for a finger', a
   await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
   await page.locator('#btn-next-work').waitFor({ timeout: 5000 });
   await assertTall('#btn-next-work, #btn-open-cabinet, #invoice-picker');
+});
+
+test('Playwright: a read-only invoice does not offer editing actions that cannot work', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = () => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }).invoiceId;
+  const pending = save();
+  const rejected = save();
+  assert.equal(workflow.rejectInvoice(rejected).success, true);
+  const context = await browser.newContext({ viewport: { width: 390, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  const actions = ['.btn-save-main', '.btn-add-item', '#item-card-0 .btn-del', '#item-card-0 .stepper-btn >> nth=0', '#item-card-0 .btn-toggle-mapping'];
+  const visible = async (id: number) => {
+    await page.goto(`${webAppOrigin}/?invoiceId=${id}`);
+    await page.locator('#item-card-0').waitFor({ timeout: 5000 });
+    return Promise.all(actions.map(selector => page.locator(selector).isVisible()));
+  };
+  assert.deepEqual(await visible(rejected), [false, false, false, false, false]);
+  assert.deepEqual(await visible(pending), [true, true, true, true, true]);
+  // Rejecting in place switches the open editor to read-only as well
+  await page.evaluate(() => (window as any).renderInvoiceStatus('rejected'));
+  assert.equal(await page.locator('.btn-save-main').isVisible(), false);
+});
+
+test('Playwright: the disabled send button is readable and does not look like the enabled one', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  const botToken = 'playwright-disabled-send';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#review-all:not([disabled])').waitFor({ timeout: 5000 });
+  const send = page.locator('#send-iiko');
+  const luminance = (color: string) => color.match(/[\d.]+/g)!.slice(0, 3).map(value => Number(value) / 255)
+    .map(v => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const look = async () => {
+    const style = await send.evaluate(el => {
+      const { color, backgroundColor, backgroundImage, opacity } = getComputedStyle(el);
+      return { color, backgroundColor, backgroundImage, opacity };
+    });
+    assert.equal(style.opacity, '1');
+    const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => b - a);
+    return { contrast: (light + 0.05) / (dark + 0.05), gradient: style.backgroundImage !== 'none' };
+  };
+  assert.equal(await send.isDisabled(), true);
+  const disabled = await look();
+  assert.equal(disabled.gradient, false);
+  assert.ok(disabled.contrast >= 4.5, `contrast is ${disabled.contrast}`);
+  await page.locator('#review-all').click();
+  assert.equal(await send.isEnabled(), true);
+  assert.equal((await look()).gradient, true);
+});
+
+test('Playwright: zooming the photo keeps the line in the middle of the window', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }, { photoFileId: 'photo' });
+  const context = await browser.newContext({ viewport: { width: 360, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  const zoom = (percent: number) => page.evaluate(value => (window as any).zoomPhoto(value), percent);
+  const center = () => page.locator('#photo-viewport').evaluate(el => [
+    (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth, (el.scrollTop + el.clientHeight / 2) / el.scrollHeight]);
+  await zoom(200);
+  assert.equal(await page.locator('#photo-viewport').evaluate(el => el.scrollLeft), 0, 'the left edge stays in view');
+  await page.locator('#photo-viewport').evaluate(el => el.scrollTo(250, 60));
+  const [x, y] = await center();
+  await zoom(300);
+  const [zoomedX, zoomedY] = await center();
+  assert.ok(Math.abs(zoomedX - x) < 0.01 && Math.abs(zoomedY - y) < 0.01, `${[x, y]} moved to ${[zoomedX, zoomedY]}`);
+});
+
+test('Playwright: a failed photo load can be retried, a missing photo is explained', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }, { photoFileId: 'photo' });
+  const context = await browser.newContext({ viewport: { width: 360, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  });
+  let status: number | null = 500;
+  await page.route('**/api/invoice/*/photo', route => status === null ? route.fallback() : route.fulfill({ status, body: '{}' }));
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const retry = page.locator('#photo-retry button');
+  await retry.waitFor({ timeout: 5000 });
+  assert.match(await page.locator('#photo-status').innerText(), /не удалось загрузить/);
+  status = null;
+  await retry.click();
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  assert.equal(await retry.isVisible(), false);
+  assert.equal(await page.locator('#photo-status').isVisible(), false);
+  status = 404;
+  await page.reload();
+  await page.locator('#photo-status').getByText('не сохранилось').waitFor({ timeout: 5000 });
+  assert.equal(await retry.isVisible(), false);
+});
+
+test('Playwright: photo controls fit one row on the narrowest phone and suit a finger', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }, { photoFileId: 'photo' });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  const boxes = await page.locator('#photo-toolbar button').evaluateAll(els => els.map(el => {
+    const { top, width, height } = el.getBoundingClientRect();
+    return { id: el.id, top, width, height };
+  }));
+  assert.ok(boxes.every(box => box.height >= 43.5 && box.width >= 43.5), JSON.stringify(boxes));
+  const view = boxes.filter(box => box.id !== 'photo-reprocess');
+  assert.equal(view.length, 5);
+  assert.ok(view.every(box => Math.abs(box.top - view[0].top) < 1), JSON.stringify(boxes));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+});
+
+test('Playwright: jumping to a problem line stops below the pinned photo', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 850,
+    items: ['Лук', 'Соль', 'Мука', 'Рис', 'Чай'].map(name => ({ name, qty: 2, price: 50, sum: 170, unit: 'кг' })) }, { photoFileId: 'photo' });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  const settled = () => page.waitForFunction(() => {
+    const top = document.querySelector('#item-card-2')!.getBoundingClientRect().top;
+    const photo = document.querySelector('#photo-review')!.getBoundingClientRect().bottom;
+    return top >= photo && top < photo + 40;
+  }, undefined, { timeout: 5000 });
+
+  await page.locator('.readiness-chip', { hasText: '№3' }).click();
+  await settled();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.locator('#review-links button', { hasText: '№3' }).click();
+  await settled();
+
+  await page.setViewportSize({ width: 1000, height: 780 });
+  await page.waitForFunction(() => document.documentElement.style.scrollPaddingTop === '12px');
+});
+
+test('Playwright: buttons that lead to a problem are easy to hit and do not overlap', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = () => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 850,
+    items: ['Лук', 'Соль', 'Мука', 'Рис', 'Чай'].map(name => ({ name, qty: 2, price: 50, sum: 170, unit: 'кг' })) }).invoiceId;
+  save();
+  const invoiceId = save();
+  const context = await browser.newContext({ viewport: { width: 320, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('.readiness-chip').first().waitFor({ timeout: 5000 });
+  for (const selector of ['.readiness-chip', '#review-links button', '#item-card-0 .amount-conflict button', '#duplicate-warning button']) {
+    const misses = await page.locator(selector).evaluateAll(buttons => buttons.flatMap(button => {
+      button.scrollIntoView({ block: 'center' });
+      const { left, top, width, height } = button.getBoundingClientRect();
+      const x = left + width / 2;
+      const y = top + height / 2;
+      return [-21, 0, 21].filter(dy => document.elementFromPoint(x, y + dy) !== button)
+        .map(dy => `${button.textContent} ${dy}`);
+    }));
+    assert.ok(await page.locator(selector).count() > 0, selector);
+    assert.deepEqual(misses, [], selector);
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+});
+
+test('Playwright: look-alike iiko suggestions are far enough apart to pick the right one', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({
+    products: ['M синие', 'S синие', 'L чёрные'].map((size, index) => ({ id: `glove-${index}`, name: `Перчатки нитриловые ${size}`, unit: 'шт' }))
+  }) });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'household', total_written: 100,
+    items: [{ name: 'Перчатки нитриловые', qty: 1, price: 100, sum: 100, unit: 'шт' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('.chip-suggestion-btn').first().waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('.chip-suggestion-btn').count(), 3);
+  const misses = await page.locator('.chip-suggestion-btn').evaluateAll(buttons => buttons.flatMap(button => {
+    button.scrollIntoView({ block: 'center' });
+    const { left, top, width, height } = button.getBoundingClientRect();
+    return [-21, 0, 21].filter(dy => document.elementFromPoint(left + width / 2, top + height / 2 + dy) !== button)
+      .map(dy => `${button.textContent!.trim()} ${dy}`);
+  }));
+  assert.deepEqual(misses, []);
+
+  // A tap just under the visible edge still picks that very suggestion
+  const chip = page.locator('.chip-suggestion-btn', { hasText: 'S синие' });
+  const box = (await chip.boundingBox())!;
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height + 2);
+  await page.locator('#iiko-matcher-box-0', { hasText: 'Перчатки нитриловые S синие' }).waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('.chip-suggestion-btn').count(), 0);
+});
+
+test('Playwright: a stray tap on the warehouse switch keeps the split and the review marks', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const item = (name: string, warehouse: 'kitchen' | 'household') => ({ name, qty: 1, price: 100, sum: 100, unit: 'кг', warehouse });
+  const save = (items: ReturnType<typeof item>[]) => repo.saveInvoice({
+    date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 200, items }).invoiceId;
+  const mixed = save([item('Лук', 'kitchen'), item('Губки', 'household')]);
+  const kitchenOnly = save([item('Лук', 'kitchen'), item('Соль', 'kitchen')]);
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  const questions: string[] = [];
+  let answer = false;
+  page.on('dialog', async dialog => {
+    questions.push(dialog.message());
+    await (answer ? dialog.accept() : dialog.dismiss());
+  });
+  const badges = async () => (await page.locator('.item-wh-badge').allInnerTexts()).map(text => text.trim());
+  const dirty = () => page.evaluate('isDirty');
+
+  await page.goto(`${webAppOrigin}/?invoiceId=${mixed}`);
+  await page.locator('#item-card-1').waitFor({ timeout: 5000 });
+  const split = await badges();
+  await page.locator('#wh-kitchen').click();
+  await page.waitForTimeout(100);
+  assert.equal(questions.length, 1);
+  assert.match(questions[0], /1 из 2 на складе «Хоз»/);
+  assert.deepEqual(await badges(), split, 'a refused question changes nothing');
+  assert.equal(await dirty(), false);
+
+  answer = true;
+  await page.locator('#wh-household').click();
+  await page.locator('#item-wh-btn-0.household').waitFor({ timeout: 5000 });
+  assert.equal(questions.length, 2);
+  assert.equal(await dirty(), true);
+
+  await page.goto('about:blank');
+  questions.length = 0;
+  await page.goto(`${webAppOrigin}/?invoiceId=${kitchenOnly}`);
+  await page.locator('#item-card-1').waitFor({ timeout: 5000 });
+  await page.locator('#wh-kitchen').click();
+  assert.equal(await dirty(), false, 'the warehouse is already selected');
+  await page.locator('#wh-household').click();
+  await page.locator('#item-wh-btn-0.household').waitFor({ timeout: 5000 });
+  assert.deepEqual(questions, [], 'one warehouse for all lines needs no question');
+});
+
+test('Playwright: warehouse switch, add line and reject buttons suit a finger', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor({ timeout: 5000 });
+  for (const selector of ['#wh-kitchen', '#wh-household', '.btn-add-item', '#btn-reject-invoice']) {
+    const box = await page.locator(selector).boundingBox();
+    assert.ok(box && box.height >= 43.5, `${selector} ${box?.height}`);
+  }
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });

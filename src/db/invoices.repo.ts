@@ -815,7 +815,8 @@ export class InvoicesRepository {
         (SELECT COUNT(*) FROM invoice_items ii
           WHERE ii.invoice_id = i.id
             AND (ii.iiko_product_id IS NULL OR ii.iiko_product_id = '' OR ii.iiko_product_id LIKE 'known-%' OR ii.iiko_product_id LIKE 'map-%')
-        ) as unmatchedCount
+        ) as unmatchedCount,
+        i.raw_json as rawJson
       FROM invoices i
       ORDER BY i.id DESC
       LIMIT ?
@@ -833,14 +834,35 @@ export class InvoicesRepository {
       createdAt: string;
       itemsCount: number;
       unmatchedCount: number;
+      rawJson: string;
     }>;
-    return rows.map(({ document, kitchenDocument, mergedInto, hasPhoto, ...row }) => ({
+    return rows.map(({ document, kitchenDocument, mergedInto, hasPhoto, rawJson, ...row }) => ({
       ...row,
+      unmatchedCount: row.unmatchedCount && row.status !== 'synced' && row.status !== 'rejected'
+        ? Math.max(0, row.unmatchedCount - this.countLearnedMatches(rawJson)) : row.unmatchedCount,
       ...(mergedInto ? { mergedInto } : {}),
       hasPhoto: Boolean(hasPhoto),
       ...(row.status === 'synced' && document ? { document } : {}),
       ...(row.status !== 'synced' && kitchenDocument ? { iikoKitchenDocument: kitchenDocument } : {})
     }));
+  }
+
+  /**
+   * Lines saved without a product that a mapping learned later already resolves: the editor and
+   * the sync match them by themselves. A doubtful name still has to be chosen by the user.
+   */
+  private countLearnedMatches(rawJson: string): number {
+    let items: InvoiceItem[];
+    try {
+      items = (JSON.parse(rawJson) as InvoiceData).items ?? [];
+    } catch {
+      return 0;
+    }
+    return items.filter(item => {
+      if (item.iiko_product_id && !isLocalStandInId(item.iiko_product_id)) return false;
+      if (item.iiko_product_name || item.ocr_uncertain_fields?.includes('name')) return false;
+      return Boolean(this.findProductMapping(item.name)?.iikoProductId);
+    }).length;
   }
 
   updateLocalPhotoPath(id: number, photoPath: string): boolean {

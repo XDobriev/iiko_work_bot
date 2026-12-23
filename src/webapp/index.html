@@ -73,7 +73,8 @@
     }
 
     .photo-viewport {
-      max-height: 34dvh;
+      /* 22px less for the finger-sized controls: the sticky panel must not cover the items */
+      max-height: calc(34dvh - 22px);
       overflow: auto;
       overscroll-behavior: contain;
       background: #0c0c0e;
@@ -106,6 +107,7 @@
     .photo-toolbar button[aria-pressed="true"] { border-color: var(--text-color); font-weight: 600; }
 
     .photo-toolbar button, .reference-status button {
+      min-height: 44px;
       padding: 5px 10px;
       border: 1px solid var(--border-color);
       border-radius: 6px;
@@ -117,6 +119,13 @@
     }
 
     .photo-toolbar button:disabled { opacity: 0.45; }
+
+    /* One row of view controls on any phone, recognition wraps below when it does not fit */
+    #photo-toolbar { gap: 4px; padding: 4px 8px; }
+    #photo-toolbar button { flex: 1 1 44px; min-width: 44px; padding: 5px 4px; }
+    #photo-toolbar #photo-zoom-fit { min-width: max-content; font-size: 12px; }
+    #photo-toolbar #photo-reprocess { flex-basis: auto; min-width: max-content; }
+    #photo-reprocess[hidden] { display: none; }
 
     .reference-status, #photo-status {
       color: var(--hint-color);
@@ -281,6 +290,7 @@
 
     .wh-option {
       flex: 1;
+      min-height: 44px;
       padding: 7px 10px;
       border-radius: 6px;
       font-size: 12px;
@@ -695,6 +705,7 @@
     /* Add Item Button */
     .btn-add-item {
       width: 100%;
+      min-height: 44px;
       background: #17171a;
       border: 1px dashed rgba(212, 163, 115, 0.35);
       color: var(--btn-color);
@@ -841,7 +852,17 @@
     #iiko-apply-panel { max-width: none; }
     #iiko-cancel { width: 100%; margin-top: 10px; }
     .bottom-bar.iiko-editing { display: none; }
-    .btn-submit-iiko:disabled { opacity: 0.55; cursor: default; }
+    /* Nothing can be changed in a sent or rejected invoice: do not offer actions that cannot work */
+    .container.read-only :is(.bottom-bar, .btn-add-item, .btn-del, .stepper-btn, .btn-toggle-mapping) { display: none; }
+    .container.read-only .item-card-header { justify-content: flex-start; margin-top: 0; row-gap: 8px; }
+    .btn-submit-iiko:disabled {
+      background: #2a251f; /* plainly off, yet the label stays readable */
+      color: #c9a98a;
+      box-shadow: none;
+      opacity: 1;
+      transform: none;
+      cursor: default;
+    }
     .item-reviewed:not([hidden]) {
       display: flex;
       align-items: center;
@@ -1340,6 +1361,21 @@
       cursor: pointer;
     }
 
+    /* Buttons that lead to a problem or fix it: 36px on screen, 44px for a finger, rows 8px apart so areas never overlap */
+    :is(.readiness-chip, #review-links button, .amount-conflict button, .duplicate-banner button, .chip-suggestion-btn) {
+      position: relative;
+      min-height: 36px;
+    }
+
+    :is(.readiness-chip, #review-links button, .amount-conflict button, .duplicate-banner button, .chip-suggestion-btn)::after {
+      content: '';
+      position: absolute;
+      inset: -5px -4px;
+    }
+
+    .readiness-items, #review-links, .suggestion-chips-row { gap: 8px; }
+    .chip-suggestion-btn { text-align: left; }
+
     .inline-save-btn {
       width: 100%;
       margin-bottom: 8px;
@@ -1375,7 +1411,7 @@
 
     .btn-danger-outline {
       flex: 1 1 140px;
-      min-height: 40px;
+      min-height: 44px;
       padding: 8px 12px;
       border: 1px solid rgba(248, 113, 113, 0.45);
       border-radius: 10px;
@@ -1439,23 +1475,26 @@
     </div>
   </section>
 
-  <div class="container" id="editor-view">
+  <div class="container read-only" id="editor-view">
     <details class="photo-review" id="photo-review" open hidden>
       <summary>Фото накладной</summary>
       <div class="photo-toolbar" id="photo-sheets" role="group" aria-label="Листы накладной" hidden></div>
       <p id="photo-status" role="status"></p>
+      <div class="photo-toolbar" id="photo-retry" style="justify-content: flex-start;" hidden>
+        <button type="button" class="btn-secondary" onclick="loadInvoicePhoto(photoSheet, true)">Повторить</button>
+      </div>
       <div class="photo-viewport" id="photo-viewport" hidden tabindex="0" role="region" aria-label="Область просмотра фото">
         <div class="photo-stage" id="photo-stage">
           <img id="invoice-photo" alt="Оригинал накладной" hidden>
         </div>
       </div>
       <div class="photo-toolbar" id="photo-toolbar" hidden>
-        <button type="button" id="photo-reprocess" aria-label="Распознать фото заново" onclick="reprocessInvoicePhoto()" hidden>🔄 Перераспознать</button>
         <button type="button" id="photo-rotate-left" aria-label="Повернуть влево" title="Повернуть влево на 90°" onclick="rotatePhoto(-90)">⟲</button>
         <button type="button" id="photo-rotate-right" aria-label="Повернуть вправо" title="Повернуть вправо на 90°" onclick="rotatePhoto(90)">⟳</button>
         <button type="button" id="photo-zoom-out" aria-label="Уменьшить фото" onclick="zoomPhoto(photoZoom - 25)">−</button>
-        <button type="button" aria-label="Фото по ширине" onclick="zoomPhoto(100)">По ширине</button>
+        <button type="button" id="photo-zoom-fit" aria-label="Фото по ширине" onclick="zoomPhoto(100)">По ширине</button>
         <button type="button" id="photo-zoom-in" aria-label="Увеличить фото" onclick="zoomPhoto(photoZoom + 25)">+</button>
+        <button type="button" id="photo-reprocess" aria-label="Распознать фото заново" onclick="reprocessInvoicePhoto()" hidden>🔄 Перераспознать</button>
       </div>
     </details>
     <main class="editor-fields">
@@ -1536,7 +1575,6 @@
     <!-- Items List -->
     <div class="section-title">
       <span>Распознанные позиции (<span id="items-count">0</span>)</span>
-      <span style="font-size: 12px; font-weight: normal; color: var(--hint-color)">Кол-во | Ед | Цена | Сумма</span>
     </div>
     <p class="reference-status" id="catalog-status" role="status" hidden></p>
     <div class="reference-status" id="retry-references" hidden>
@@ -2643,18 +2681,31 @@
       renderItems();
     }
 
-    function setWarehouse(wh) {
-      if (householdOnly) return;
+    let warehouseQuestionOpen = false;
+
+    async function setWarehouse(wh) {
+      if (householdOnly || warehouseQuestionOpen) return;
       haptic('selection');
-      markDirty();
       syncItemsFromDom();
+      const total = invoiceData.items.length;
       const moved = invoiceData.items.filter(item => (item.warehouse || 'kitchen') !== wh).length;
-      const wasMixed = new Set(invoiceData.items.map(item => item.warehouse || 'kitchen')).size > 1;
+      if (!moved && invoiceData.warehouse === wh) return;
+      const wasMixed = moved > 0 && moved < total;
+      if (wasMixed) {
+        // The split between warehouses was made line by line and cannot be restored afterwards
+        const [to, from] = wh === 'household' ? ['Хоз', 'Кухня'] : ['Кухня', 'Хоз'];
+        const id = invoiceId;
+        warehouseQuestionOpen = true;
+        const agreed = await askConfirm(`Перенести все позиции на склад «${to}»? Сейчас ${moved} из ${total} на складе «${from}». В iiko уйдёт один черновик вместо двух.`);
+        warehouseQuestionOpen = false;
+        if (!agreed || id !== invoiceId || isReadOnly) return;
+      }
+      markDirty();
       invoiceData.warehouse = wh;
       invoiceData.items.forEach(item => { item.warehouse = wh; });
       renderWarehouse();
       renderItems();
-      if (wasMixed && moved > 0) {
+      if (wasMixed) {
         const label = wh === 'household' ? 'Хоз склад' : 'Кухня';
         showToast(`${moved} позиц. перенесено на «${label}». Накладная уйдёт в iiko одним документом.`, 'ℹ️');
       }
@@ -3002,7 +3053,7 @@
           const link = document.createElement('button');
           link.type = 'button';
           link.textContent = `№${index + 1} · ${reason}`;
-          link.onclick = () => document.getElementById(`item-card-${index}`).scrollIntoView({ block: 'center' });
+          link.onclick = () => document.getElementById(`item-card-${index}`).scrollIntoView({ block: 'start' });
           issues.append(link);
         });
         if (issues.childElementCount) issues.prepend('Проверить');
@@ -3135,7 +3186,7 @@
         btn.textContent = p.label;
         btn.onclick = () => {
           const el = document.querySelector(p.target);
-          el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          el?.scrollIntoView({ block: el instanceof HTMLInputElement ? 'center' : 'start', behavior: 'smooth' });
           if (el instanceof HTMLInputElement) el.focus();
         };
         row.append(btn);
@@ -3589,6 +3640,7 @@
         needs_review: 'Проверьте в iikoWeb', unavailable: 'Недоступна'
       };
       isReadOnly = !iikoEditing && (Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly));
+      document.getElementById('editor-view').classList.toggle('read-only', isReadOnly);
       document.getElementById('status-badge').innerText = labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
       const documentStatus = document.getElementById('iiko-document-status');
       documentStatus.textContent = householdOnly ? `Кухня: ${iikoKitchenDocument}. Здесь показаны только неотправленные позиции хозсклада.`
@@ -3964,8 +4016,15 @@
     }
 
     function zoomPhoto(percent) {
+      // Keep the line in the middle of the window in place; at the left edge stay there, names start at it
+      const viewport = document.getElementById('photo-viewport');
+      const atLeftEdge = viewport.scrollLeft < 1;
+      const centerX = (viewport.scrollLeft + viewport.clientWidth / 2) / (viewport.scrollWidth || 1);
+      const centerY = (viewport.scrollTop + viewport.clientHeight / 2) / (viewport.scrollHeight || 1);
       photoZoom = Math.min(300, Math.max(100, percent));
       applyPhotoTransform();
+      viewport.scrollLeft = atLeftEdge ? 0 : centerX * viewport.scrollWidth - viewport.clientWidth / 2;
+      viewport.scrollTop = centerY * viewport.scrollHeight - viewport.clientHeight / 2;
       document.getElementById('photo-zoom-out').disabled = photoZoom === 100;
       document.getElementById('photo-zoom-in').disabled = photoZoom === 300;
     }
@@ -3976,6 +4035,16 @@
     document.getElementById('photo-review')?.addEventListener('toggle', () => {
       if (document.getElementById('photo-review')?.open && photoRotation) applyPhotoTransform();
     });
+
+    // On a phone the photo sticks to the top: every jump to a field must stop below it
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(([entry]) => {
+        const panel = entry.target;
+        const covers = panel.offsetHeight > 0 && !matchMedia('(min-width: 850px)').matches;
+        document.documentElement.style.scrollPaddingTop = covers
+          ? `${panel.offsetHeight + (parseFloat(getComputedStyle(panel).top) || 0) + 10}px` : '12px';
+      }).observe(document.getElementById('photo-review'));
+    }
 
     function renderPhotoSheets(sheets) {
       const box = document.getElementById('photo-sheets');
@@ -4010,7 +4079,8 @@
       const image = document.getElementById('invoice-photo');
       panel.hidden = !hasPhoto;
       panel.closest('.container').classList.toggle('with-photo', hasPhoto);
-      viewport.hidden = toolbar.hidden = image.hidden = true;
+      const retry = document.getElementById('photo-retry');
+      viewport.hidden = toolbar.hidden = image.hidden = retry.hidden = true;
       image.removeAttribute('src');
       if (!hasPhoto) return;
 
@@ -4018,6 +4088,10 @@
       status.textContent = 'Загружаем фото…';
       try {
         const response = await apiFetch(`/api/invoice/${id}/photo`, { signal: request.signal });
+        if (response.status === 404) {
+          if (!request.signal.aborted) status.textContent = 'Фото этой накладной не сохранилось. Его можно открыть в карточке Telegram.';
+          return;
+        }
         if (!response.ok) throw new Error('Фото недоступно');
         const photo = await response.blob();
         if (request.signal.aborted) return;
@@ -4030,7 +4104,9 @@
         zoomPhoto(100);
         viewport.scrollTo(0, 0);
       } catch {
-        if (!request.signal.aborted) status.textContent = 'Фото не удалось загрузить. Его можно открыть в карточке Telegram.';
+        if (request.signal.aborted) return;
+        status.textContent = 'Фото не удалось загрузить. Повторите или откройте его в карточке Telegram.';
+        retry.hidden = false;
       }
     }
 
