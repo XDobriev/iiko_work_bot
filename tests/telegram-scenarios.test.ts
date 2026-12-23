@@ -174,7 +174,7 @@ test('Telegram lets staff reopen a saved invoice after delivery fails', async t 
   assert.match(replies[2]?.text || '', /Проверьте черновик.*0009/s);
   const reviewButtons = replies[2].reply_markup?.inline_keyboard.flat();
   assert.deepEqual(reviewButtons?.map(button => button.callback_data),
-    [`retry_reviewed:${invoiceId}:${reviewToken}`, `review_found:${invoiceId}:${reviewToken}`]);
+    ['retry_reviewed', 'review_found', 'find_draft'].map(action => `${action}:${invoiceId}:${reviewToken}`));
   await bot.handleUpdate({
     update_id: 4,
     callback_query: {

@@ -2,6 +2,7 @@ import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
 import { downloadTelegramFile, showMiniAppIikoResult, showMiniAppInvoiceRejected, showSendQueueEvent, showSentUpdate } from './bot/invoice-card.js';
+import { showDraftSearch } from './bot/card-delivery.js';
 import { EveningReminder } from './bot/evening-reminder.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
@@ -187,6 +188,7 @@ async function main() {
         console.error('⚠️ Не удалось восстановить очередь накладных из SQLite:', err);
       });
       workflow.sendQueue.start(event => showSendQueueEvent(bot, workflow, event));
+      workflow.draftSearch.start(event => showDraftSearch(bot, workflow, event));
       try {
         await bot.api.setMyCommands([
           { command: 'work', description: 'Накладные в работе' },
@@ -234,6 +236,7 @@ async function main() {
     dailyBackup?.stop();
     eveningReminder?.stop();
     workflow.sendQueue.stop();
+    workflow.draftSearch.stop();
     if (webappInstance) {
       await webappInstance.stop().catch(() => {});
     }

@@ -42,7 +42,8 @@ import {
   presentSyncOutcome,
   refreshCardOrReopen,
   safeReact,
-  sendSavedInvoiceCard
+  sendSavedInvoiceCard,
+  showDraftSearch
 } from './card-delivery.js';
 
 export interface EditSession {
@@ -398,6 +399,39 @@ async function handleIikoReview(ctx: Context, bot: Bot, workflow: InvoiceWorkflo
     ? 'Можно повторить отправку хозсклада из карточки.'
     : 'Повтор разрешён. Нажмите «Создать в iiko», чтобы отправить накладную.' });
   await refreshCardOrReopen(ctx, workflow, invoiceId, bot);
+}
+
+const OUTDATED_CHECK = 'Эта проверка устарела. Откройте актуальную карточку.';
+
+async function handleFindDraft(ctx: Context, bot: Bot, workflow: InvoiceWorkflow, invoiceId: number, token?: string): Promise<void> {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (!token || invoice?.status !== 'needs_review' || token !== invoice.iiko_attempt_token) {
+    await ctx.answerCallbackQuery({ text: OUTDATED_CHECK });
+    return;
+  }
+  await ctx.answerCallbackQuery({ text: 'Ищу черновик в iiko...' });
+  await takeOverCard(ctx, workflow, invoice);
+  const search = await workflow.draftSearch.run(invoiceId);
+  if (search) await showDraftSearch(bot, workflow, { invoiceId, search, notify: false });
+}
+
+async function handleLinkDraft(
+  ctx: Context, bot: Bot, workflow: InvoiceWorkflow, invoiceId: number, token?: string, number?: string
+): Promise<void> {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (!token || !number || invoice?.status !== 'needs_review' || token !== invoice.iiko_attempt_token) {
+    await ctx.answerCallbackQuery({ text: OUTDATED_CHECK });
+    return;
+  }
+  await ctx.answerCallbackQuery({ text: 'Сверяю черновик с iiko...' });
+  if (await workflow.linkFoundDraft(invoiceId, token, number)) {
+    await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard() }).catch(() => {});
+    await openSavedInvoice(ctx, workflow, String(invoiceId));
+    return;
+  }
+  // The draft is not the same any more: the card shows what iiko answers now.
+  const search = workflow.draftSearch.last(invoiceId, token);
+  if (search) await showDraftSearch(bot, workflow, { invoiceId, search, notify: false });
 }
 
 async function requestIikoDocumentNumber(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, token: string) {
@@ -1376,6 +1410,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
           return await handleConfirm(ctx, workflow, invoiceId, extra, true);
         case 'retry_reviewed':
           return await handleIikoReview(ctx, bot, workflow, invoiceId, extra);
+        case 'find_draft':
+          return await handleFindDraft(ctx, bot, workflow, invoiceId, extra);
+        case 'link_draft':
+          return await handleLinkDraft(ctx, bot, workflow, invoiceId, extra, version);
         case 'review_found': {
           const prompt = await requestIikoDocumentNumber(ctx, workflow, invoiceId, extra || '');
           if (prompt && ctx.chat) {

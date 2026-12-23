@@ -82,6 +82,8 @@ export interface IikoTransport {
   createDraft(draft: IikoDraft): Promise<IikoDraftResult>;
   /** Id of a draft the bot created earlier, looked up by its number around the given date (YYYY-MM-DD). */
   findDraftId?(number: string, date: string): Promise<string | undefined>;
+  /** Documents the bot created around the given date (YYYY-MM-DD), without deleted ones. */
+  listBotDocuments?(date: string): Promise<Array<{ id: string; number: string }>>;
   getDocument?(id: string): Promise<IikoDocument>;
   /** What createDraft or updateDraft would write, without writing anything. */
   previewDraft?(draft: IikoDraft): Promise<IikoDraftPreview>;
@@ -140,7 +142,7 @@ export class InMemoryIikoTransport implements IikoTransport {
     const documentNumber = `${prefix}-${String(index + 1).padStart(4, '0')}`;
     const documentId = `${prefix.toLowerCase()}-guid-${index + 1}`;
     this.documents.set(documentId, {
-      id: documentId, number: documentNumber, status: 'DRAFT', editable: true, ...this.content(draft)
+      id: documentId, number: documentNumber, status: 'DRAFT', editable: true, ...this.contentOf(draft)
     });
     return {
       success: true,
@@ -157,6 +159,10 @@ export class InMemoryIikoTransport implements IikoTransport {
     return [...this.documents.values()].find(d => d.number === number)?.id;
   }
 
+  async listBotDocuments(): Promise<Array<{ id: string; number: string }>> {
+    return [...this.documents.values()].filter(d => d.status !== 'DELETED').map(({ id, number }) => ({ id, number }));
+  }
+
   async getDocument(id: string): Promise<IikoDocument> {
     const document = this.documents.get(id);
     if (!document) throw new Error('Документ не найден');
@@ -164,7 +170,7 @@ export class InMemoryIikoTransport implements IikoTransport {
   }
 
   async previewDraft(draft: IikoDraft): Promise<IikoDraftPreview> {
-    return { success: true, content: this.content(draft) };
+    return { success: true, content: this.contentOf(draft) };
   }
 
   async updateDraft(id: string, draft: IikoDraft): Promise<IikoDraftResult> {
@@ -172,11 +178,12 @@ export class InMemoryIikoTransport implements IikoTransport {
     if (failure) return { success: false, ...(typeof failure === 'string' ? { message: failure } : failure) };
     const document = this.documents.get(id);
     if (!document || document.status !== 'DRAFT') return { success: false, message: 'Документ проведён или удалён' };
-    this.documents.set(id, { ...document, ...this.content(draft) });
+    this.documents.set(id, { ...document, ...this.contentOf(draft) });
     return { success: true, documentId: id, documentNumber: document.number };
   }
 
-  private content({ data, lines }: IikoDraft): IikoDocumentContent {
+  /** What a document created from this draft holds. */
+  contentOf({ data, lines }: IikoDraft): IikoDocumentContent {
     const warehouse = data.warehouse || 'kitchen';
     return {
       date: normalizeInvoiceDate(data.date) || '',

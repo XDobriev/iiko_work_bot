@@ -1,6 +1,7 @@
 import { Bot, Context, InlineKeyboard } from 'grammy';
 import type { InvoiceCard, InvoiceWorkflow } from '../workflow/invoice-workflow.js';
 import type { SyncInvoiceResult } from '../iiko/invoice-sync.js';
+import type { DraftSearchEvent } from '../workflow/draft-search.js';
 import { clampTelegramHtml, escapeHtml } from './formatter.js';
 import {
   closedStatusText,
@@ -14,6 +15,7 @@ import {
   privateWebAppUrl,
   queuedCardText,
   renderSyncOutcome,
+  showMiniAppIikoResult,
   updateTelegramInvoiceCard
 } from './invoice-card.js';
 
@@ -99,6 +101,7 @@ export async function sendSavedInvoiceCard(
   const kitchen = invoice.iiko_kitchen_document || undefined;
   const document = invoice.iiko_document_id || undefined;
   const queued = workflow.sendQueue.has(invoiceId);
+  const search = workflow.draftSearch.last(invoiceId, invoice.iiko_attempt_token);
   const review = needsReview || kitchen
     ? renderSyncOutcome(card.cardText, {
       success: false,
@@ -106,14 +109,14 @@ export async function sendSavedInvoiceCard(
       partial: Boolean(kitchen),
       documentNumber: document,
       documentNumbers: kitchen ? { kitchen, household: document } : undefined
-    })
+    }, search)
     : undefined;
   const message = await reply(queued ? queuedCardText(card.cardText, kitchen) : review?.cardText || card.cardText, {
     parse_mode: 'HTML',
     reply_markup: queued
       ? createQueuedKeyboard(invoiceId, card.hasPhoto, chatId)
       : needsReview
-        ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto) : undefined)
+        ? (invoice.iiko_attempt_token ? createIikoReviewKeyboard(invoiceId, invoice.iiko_attempt_token, card.hasPhoto, search) : undefined)
         : kitchen
           ? createIikoResumeKeyboard(invoiceId, card.version, card.hasPhoto, chatId)
           : createInvoiceKeyboard(invoiceId, card.hasPhoto, privateWebAppUrl(chatId), workflow.canUndo(invoiceId),
@@ -138,6 +141,28 @@ export async function refreshCardOrReopen(
   if (!await updateTelegramInvoiceCard(bot, workflow, invoiceId)) {
     await openSavedInvoice(ctx, workflow, String(invoiceId));
   }
+}
+
+/** Показывает, что нашёл поиск потерянного черновика: обновляет карточку и, если ответ пришёл поздно, пишет в чат. */
+export async function showDraftSearch(
+  bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, { invoiceId, search, notify }: DraftSearchEvent
+): Promise<void> {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (invoice?.status !== 'needs_review' || invoice.iiko_attempt_token !== search.token || !invoice.telegram_chat_id) return;
+  const kitchen = invoice.iiko_kitchen_document || undefined;
+  const document = invoice.iiko_document_id || undefined;
+  await showMiniAppIikoResult(bot, workflow, invoiceId, {
+    success: false, requiresReview: true, reviewToken: search.token, partial: Boolean(kitchen), documentNumber: document,
+    documentNumbers: kitchen ? { kitchen, household: document } : undefined
+  });
+  if (!notify) return;
+  const messageId = workflow.getInvoiceCard(invoiceId)?.domain.invoice.card_message_id;
+  await bot.api.sendMessage(invoice.telegram_chat_id, search.outcome.status === 'found'
+    ? `🔎 <b>Накладная #${invoiceId}: в iiko нашёлся черновик №<code>${escapeHtml(search.outcome.document.number)}</code>.</b>\nПодтвердите его кнопкой на карточке.`
+    : `🔎 <b>Накладная #${invoiceId}: в iiko есть похожие документы.</b>\nЧто делать дальше, написано на карточке.`, {
+    parse_mode: 'HTML',
+    ...(messageId ? { reply_parameters: { message_id: messageId, allow_sending_without_reply: true } } : {})
+  });
 }
 
 /** Показывает итог отправки в iiko в карточке; если её нельзя изменить — отдельным сообщением. */
