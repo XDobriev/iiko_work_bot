@@ -204,7 +204,14 @@ export function getDatabase(customPath?: string): DatabaseSync {
       warehouse TEXT NOT NULL,
       document_id TEXT NOT NULL,
       number TEXT NOT NULL,
+      settled INTEGER NOT NULL DEFAULT 0, -- posted or deleted in iiko, reminders skip it
       PRIMARY KEY (invoice_id, warehouse)
+    );
+
+    -- Chats that already had their evening reminder for the day (YYYY-MM-DD, Moscow)
+    CREATE TABLE IF NOT EXISTS evening_reminders (
+      chat_id INTEGER PRIMARY KEY,
+      day TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS iiko_send_queue (
@@ -241,6 +248,11 @@ export function getDatabase(customPath?: string): DatabaseSync {
       updated_at TEXT NOT NULL
     );
   `);
+
+  const documentColumns = db.prepare('PRAGMA table_info(iiko_documents)').all() as Array<{ name: string }>;
+  if (!documentColumns.some(c => c.name === 'settled')) {
+    db.exec('ALTER TABLE iiko_documents ADD COLUMN settled INTEGER NOT NULL DEFAULT 0;');
+  }
 
   if (!customPath) {
     dbInstance = db;

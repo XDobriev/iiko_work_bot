@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from '../config.js';
-import { InvoicesRepository, ProductMappingInput, RecognitionSource, SaveInvoiceMeta, SupplierItemKey, SupplierItemRule } from '../db/invoices.repo.js';
+import { InvoicesRepository, ProductMappingInput, RecognitionSource, ReminderInvoice, SaveInvoiceMeta, SupplierItemKey, SupplierItemRule } from '../db/invoices.repo.js';
 import { invoiceVersion, isCurrentVersion } from './invoice-version.js';
 import { GeminiInvoiceRecognizer, InvoiceRecognizer, RecognizerProgress } from '../gemini/recognizer.js';
 import { IikoClient } from '../iiko/client.js';
@@ -114,6 +114,16 @@ export interface EditorView extends EditorInvoice, EditorReferences {
 export type EditorSaveResult =
   | (EditInvoiceResult & { success: true; version: string })
   | { success: false; message: string; errors?: unknown; stale?: boolean; notFound?: boolean };
+
+/** What the evening reminder tells one chat. */
+export interface ChatReminder {
+  chatId: number;
+  unsent: ReminderInvoice[];
+  /** Sent, but still drafts in iiko. */
+  drafts: ReminderInvoice[];
+  /** iiko did not answer for these. */
+  unchecked: ReminderInvoice[];
+}
 
 /** Read-only reporting the bot shows (/stats, /export, model usage). */
 export type InvoiceReports = Pick<
@@ -1096,6 +1106,34 @@ export class InvoiceWorkflow {
     });
     this.batchCheckChain = run.catch(() => undefined);
     return run;
+  }
+
+  /** Unsent invoices and unposted drafts by chat, for chats without a reminder on the given day. */
+  async collectReminders(now: Date, day: string, hasAccess: (chatId: number) => boolean): Promise<ChatReminder[]> {
+    const chats = new Map<number, ChatReminder>();
+    for (const invoice of this.repo.getReminderInvoices(now, day)) {
+      const { id, chatId, status } = invoice;
+      if (!hasAccess(chatId)) continue;
+      const chat = chats.get(chatId) ?? { chatId, unsent: [], drafts: [], unchecked: [] };
+      chats.set(chatId, chat);
+      if (status !== 'synced') {
+        if (!this.iikoSync.isInFlight(id)) chat.unsent.push(invoice);
+        continue;
+      }
+      try {
+        const waits = await this.iikoSync.exclusive(id, () => this.sentInvoices.awaitsPosting(id));
+        if (waits === undefined) chat.unchecked.push(invoice);
+        else if (waits) chat.drafts.push(invoice);
+      } catch (err) {
+        console.warn(`[iiko] Напоминание: не удалось прочитать накладную #${id}:`, err instanceof Error ? err.message : err);
+        chat.unchecked.push(invoice);
+      }
+    }
+    return [...chats.values()];
+  }
+
+  markReminded(chatId: number, day: string): void {
+    this.repo.markReminded(chatId, day);
   }
 
   async refreshIikoReferences() {

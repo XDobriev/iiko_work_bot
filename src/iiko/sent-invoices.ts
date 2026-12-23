@@ -142,6 +142,19 @@ export class SentInvoices {
     }
   }
 
+  /** Whether a sent invoice still waits for a person to post it. Only reads iiko; throws when it does not answer. */
+  async awaitsPosting(invoiceId: number): Promise<boolean> {
+    if (!this.transport.getDocument) throw new Error('Чтение документов iiko недоступно');
+    const documents = (await this.locate(invoiceId)).map(l => l.document);
+    if (documents.some(d => d?.status === 'DRAFT')) return true;
+    if (documents.length && documents.every(d => d?.status === 'PROCESSED' || d?.status === 'DELETED')) {
+      this.repo.markDocumentsSettled(invoiceId);
+    } else {
+      console.warn(`[iiko] Напоминание: состояние документов накладной #${invoiceId} не определено`);
+    }
+    return false;
+  }
+
   async update(
     invoiceId: number,
     data: InvoiceData,
