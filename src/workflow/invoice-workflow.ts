@@ -197,6 +197,15 @@ export class InvoiceWorkflow {
     return this.repo.telegramInputs;
   }
 
+  get staff(): InvoicesRepository['staff'] {
+    return this.repo.staff;
+  }
+
+  /** ALLOWED_USER_IDS plus people the administrator let in. Without the list there is no administrator, so nobody gets in. */
+  hasAccess(userId: number, configured: readonly number[] = config.telegram.allowedUserIds): boolean {
+    return configured.includes(userId) || (configured.length > 0 && this.repo.staff.get(userId)?.status === 'allowed');
+  }
+
   get editSessions(): InvoicesRepository['editSessions'] {
     return this.repo.editSessions;
   }
@@ -710,8 +719,16 @@ export class InvoiceWorkflow {
 
   // --- Edits -----------------------------------------------------------------
 
-  toggleWarehouse(invoiceId: number): ToggleWarehouseResult {
-    return this.mutationEngine.toggleWarehouse(invoiceId);
+  /** Without `target` switches to the other warehouse. */
+  toggleWarehouse(invoiceId: number, target?: WarehouseType): ToggleWarehouseResult {
+    return this.mutationEngine.toggleWarehouse(invoiceId, target);
+  }
+
+  /** An open invoice whose lines go to both warehouses: switching it as a whole would lose the split. */
+  hasWarehouseSplit(invoiceId: number): boolean {
+    const domain = this.getInvoiceCard(invoiceId)?.domain;
+    return !!domain && ['pending', 'confirmed'].includes(domain.invoice.status)
+      && partitionItemsByWarehouse(domain.data.items, domain.data.warehouse).isMixed;
   }
 
   applyTextEdit(invoiceId: number, text: string): EditInvoiceResult {

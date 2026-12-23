@@ -337,16 +337,18 @@ export function formatQualityReport(report: QualityReport): string {
   return clampTelegramHtml(lines.join('\n'));
 }
 
-export function formatDailyStats(stats: DailyStats): string {
+export function formatDailyStats(stats: DailyStats, isToday = true): string {
   const day = escapeHtml(stats.date.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$3.$2.$1'));
   if (stats.totalInvoices === 0) {
-    return `📊 <b>Сводка за ${day}:</b>\n\nЗа сегодня накладных ещё не поступало.`;
+    return `📊 <b>Сводка за ${day}:</b>\n\n${isToday ? 'За сегодня накладных ещё не поступало.' : 'За этот день накладных нет.'}`;
   }
 
   const lines = [
     `📊 <b>Сводка за ${day}:</b>`,
     '',
     `🧾 Всего накладных: <b>${stats.totalInvoices}</b>`,
+    ...([['✅ В iiko', stats.sentCount], ['⏳ Не отправлены', stats.openCount], ['⚠️ Проверить в iiko', stats.reviewCount]] as const)
+      .filter(([, count]) => count).map(([title, count]) => `   ${title}: <b>${count}</b>`),
     `💰 Общая сумма закупок: <b>${stats.totalSpend.toLocaleString('ru-RU')} ₽</b>`,
     `   🍽 Кухня (продукты): <b>${stats.kitchenSpend.toLocaleString('ru-RU')} ₽</b>`,
     `   🏠 Хоз склад: <b>${stats.householdSpend.toLocaleString('ru-RU')} ₽</b>`,
@@ -354,7 +356,7 @@ export function formatDailyStats(stats: DailyStats): string {
   ];
 
   if (stats.suppliers.length > 0) {
-    const suppLines = ['🚛 <b>Поставщики за сегодня:</b>'];
+    const suppLines = ['🚛 <b>Поставщики:</b>'];
     let remaining = 3700 - lines.join('\n').length - suppLines[0].length;
     for (const supplier of stats.suppliers) {
       const line = `• <b>${escapeHtml(supplier.supplier)}</b>: ${supplier.count} накл. на <b>${supplier.total.toLocaleString('ru-RU')} ₽</b>`;
@@ -371,5 +373,6 @@ export function formatDailyStats(stats: DailyStats): string {
     }
   }
 
+  lines.push('', '<i>Накладные с этой датой и внесённые в этот день.</i>');
   return lines.join('\n');
 }

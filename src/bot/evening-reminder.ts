@@ -57,7 +57,7 @@ export function formatReminder({ chatId, unsent, drafts, unchecked }: ChatRemind
 }
 
 export interface EveningReminderOptions {
-  workflow: Pick<InvoiceWorkflow, 'collectReminders' | 'markReminded'>;
+  workflow: Pick<InvoiceWorkflow, 'collectReminders' | 'markReminded' | 'hasAccess'>;
   send: (message: ReminderMessage) => Promise<unknown>;
   hourMsk: number;
   /** A private chat gets reminders only while its owner may use the bot. */
@@ -91,7 +91,7 @@ export class EveningReminder {
     try {
       const now = this.now();
       const day = invoiceDateInMoscow(now);
-      const hasAccess = (chatId: number) => chatId < 0 || this.opts.allowedUserIds.includes(chatId);
+      const hasAccess = (chatId: number) => chatId < 0 || this.opts.workflow.hasAccess(chatId, this.opts.allowedUserIds);
       for (const reminder of await this.opts.workflow.collectReminders(now, day, hasAccess)) {
         if (reminder.unchecked.length && !lastAttempt) {
           complete = false;
