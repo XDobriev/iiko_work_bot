@@ -3502,7 +3502,7 @@
       invoiceData.supplier_invoice_number = document.getElementById('supplier-number-input').value.trim() || null;
       const dateText = document.getElementById('date-input').value.trim();
       // A cleared date stays empty and is asked for before sending. A draft already in iiko keeps its date:
-      // without one the server would write today's.
+      // the server refuses an edit without one.
       invoiceData.date = parseInvoiceDate(dateText) || dateText || (iikoEditing ? invoiceData.date : '');
       const notesVal = (document.getElementById('notes-input')?.value || '').trim();
       invoiceData.notes = notesVal || undefined;
