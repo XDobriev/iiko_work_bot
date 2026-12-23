@@ -185,6 +185,7 @@
 
     .header-top {
       display: flex;
+      flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
       margin-bottom: 12px;
@@ -214,18 +215,31 @@
       color: var(--btn-color);
     }
 
-    .invoice-picker-select {
+    /* The number and supplier are already on screen: the closed list is a short button, the select lies over it */
+    .invoice-picker {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
       min-height: 44px;
+      padding: 4px 12px;
       background: var(--chip-bg);
       border: 1px solid var(--border-color);
-      color: var(--text-color);
       border-radius: 8px;
-      padding: 4px 8px;
       font-size: 12px;
       font-weight: 600;
-      outline: none;
+      white-space: nowrap;
+    }
+
+    .invoice-picker[hidden] { display: none; }
+    .invoice-picker:focus-within { border-color: var(--btn-color); }
+
+    .invoice-picker-select {
+      position: absolute;
+      inset: -1px; /* over the border too: the full 44px answer a tap */
+      width: calc(100% + 2px);
+      height: calc(100% + 2px);
+      opacity: 0;
       cursor: pointer;
-      max-width: 140px;
     }
 
     .badge-status {
@@ -257,8 +271,11 @@
 
     .input-row {
       display: flex;
+      align-items: flex-end; /* a label wrapped on two lines must not shift its field */
       gap: 10px;
     }
+
+    #date-input[aria-invalid="true"]:not(:focus) { border-color: var(--danger-color); }
 
     input, select, .item-name-input {
       width: 100%;
@@ -1058,12 +1075,12 @@
       margin-bottom: 10px;
     }
 
+    /* Tabs wrap: in a sideways scroll the last two were out of sight on a phone */
     .cabinet-tabs {
       display: flex;
+      flex-wrap: wrap;
       gap: 6px;
-      overflow-x: auto;
-      padding-bottom: 4px;
-      margin-bottom: 10px;
+      margin-bottom: 12px;
     }
 
     .cabinet-tab {
@@ -1078,7 +1095,10 @@
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
-      flex-shrink: 0;
+    }
+
+    @media (max-width: 600px) {
+      .cabinet-tab { flex: 1 1 auto; padding: 6px 8px; }
     }
 
     .cabinet-tab.active {
@@ -1187,6 +1207,7 @@
 
     .cabinet-empty {
       text-align: center;
+      overflow-wrap: anywhere;
       color: var(--hint-color);
       font-size: 13px;
       padding: 28px 16px;
@@ -1196,6 +1217,7 @@
     }
 
     .cabinet-empty .btn-secondary { margin-top: 14px; }
+    .cabinet-limit-note { margin: 4px 16px 0; text-align: center; font-size: 13px; color: var(--hint-color); }
 
     /* Nothing of the previous invoice may stay on screen when the requested one did not load */
     .container.load-failed > :not(#load-error) { display: none; }
@@ -1399,6 +1421,7 @@
     }
 
     .readiness-items, #review-links, .suggestion-chips-row { gap: 8px; }
+    .readiness-more { background: transparent; font-weight: 700; }
     .chip-suggestion-btn { text-align: left; }
 
     .inline-save-btn {
@@ -1480,7 +1503,7 @@
         <button type="button" class="btn-back-cabinet" id="cabinet-refresh-btn" onclick="refreshRecentInvoices(true)" aria-label="Обновить список">↻ Обновить</button>
       </div>
       <div class="cabinet-title-row">
-        <h1 class="cabinet-title">Накладные (<span id="cabinet-count">0</span>)</h1>
+        <h1 class="cabinet-title" id="cabinet-title">Накладные</h1>
       </div>
       <div class="cabinet-queue-banner" id="cabinet-queue-banner" hidden role="status"></div>
       <div class="cabinet-tabs" id="cabinet-tabs" role="tablist">
@@ -1544,9 +1567,10 @@
             <span>📋</span>
             <span id="invoice-id-display">#...</span>
           </div>
-          <select id="invoice-picker" class="invoice-picker-select" aria-label="Выбрать накладную" onchange="switchInvoice(this.value)" style="display: none;">
-            <option value="">Другие накладные...</option>
-          </select>
+          <div class="invoice-picker" id="invoice-picker-box" hidden>
+            <span aria-hidden="true">Сменить ▾</span>
+            <select id="invoice-picker" class="invoice-picker-select" aria-label="Выбрать накладную" onchange="switchInvoice(this.value)"></select>
+          </div>
         </div>
         <div id="status-badge" class="badge-status">Загрузка…</div>
       </div>
@@ -1581,9 +1605,9 @@
         <div class="form-group" style="flex: 1;">
           <label class="form-label" for="date-input">Дата</label>
           <input type="text" id="date-input" placeholder="ДД.ММ.ГГГГ" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
-          <p class="reference-status" id="date-status" role="status" hidden></p>
         </div>
       </div>
+      <p class="reference-status" id="date-status" role="status" hidden></p>
 
       <div class="form-group">
         <label class="form-label">Склад поступления</label>
@@ -1778,6 +1802,7 @@
     let cabinetInvoices = [];
     let cabinetFilter = 'all';
     let cabinetSearch = '';
+    const CABINET_LIMIT = 200; // the cabinet loads and searches only the latest invoices
     let recognitionQueueCount = 0;
     let invoiceComparison = null;
     let invoiceHasPhoto = false;
@@ -1788,6 +1813,8 @@
     let cabinetMappingsError = '';
     const deletingEntries = new Set(); // mappings and supplier rules being deleted now
     let cabinetSentChecks = {};
+    const SENT_CHECK_BATCH = 15; // the server checks at most this many at a time
+    const cabinetCheckOrder = new Map(); // invoice id -> number of its last attempt, to go on with the ones tried longest ago
     let cabinetLoaded = false;
     let cabinetLoadError = ''; // why the first load failed; a loaded list stays visible instead
     let cabinetSignature = '';
@@ -2556,11 +2583,11 @@
       try { tg?.disableClosingConfirmation?.(); } catch {}
     }
 
-    // Same rule as the server (invoice-date.ts), plus the usual ways to write a date: 16/11/2026, 16-11-26.
+    // Same rule as the server (invoice-date.ts), plus the usual ways to write a date: 16/11/2026, 16-11-26, 16,11,2026.
     function parseInvoiceDate(value) {
       const text = String(value || '').trim();
       const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-      const local = text.match(/^(\d{1,2})[.\/ -](\d{1,2})[.\/ -](\d{4}|\d{2})\.?$/);
+      const local = text.match(/^(\d{1,2})[.,\/ -](\d{1,2})[.,\/ -](\d{4}|\d{2})\.?$/);
       if (!iso && !local) return null;
       const [day, month, year] = iso ? [iso[3], iso[2], iso[1]] : local.slice(1);
       const full = `${year.length === 2 ? `20${year}` : year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
@@ -3245,6 +3272,9 @@
       renderReadinessChecklist();
     }
 
+    const PROBLEMS_SHOWN = 8;
+    let allProblemsFor = null; // the invoice whose problem list was opened in full
+
     function renderReadinessChecklist() {
       renderDateStatus();
       const box = document.getElementById('readiness-checklist');
@@ -3306,7 +3336,9 @@
       title.textContent = `Перед отправкой в iiko осталось (${problems.length}):`;
       const row = document.createElement('div');
       row.className = 'readiness-items';
-      for (const p of problems.slice(0, 8)) {
+      // A button that would hide a single problem takes as much room as the problem itself
+      const showAll = allProblemsFor === invoiceId || problems.length <= PROBLEMS_SHOWN + 1;
+      for (const p of showAll ? problems : problems.slice(0, PROBLEMS_SHOWN)) {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'readiness-chip';
@@ -3317,6 +3349,18 @@
           if (el instanceof HTMLInputElement) el.focus();
         };
         row.append(btn);
+      }
+      if (!showAll) {
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'readiness-chip readiness-more';
+        more.textContent = `Показать ещё ${problems.length - PROBLEMS_SHOWN}`;
+        more.onclick = () => {
+          allProblemsFor = invoiceId;
+          renderReadinessChecklist();
+          box.querySelectorAll('.readiness-chip')[PROBLEMS_SHOWN]?.focus({ preventScroll: true });
+        };
+        row.append(more);
       }
       box.append(title, row);
     }
@@ -3452,6 +3496,7 @@
     // Reads the form into invoiceData and returns the mappings to remember.
     function collectEditorData() {
       syncItemsFromDom();
+      normalizeDateField();
 
       invoiceData.supplier = document.getElementById('supplier-input').value.trim() || 'Не указан';
       invoiceData.supplier_invoice_number = document.getElementById('supplier-number-input').value.trim() || null;
@@ -4144,23 +4189,26 @@
     }
 
     function getNextWorkInvoices() {
-      return (cabinetInvoices || []).filter(inv => inv.id !== invoiceId && inv.status !== 'synced' && inv.status !== 'rejected');
+      const work = (cabinetInvoices || []).filter(inv => inv.id !== invoiceId && inv.status !== 'synced' && inv.status !== 'rejected');
+      // Go down the list and start over at its end: always taking the newest one bounced between two invoices
+      return [...work.filter(inv => inv.id < invoiceId), ...work.filter(inv => inv.id > invoiceId)];
     }
 
     function updateNextWorkButtons() {
       const nextList = getNextWorkInvoices();
       const nextInv = nextList[0];
+      const left = cabinetLoaded ? nextList.length : 0; // before the full list arrives only the latest few are known
       const headerBtn = document.getElementById('btn-next-work');
       if (headerBtn) {
         headerBtn.hidden = !nextInv;
-        if (nextInv) headerBtn.textContent = `Далее #${nextInv.id} (${nextList.length}) →`;
+        if (nextInv) headerBtn.textContent = `Далее #${nextInv.id}${left ? ` (${left})` : ''} →`;
       }
       const postPanel = document.getElementById('post-action-next');
       const postBtn = document.getElementById('btn-post-next-work');
       const finished = statusArgs[0] === 'synced' || statusArgs[0] === 'rejected';
       if (postPanel && postBtn) {
         postPanel.hidden = !(finished && nextInv);
-        if (nextInv) postBtn.textContent = `Следующая в работе → #${nextInv.id} (осталось ${nextList.length})`;
+        if (nextInv) postBtn.textContent = `Следующая в работе → #${nextInv.id}${left ? ` (осталось ${left})` : ''}`;
       }
       const mergeBtn = document.getElementById('btn-merge-toggle');
       if (mergeBtn) {
@@ -4393,6 +4441,31 @@
       renderCabinet();
     }
 
+    function clearCabinetSearch() {
+      document.getElementById('cabinet-search').value = '';
+      onCabinetSearch('');
+    }
+
+    // An empty list says why it is empty and offers the next step
+    function cabinetEmptyHtml(total, foundElsewhere) {
+      const asked = escapeHtml(cabinetSearch.trim());
+      const reset = '<button type="button" class="btn-secondary" onclick="clearCabinetSearch()">Сбросить поиск</button>';
+      if (cabinetFilter === 'mappings') {
+        return asked ? `<div class="cabinet-empty"><p>По запросу «${asked}» сопоставлений и правил не найдено.</p>${reset}</div>`
+          : '<div class="cabinet-empty">Сохранённых сопоставлений и правил пока нет.</div>';
+      }
+      if (!total) return '<div class="cabinet-empty">Накладных пока нет. Отправьте фото или голосовое боту.</div>';
+      if (!asked) {
+        const none = { work: 'Накладных в работе нет.', synced: 'Отправленных накладных нет.', rejected: 'Отклонённых накладных нет.' };
+        return `<div class="cabinet-empty">${none[cabinetFilter] || 'Накладных нет.'}</div>`;
+      }
+      if (foundElsewhere) {
+        return `<div class="cabinet-empty"><p>На этой вкладке по запросу «${asked}» ничего нет.</p><button type="button" class="btn-secondary" onclick="setCabinetFilter('all')">Показать на вкладке «Все» (${foundElsewhere})</button></div>`;
+      }
+      const limited = total >= CABINET_LIMIT ? ` Поиск идёт по последним ${CABINET_LIMIT} накладным, более старые здесь не видны.` : '';
+      return `<div class="cabinet-empty"><p>По запросу «${asked}» накладных не найдено.${limited}</p>${reset}</div>`;
+    }
+
     async function loadCabinetMappings() {
       const render = () => { if (currentView === 'cabinet' && cabinetFilter === 'mappings') renderCabinet(); };
       cabinetMappingsError = '';
@@ -4451,18 +4524,33 @@
       }
     }
 
-    async function checkSentStatusesInCabinet() {
-      const btn = document.getElementById('btn-check-sent-batch');
+    function getSentToCheck() {
       const query = normalizeName(cabinetSearch);
-      const sentIds = (cabinetInvoices || [])
+      const checked = id => Boolean(cabinetSentChecks[id]?.success);
+      const sent = (cabinetInvoices || [])
         .filter(inv => {
           if (inv.status !== 'synced') return false;
           if (!query) return true;
           const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''}`);
           return query.split(' ').every(tok => hay.includes(tok));
         })
-        .slice(0, 15)
-        .map(i => i.id);
+        .map(inv => inv.id)
+        .sort((a, b) => checked(a) - checked(b) || (cabinetCheckOrder.get(a) || 0) - (cabinetCheckOrder.get(b) || 0));
+      return { ids: sent.slice(0, SENT_CHECK_BATCH), total: sent.length, left: sent.filter(id => !checked(id)).length };
+    }
+
+    function updateSentCheckButton() {
+      const btn = document.getElementById('btn-check-sent-batch');
+      if (!btn || btn.disabled) return;
+      const { total, left } = getSentToCheck();
+      btn.textContent = !left || left === total ? '🔍 Сверить статусы с iiko'
+        : left > SENT_CHECK_BATCH ? `🔍 Сверить ещё ${SENT_CHECK_BATCH} (осталось ${left})`
+        : `🔍 Сверить ещё ${left}`;
+    }
+
+    async function checkSentStatusesInCabinet() {
+      const btn = document.getElementById('btn-check-sent-batch');
+      const { ids: sentIds } = getSentToCheck();
       if (!sentIds.length || !btn || btn.disabled) return;
       btn.disabled = true;
       btn.textContent = '⏳ Сверяем с iiko…';
@@ -4475,9 +4563,15 @@
         const json = await res.json().catch(() => ({}));
         if (res.ok && json.success && json.results) {
           cabinetSentChecks = { ...cabinetSentChecks, ...json.results };
+          const checkNumber = Math.max(0, ...cabinetCheckOrder.values()) + 1;
+          sentIds.forEach(id => cabinetCheckOrder.set(id, checkNumber));
           cabinetSignature = '';
           renderCabinet();
-          showToast(`Сверено накладных: ${Object.keys(json.results).length}`, '✅');
+          const { total, left } = getSentToCheck();
+          const failed = sentIds.filter(id => !json.results[id]?.success).length;
+          if (failed === sentIds.length) showToast('Сверить не удалось. Причина указана в карточках.', '⚠️');
+          else if (failed) showToast(`Сверено ${total - left} из ${total}, с ошибкой: ${failed}`, '⚠️');
+          else showToast(left ? `Сверено ${total - left} из ${total}` : `Сверено накладных: ${sentIds.length}`, '✅');
         } else {
           showToast(json.message || 'Не удалось сверить статусы с iiko', '⚠️');
         }
@@ -4485,7 +4579,7 @@
         showToast('Ошибка сети при сверке с iiko', '❌');
       } finally {
         btn.disabled = false;
-        btn.textContent = '🔍 Сверить статусы с iiko';
+        updateSentCheckButton();
       }
     }
 
@@ -4582,7 +4676,7 @@
       });
 
       if (!mappings.length && !rules.length) {
-        list.innerHTML = '<div class="cabinet-empty">Сохранённых сопоставлений и правил не найдено.</div>';
+        list.innerHTML = cabinetEmptyHtml();
         return;
       }
 
@@ -4622,10 +4716,10 @@
 
     function renderCabinet(forceRender = false) {
       const list = document.getElementById('cabinet-list');
-      const countEl = document.getElementById('cabinet-count');
+      const titleEl = document.getElementById('cabinet-title');
       const queueBanner = document.getElementById('cabinet-queue-banner');
       const sentActions = document.getElementById('cabinet-sent-actions');
-      if (!list || !countEl) return;
+      if (!list || !titleEl) return;
 
       const all = cabinetInvoices || [];
       const counts = {
@@ -4634,12 +4728,15 @@
         synced: all.filter(i => i.status === 'synced').length,
         rejected: all.filter(i => i.status === 'rejected').length
       };
-      countEl.textContent = String(counts.all);
+      // No numbers before the list is loaded: a zero would read as "nothing here"
+      const known = cabinetLoaded;
+      const limited = all.length >= CABINET_LIMIT;
+      titleEl.textContent = !known ? 'Накладные' : limited ? `Последние накладные (${all.length})` : `Накладные (${all.length})`;
 
       const tabLabels = { all: 'Все', work: 'В работе', synced: 'Отправленные', rejected: 'Отклонённые' };
       document.querySelectorAll('#cabinet-tabs .cabinet-tab').forEach(btn => {
         const key = btn.getAttribute('data-filter');
-        if (key && tabLabels[key]) btn.textContent = `${tabLabels[key]} (${counts[key] ?? 0})`;
+        if (key && tabLabels[key]) btn.textContent = known ? `${tabLabels[key]} (${counts[key]})` : tabLabels[key];
       });
 
       if (queueBanner) {
@@ -4651,6 +4748,7 @@
 
       if (sentActions) {
         sentActions.hidden = !(tg?.initData && cabinetFilter === 'synced' && counts.synced > 0);
+        updateSentCheckButton();
       }
 
       const query = normalizeName(cabinetSearch);
@@ -4672,19 +4770,20 @@
         return;
       }
 
-      const filtered = all.filter(inv => {
+      const matching = all.filter(inv => {
+        if (!query) return true;
+        const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''}`);
+        return query.split(' ').every(tok => hay.includes(tok));
+      });
+      const filtered = matching.filter(inv => {
         if (cabinetFilter === 'work' && (inv.status === 'synced' || inv.status === 'rejected')) return false;
         if (cabinetFilter === 'synced' && inv.status !== 'synced') return false;
         if (cabinetFilter === 'rejected' && inv.status !== 'rejected') return false;
-        if (query) {
-          const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''}`);
-          if (!query.split(' ').every(tok => hay.includes(tok))) return false;
-        }
         return true;
       });
 
       if (!filtered.length) {
-        list.innerHTML = `<div class="cabinet-empty">${all.length ? 'По вашему фильтру накладных не найдено.' : 'Накладных пока нет. Отправьте фото или голосовое боту.'}</div>`;
+        list.innerHTML = cabinetEmptyHtml(all.length, matching.length);
         return;
       }
 
@@ -4720,11 +4819,16 @@
             </div>
           </button>
         `;
-      }).join('');
+      }).join('') + (limited ? `<p class="cabinet-limit-note">Показаны последние ${CABINET_LIMIT} накладных. Более старые здесь не видны.</p>` : '');
       observeCabinetThumbs();
     }
 
+    // Both views share the page scroll: the list keeps its place, an invoice opens from its top
+    let cabinetScroll = 0;
+
     function showView(view) {
+      const changed = currentView !== view;
+      if (changed && currentView === 'cabinet') cabinetScroll = window.scrollY;
       currentView = view;
       const isCabinet = view === 'cabinet';
       document.getElementById('cabinet-view').hidden = !isCabinet;
@@ -4737,12 +4841,14 @@
       } else if (tg?.MainButton && !isReadOnly && !iikoEditing && invoiceId) {
         tg.MainButton.show();
       }
+      if (changed && !isCabinet) window.scrollTo(0, 0);
     }
 
     function openCabinet(skipConfirm = false) {
       if (isLoading || isSaving || isSending) return;
       const proceed = () => {
         clearDirty();
+        const returning = currentView !== 'cabinet';
         showView('cabinet');
         try {
           const pageUrl = new URL(window.location.href);
@@ -4750,6 +4856,7 @@
           window.history.replaceState({}, '', pageUrl.toString());
         } catch {}
         renderCabinet();
+        if (returning) window.scrollTo(0, cabinetScroll);
         void refreshRecentInvoices(true);
       };
       if (!skipConfirm && currentView === 'editor' && isDirty) {
@@ -4772,9 +4879,18 @@
       void loadInvoiceData(Number(id));
     }
 
+    // An opened invoice brings only the latest few: refresh those and keep the rest of the loaded list
+    function mergeRecentInvoices(latest) {
+      if (!cabinetLoaded || !latest.length) return latest;
+      const oldest = Math.min(...latest.map(inv => inv.id));
+      const older = cabinetInvoices.filter(inv => inv.id < oldest)
+        .map(inv => inv.id === invoiceId && statusArgs[0] ? { ...inv, status: statusArgs[0] } : inv);
+      return [...latest, ...older].slice(0, CABINET_LIMIT);
+    }
+
     function renderRecentInvoices(invoices) {
       if (Array.isArray(invoices)) {
-        cabinetInvoices = invoices;
+        cabinetInvoices = mergeRecentInvoices(invoices);
         if (currentView === 'cabinet') renderCabinet();
         updateNextWorkButtons();
       }
@@ -4801,7 +4917,7 @@
         return group;
       }));
       picker.value = String(invoiceId);
-      picker.style.display = visibleInvoices.length > 1 ? 'inline-block' : 'none';
+      document.getElementById('invoice-picker-box').hidden = visibleInvoices.length < 2;
     }
 
     function showCabinetLoadError(requested, message = 'Не удалось загрузить накладные. Проверьте соединение.') {
@@ -4820,7 +4936,7 @@
         if (currentView === 'cabinet') renderCabinet();
       }
       try {
-        const response = await apiFetch('/api/invoices/recent?limit=200');
+        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`);
         if (!response.ok) {
           showCabinetLoadError(force, response.status === 401 || response.status === 403
             ? 'Нет доступа к накладным. Закройте окно и откройте кабинет заново из чата с ботом.' : undefined);
@@ -4884,6 +5000,7 @@
         const res = await apiFetch(url + '?includeReferences=0');
         if (res.ok) {
           const json = await res.json();
+          const anotherInvoice = invoiceId !== json.invoiceId;
           invoiceId = json.invoiceId;
           invoiceData = json.data;
           invoiceComparison = json.comparison || null;
@@ -4918,6 +5035,8 @@
           renderItems(json.status, json.iikoDocument, json.iikoKitchenDocument);
           renderRecentInvoices(json.recentInvoices);
           setLoadFailed(false);
+          // The next invoice starts from its supplier and photo; a reload after saving keeps the place
+          if (anotherInvoice) window.scrollTo(0, 0);
           if (json.status === 'synced' && tg?.initData) void checkSentInvoice();
         } else if (res.status === 401 || res.status === 403) {
           fail('Нет доступа к накладной. Закройте окно и откройте её заново из чата с ботом.');
@@ -4934,6 +5053,7 @@
         isLoading = false;
         container.inert = false;
         renderReview();
+        if (!cabinetLoaded) void refreshRecentInvoices(); // opened from a chat link: get the whole list now
       }
     }
 
