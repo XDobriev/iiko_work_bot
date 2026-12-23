@@ -121,6 +121,18 @@ function cardChecks(
         : 'Исправьте единицу и количество'));
   });
 
+  const guess = data.supplier_guess;
+  if (guess && guess.name === data.supplier) {
+    const paper = guess.recognized && guess.recognized !== 'Не указан' ? `на фото «${escapeHtml(guess.recognized)}»` : 'на фото не прочитан';
+    checks.push(`Поставщик подставлен, проверьте: ${paper}${guess.source === 'items' ? ', выбран по товарам' : ''}`);
+  }
+  data.items.forEach((item, index) => {
+    const pack = currentPackageConversion(item, data.supplier);
+    if (!pack?.guess) return;
+    const source = { history: 'по прошлой накладной', container: 'тара iiko', name: 'из названия' }[pack.guess];
+    checks.push(`№${index + 1}: подставлено 1 ${escapeHtml(pack.sourceUnit)} = ${quantity(pack.unitsPerPackage)} ${pack.targetUnit}, проверьте (${source})`);
+  });
+
   const unmatched = data.items.flatMap((item, index) => boundName(item) ? [] : [index]);
   if (unmatched.length) checks.push(`Нет привязки к iiko: ${numbers(unmatched)}`);
 
@@ -134,7 +146,7 @@ function cardChecks(
     }
   });
 
-  const photo: string[] = (data.ocr_uncertain_fields ?? []).map(field => ocrInvoiceLabels[field]);
+  const photo: string[] = (data.ocr_uncertain_fields ?? []).filter(field => field !== 'supplier' || !guess).map(field => ocrInvoiceLabels[field]);
   const photoRows = data.items.flatMap((item, index) => item.ocr_uncertain_fields?.length
     ? [`№${index + 1} — ${item.ocr_uncertain_fields.map(field => ocrItemLabels[field]).join(', ')}`] : []);
   photo.push(...photoRows.slice(0, 6));

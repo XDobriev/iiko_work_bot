@@ -9,6 +9,7 @@ import {
   InvoiceDomainRecord
 } from '../types/index.js';
 import { parseInvoiceEditText } from './edit-commands.js';
+import { normalizeIikoName } from '../iiko/matcher.js';
 import { InvoicePresentationAdapter } from '../presentation/telegram-adapter.js';
 import {
   hasInvoiceChanged,
@@ -59,6 +60,8 @@ export interface MutationEngineDeps {
   presenter: InvoicePresentationAdapter;
   isSyncInProgress: (invoiceId: number) => boolean;
   hasPhoto: (domain: InvoiceDomainRecord) => boolean;
+  /** Completes the lines by the rules of a supplier the user has just named; undefined when iiko lists are unavailable. */
+  refillForSupplier?: (invoiceId: number, next: InvoiceData, previousSupplier: string) => Promise<InvoiceData | undefined>;
 }
 
 /**
@@ -150,7 +153,7 @@ export class InvoiceMutationEngine {
       }
       try {
         const aiRes = await this.deps.recognizer.recognizeEdit(current, text);
-        return requireChange(current, aiRes.data, {
+        return requireChange(current, keepAutofill(current, aiRes.data), {
           message: `🤖 ${aiRes.summary || 'Правка применена через ИИ'}`,
           noChange: aiRes.summary
             ? `ИИ: ${aiRes.summary}\n(Изменения не применились к накладной)`
@@ -167,7 +170,7 @@ export class InvoiceMutationEngine {
     return this.commit(invoiceId, async current => {
       try {
         const aiRes = await this.deps.recognizer.recognizeVoiceEdit(current, audioBuffer, mimeType);
-        return requireChange(current, aiRes.data, {
+        return requireChange(current, keepAutofill(current, aiRes.data), {
           message: `🎙 ${aiRes.summary}`,
           noChange: aiRes.summary
             ? `Голос: ${aiRes.summary}\n(Изменения не применились к накладной)`
@@ -216,7 +219,11 @@ export class InvoiceMutationEngine {
   ): Promise<Committed<Extra> | Failed> {
     const current = this.loadEditable(invoiceId);
     if ('success' in current) return current;
-    return this.persist(invoiceId, current, await decide(current.data));
+    const decision = await decide(current.data);
+    if (decision.ok && normalizeIikoName(decision.next.supplier) !== normalizeIikoName(current.data.supplier)) {
+      decision.next = await this.deps.refillForSupplier?.(invoiceId, decision.next, current.data.supplier) ?? decision.next;
+    }
+    return this.persist(invoiceId, current, decision);
   }
 
   private commitSync<Extra extends object = object>(
@@ -296,6 +303,20 @@ export class InvoiceMutationEngine {
       ...extra
     };
   }
+}
+
+/** The model returns only visible fields, so products, packages and review marks of untouched lines are carried over. */
+function keepAutofill(current: InvoiceData, next: InvoiceData): InvoiceData {
+  return {
+    ...next,
+    ...(next.supplier === current.supplier && current.supplier_guess ? { supplier_guess: current.supplier_guess } : {}),
+    items: next.items.map(item => {
+      const old = current.items.filter(row => row.name === item.name && row.qty === item.qty && row.unit === item.unit);
+      if (old.length !== 1 || item.iiko_product_id) return item;
+      const { iiko_product_id, iiko_product_name, iiko_mapping_scope, package_conversion } = old[0];
+      return { ...item, iiko_product_id, iiko_product_name, iiko_mapping_scope, package_conversion };
+    })
+  };
 }
 
 function requireChange(

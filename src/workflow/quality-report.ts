@@ -88,7 +88,8 @@ export function compareRecognition(source: RecognitionSource, approved: InvoiceD
     lines: source.items.length, corrected: 0, name: 0, qty: 0, price: 0, sum: 0,
     added: approved.items.length - pairs.length,
     removed: source.items.length - pairs.length,
-    supplierFixed: normalizeIikoName(source.supplier || '') !== normalizeIikoName(approved.supplier || ''),
+    supplierFixed: approved.supplier_guess?.name !== approved.supplier
+      && normalizeIikoName(source.supplier || '') !== normalizeIikoName(approved.supplier || ''),
     dateFixed: (normalizeInvoiceDate(source.date) || '') !== (normalizeInvoiceDate(approved.date) || '')
   };
   for (const [read, final] of pairs) {

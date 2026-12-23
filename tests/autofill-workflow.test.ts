@@ -1,0 +1,232 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getDatabase } from '../src/db/database.js';
+import { InvoicesRepository } from '../src/db/invoices.repo.js';
+import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
+import { InMemoryIikoTransport } from '../src/iiko/transport.js';
+import { createWebAppRequestHandler } from '../src/webapp/server.js';
+import { webAppFetch } from './helpers/webapp-request.js';
+import type { CatalogProduct } from '../src/iiko/matcher.js';
+import type { InvoiceData, InvoiceItem } from '../src/types/index.js';
+
+const OZDOEV = 'ИП Оздоев (Пчелка)';
+const FARM = 'Ферма';
+const bucket = { id: 'bucket', name: 'Ведро', count: 2.5 };
+const catalog: CatalogProduct[] = [
+  { id: 'cream', name: 'Сметана', unit: 'кг', containers: [bucket] },
+  { id: 'rice', name: 'Рис 20 кг', unit: 'кг' },
+  { id: 'milk', name: 'Молоко', unit: 'л' },
+  { id: 'fillet', name: 'Филе', unit: 'кг' },
+  { id: 'thigh', name: 'Бедро', unit: 'кг' }
+];
+
+const line = (name: string, extra: Partial<InvoiceItem> = {}): InvoiceItem =>
+  ({ name, qty: 2, unit: 'шт', price: 380, sum: 760, ...extra });
+const invoice = (supplier: string, items: InvoiceItem[], extra: Partial<InvoiceData> = {}): InvoiceData =>
+  ({ date: '10.12.2026', supplier, warehouse: 'kitchen', total_written: null, items, ...extra });
+
+function setup(t: import('node:test').TestContext, products = catalog) {
+  const db = getDatabase(':memory:');
+  const photosDir = fs.mkdtempSync(path.join(os.tmpdir(), 'beyni-autofill-'));
+  t.after(() => { db.close(); fs.rmSync(photosDir, { recursive: true, force: true }); });
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products });
+  Object.assign(iiko, { getSuppliers: async () => [OZDOEV, FARM, 'Food Line'].map(name => ({ id: name, name })) });
+  let next: InvoiceData;
+  let edited: InvoiceData | undefined;
+  const recognizer = {
+    recognize: async () => structuredClone(next), recognizeVoice: async () => structuredClone(next),
+    recognizeEdit: async (data: InvoiceData) => ({ data: edited ?? data, summary: 'Поставщик изменён' }),
+    recognizeVoiceEdit: async (data: InvoiceData) => ({ data: edited ?? data, summary: 'Поставщик изменён' })
+  };
+  const workflow = new InvoiceWorkflow({ repo, iiko, recognizer, photosDir });
+  return {
+    repo, iiko, workflow,
+    photo: (data: InvoiceData) => { next = data; return workflow.processPhotoInvoice({ photoBuffer: Buffer.from('photo') }); },
+    aiEdit: (data: InvoiceData) => { edited = data; },
+    /** A sent invoice: what the photo said and what the user approved. */
+    sent(recognized: InvoiceData, approved: InvoiceData) {
+      const { invoiceId } = repo.saveInvoice(approved, { recognitionSource: recognized });
+      repo.updateInvoiceStatus(invoiceId, 'synced', String(100 + invoiceId));
+    }
+  };
+}
+
+const approvedFillet = (supplier: string, date: string, factor = 10) => [
+  invoice(supplier, [line('Филе упаковка', { qty: 1, price: 5200, sum: 5200 })], { date }),
+  invoice(supplier, [line('Филе упаковка', { qty: factor, unit: 'кг', price: 5200 / factor, sum: 5200,
+    iiko_product_id: 'fillet', iiko_product_name: 'Филе' })], { date })
+] as const;
+
+test('a misread supplier is filled from the directory together with the remembered package, both marked', async t => {
+  const { photo, sent, repo } = setup(t);
+  sent(...approvedFillet(OZDOEV, '01.12.2026'));
+  const { data, invoiceId, cardText } = await photo(invoice('ИП Озодов', [line('Филе упаковка', { qty: 1, price: 5200, sum: 5200 })]));
+  assert.equal(data.supplier, OZDOEV);
+  assert.deepEqual(data.supplier_guess, { name: OZDOEV, recognized: 'ИП Озодов', source: 'similar' });
+  const [item] = repo.getInvoiceData(invoiceId)!.items;
+  assert.deepEqual([item.qty, item.unit, item.price, item.sum, item.package_conversion?.guess], [10, 'кг', 520, 5200, 'history']);
+  assert.match(cardText, /Поставщик подставлен, проверьте: на фото «ИП Озодов»/);
+  assert.match(cardText, /№1: подставлено 1 шт = 10 кг, проверьте/);
+});
+
+test('the only container and the weight in the name fill units, unknown volume stays as on paper', async t => {
+  const { photo } = setup(t);
+  const { data } = await photo(invoice(FARM, [line('Сметана'), line('Рис 20 кг'), line('Молоко', { qty: 12, price: 125, sum: 1500 })]));
+  assert.deepEqual(data.items.map(i => [i.qty, i.unit, i.sum, i.package_conversion?.guess, i.package_conversion?.containerId]), [
+    [5, 'кг', 760, 'container', 'bucket'], [40, 'кг', 760, 'name', undefined], [12, 'шт', 1500, undefined, undefined]
+  ]);
+  assert.equal(data.supplier_guess, undefined);
+});
+
+test('conflicting confirmed packages are never replaced by a guess', async t => {
+  const { photo, sent } = setup(t);
+  const seen = (date: string, factor: number) => sent(
+    invoice(FARM, [line('Сметана')], { date }),
+    invoice(FARM, [line('Сметана', { qty: 2 * factor, unit: 'кг', price: 380 / factor, iiko_product_id: 'cream', iiko_product_name: 'Сметана' })], { date }));
+  seen('01.12.2026', 2);
+  seen('02.12.2026', 4);
+  const { data } = await photo(invoice(FARM, [line('Сметана')]));
+  assert.deepEqual([data.items[0].qty, data.items[0].unit, data.items[0].package_conversion], [2, 'шт', undefined]);
+});
+
+test('uncertain quantity is not converted and a missing unit is taken from iiko for review', async t => {
+  const { photo } = setup(t);
+  const { data } = await photo(invoice(FARM, [
+    line('Сметана', { ocr_uncertain_fields: ['qty'] }),
+    line('Филе', { unit: undefined, ocr_uncertain_fields: ['unit'] })
+  ]));
+  assert.deepEqual([data.items[0].qty, data.items[0].unit], [2, 'шт']);
+  assert.deepEqual([data.items[1].unit, data.items[1].ocr_uncertain_fields], ['кг', ['unit']]);
+});
+
+test('an accepted guess teaches, an untouched one does not', async t => {
+  const { photo, repo, workflow } = setup(t);
+  const send = async (supplier: string, accept: boolean) => {
+    const { invoiceId, data, version } = await photo(invoice(supplier, [line('Рис 20 кг')]));
+    const next = structuredClone(data);
+    if (accept) {
+      delete next.supplier_guess;
+      Object.assign(next.items[0].package_conversion!, { manual: true, guess: undefined });
+    }
+    const saved = workflow.saveFromEditor(invoiceId, { version, data: next, mappings: [] });
+    assert.ok(saved.success);
+    const result = await workflow.confirmAndSync(invoiceId, saved.version);
+    assert.ok(result.success, result.message);
+    return invoiceId;
+  };
+  const untouched = await send('ИП Озодов', false);
+  assert.ok(repo.getInvoiceData(untouched)!.supplier_guess);
+  assert.deepEqual(repo.getConfirmedSuppliers(), []);
+  assert.deepEqual(repo.getRecognitionCorrections().filter(c => c.field === 'supplier'), []);
+  const accepted = await send('ИП Озодов', true);
+  assert.equal(repo.getInvoiceData(accepted)!.supplier_guess, undefined);
+  assert.deepEqual(repo.getConfirmedSuppliers().map(s => [s.recognized, s.approved]), [['ИП Озодов', OZDOEV]]);
+  const { data } = await photo(invoice('ИП Озодов', [line('Рис 20 кг')]));
+  assert.equal(data.supplier_guess?.source, 'correction');
+  assert.equal(data.items[0].package_conversion?.guess, 'history');
+});
+
+test('choosing a supplier in the form fills its products and packages, keeps manual edits, survives saving', async t => {
+  const { photo, sent, workflow, repo } = setup(t);
+  sent(...approvedFillet(FARM, '01.12.2026'));
+  const first = await photo(invoice('Неизвестный', [
+    line('Филе упаковка', { price: 5200, sum: 10400 }), line('Рис 20 кг'), line('Молоко'), line('Сметана')
+  ], { ocr_uncertain_fields: ['supplier'] }));
+  assert.equal(first.data.items[0].iiko_product_id, undefined);
+  const form = structuredClone(first.data);
+  form.supplier = FARM;
+  Object.assign(form.items[1], { iiko_product_id: 'thigh', iiko_product_name: 'Бедро' });
+  form.items[1].package_conversion = undefined;
+  Object.assign(form.items[1], { qty: 7, unit: 'кг', price: 10, sum: 70 });
+  form.items[2].warehouse = 'household';
+  Object.assign(form.items[3].package_conversion!, { manual: true, guess: undefined });
+
+  const handler = createWebAppRequestHandler(workflow, { requireAuth: false });
+  const api = webAppFetch(handler);
+  const post = async (url: string, body: unknown) => {
+    const res = await api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as any };
+  };
+  const url = `/api/invoice/${first.invoiceId}/prefill`;
+  const before = repo.getInvoice(first.invoiceId)!.invoice.raw_json;
+  const filled = await post(url, { version: first.version, data: form });
+  assert.equal(filled.status, 200, filled.body.message);
+  assert.equal(repo.getInvoice(first.invoiceId)!.invoice.raw_json, before, 'nothing is saved');
+  const check = (data: InvoiceData) => {
+    assert.equal(data.supplier, FARM);
+    assert.deepEqual(data.items.map(i => [i.iiko_product_id, i.qty, i.unit, i.warehouse || 'kitchen', i.package_conversion?.guess]), [
+      ['fillet', 20, 'кг', 'kitchen', 'history'], ['thigh', 7, 'кг', 'kitchen', undefined],
+      ['milk', 2, 'шт', 'household', undefined], ['cream', 5, 'кг', 'kitchen', undefined]
+    ]);
+    assert.equal(data.items[3].package_conversion?.manual, true);
+    assert.equal(data.items[0].sum, 10400);
+  };
+  check(filled.body.data);
+  const saved = await post(`/api/invoice/${first.invoiceId}`, { version: first.version, data: filled.body.data, mappings: [] });
+  assert.equal(saved.status, 200, saved.body.message);
+  check(repo.getInvoiceData(first.invoiceId)!);
+  assert.doesNotMatch(repo.getInvoice(first.invoiceId)!.invoice.raw_json!, /rules_supplier/);
+  assert.equal((await post(url, { version: first.version, data: form })).status, 409, 'an outdated form is refused');
+  assert.equal((await post('/api/invoice/999/prefill', { version: first.version, data: form })).status, 404);
+});
+
+test('switching the supplier again drops the rules of the supplier chosen before', async t => {
+  const { photo, sent, workflow } = setup(t);
+  sent(...approvedFillet(FARM, '01.12.2026'));
+  const { invoiceId, version, data } = await photo(invoice('Неизвестный', [line('Филе упаковка', { qty: 1, price: 5200, sum: 5200 })]));
+  const farm = await workflow.prefillEditor(invoiceId, { version, data: { ...data, supplier: FARM } });
+  assert.ok(farm.success);
+  assert.equal(farm.data.items[0].iiko_product_id, 'fillet');
+  const other = await workflow.prefillEditor(invoiceId, { version, data: { ...farm.data, supplier: 'Food Line' } });
+  assert.ok(other.success);
+  const [item] = other.data.items;
+  assert.deepEqual([item.iiko_product_id, item.qty, item.unit, item.price, item.package_conversion], [undefined, 1, 'шт', 5200, undefined]);
+});
+
+test('choosing a product fills only its own line', async t => {
+  const { photo, workflow } = setup(t);
+  const { invoiceId, version, data } = await photo(invoice(FARM, [line('Крупа белая 5 кг'), line('Сметана')]));
+  assert.equal(data.items[0].iiko_product_id, undefined);
+  const form = structuredClone(data);
+  Object.assign(form.items[0], { iiko_product_id: 'rice', iiko_product_name: 'Рис 20 кг' });
+  form.items[1] = line('Сметана', { iiko_product_id: 'cream', iiko_product_name: 'Сметана' });
+  const filled = await workflow.prefillEditor(invoiceId, { version, data: form, index: 0 });
+  assert.ok(filled.success);
+  assert.deepEqual(filled.data.items.map(i => [i.iiko_product_id, i.qty, i.unit]), [['rice', 10, 'кг'], ['cream', 2, 'шт']]);
+  assert.equal((await workflow.prefillEditor(invoiceId, { version, data: form, index: 9 })).success, false);
+});
+
+test('an unavailable catalog leaves the form alone', async t => {
+  const { photo, workflow, iiko } = setup(t);
+  const { invoiceId, version, data } = await photo(invoice(FARM, [line('Сметана')]));
+  iiko.setProducts([]);
+  const filled = await workflow.prefillEditor(invoiceId, { version, data: { ...data, supplier: 'Food Line' } });
+  assert.equal(filled.success, false);
+});
+
+test('naming a supplier in chat fills the lines in one undoable edit and confirms a guess', async t => {
+  const { photo, sent, workflow, repo, aiEdit } = setup(t);
+  sent(...approvedFillet(FARM, '01.12.2026'));
+  const source = [line('Филе упаковка', { qty: 1, price: 5200, sum: 5200 })];
+  const { invoiceId } = await photo(invoice('Неизвестный', source));
+  const edit = await workflow.applyHybridEdit(invoiceId, 'поставщик: ферма');
+  assert.ok(edit.success, edit.message);
+  assert.deepEqual([edit.data!.supplier, edit.data!.items[0].qty, edit.data!.items[0].unit], [FARM, 10, 'кг']);
+  assert.ok(workflow.undoEdit(invoiceId).success);
+  assert.deepEqual([repo.getInvoiceData(invoiceId)!.supplier, repo.getInvoiceData(invoiceId)!.items[0].qty], ['Неизвестный', 1]);
+
+  const guessed = await photo(invoice('ИП Озодов', [line('Рис 20 кг')]));
+  assert.ok(repo.getInvoiceData(guessed.invoiceId)!.supplier_guess);
+  // The model returns plain fields only; the marks must not disappear with an unrelated edit.
+  aiEdit(invoice(OZDOEV, [line('Рис 20 кг', { qty: 40, unit: 'кг', price: 19, sum: 760 })], { notes: 'срочно' }));
+  assert.ok((await workflow.applyHybridEdit(guessed.invoiceId, 'добавь пометку что накладная срочная пожалуйста')).success);
+  const kept = repo.getInvoiceData(guessed.invoiceId)!;
+  assert.ok(kept.supplier_guess);
+  assert.equal(kept.items[0].package_conversion?.guess, 'name');
+  assert.ok((await workflow.applyHybridEdit(guessed.invoiceId, `поставщик: ${OZDOEV}`)).success);
+  assert.equal(repo.getInvoiceData(guessed.invoiceId)!.supplier_guess, undefined);
+});

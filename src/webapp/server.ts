@@ -197,6 +197,7 @@ export function createWebAppRequestHandler(
     const sentDocuments = (req.method === 'GET' || req.method === 'POST') && pathname.match(/^\/api\/invoice\/(\d+)\/iiko$/);
     const rejectMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/reject$/);
     const reprocessMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/reprocess$/);
+    const prefillMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/prefill$/);
     const mergeMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/merge$/);
     const deleteMappingRoute = req.method === 'DELETE' && pathname === '/api/mappings';
     const batchSentCheckRoute = req.method === 'POST' && pathname === '/api/invoices/check-sent';
@@ -449,6 +450,21 @@ export function createWebAppRequestHandler(
         if (!(err instanceof SyntaxError)) throw err;
         sendJson(res, 400, { success: false, message: 'Не удалось прочитать данные накладной' });
       }
+      return;
+    }
+
+    // 6.1. POST /api/invoice/:id/prefill — complete the unsaved form after a supplier or product choice
+    if (prefillMatch) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(await readRequestBody(req));
+      } catch (err) {
+        if (!(err instanceof RequestBodyTooLarge) && !(err instanceof SyntaxError)) throw err;
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: 'Не удалось прочитать данные накладной' });
+        return;
+      }
+      const filled = await workflow.prefillEditor(Number(prefillMatch[1]), payload);
+      sendJson(res, filled.success ? 200 : filled.notFound ? 404 : 409, filled);
       return;
     }
 

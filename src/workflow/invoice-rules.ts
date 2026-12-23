@@ -25,11 +25,21 @@ export function currentPackageSuggestion(item: InvoiceItem, supplier: string) {
     && suggestion.sourceUnit === item.unit && suggestion.sourceQty === item.qty ? suggestion : undefined;
 }
 
-/** Restore document quantities when the draft is switched to a different supplier. */
-export function removePreviousSupplierRules(data: InvoiceData, previousSupplier: string): InvoiceData {
-  if (normalizeIikoName(data.supplier) === normalizeIikoName(previousSupplier)) return data;
+/** The bot chose this supplier and nobody has confirmed it. A repeated approved correction counts as checked. */
+export function hasUncheckedSupplier(data: InvoiceData): boolean {
+  return Boolean(data.supplier_guess && data.supplier_guess.name === data.supplier && data.supplier_guess.source !== 'correction');
+}
+
+/** Restore document quantities when the draft is switched to a different supplier. A package the user chose stays. */
+export function removePreviousSupplierRules(input: InvoiceData, previousSupplier: string): InvoiceData {
+  const { rules_supplier: applied = previousSupplier, ...data } = input;
+  if (normalizeIikoName(data.supplier) === normalizeIikoName(applied)) return data;
   return { ...data, items: data.items.map(item => {
-    const conversion = currentPackageConversion(item, previousSupplier);
+    const conversion = currentPackageConversion(item, applied);
+    if (conversion?.manual) {
+      return { ...item, supplier_price: undefined, package_conversion: { ...conversion, supplier: data.supplier },
+        iiko_mapping_scope: item.iiko_mapping_scope && 'invoice' as const };
+    }
     const source = conversion ? { qty: conversion.sourceQty, unit: conversion.sourceUnit,
       price: lineSum(item) / conversion.sourceQty, package_conversion: undefined } : {};
     const product = item.iiko_mapping_scope === 'supplier'
@@ -66,7 +76,8 @@ export function normalizeInvoiceData(data: InvoiceData, previous?: InvoiceData):
     };
   });
 
-  const candidate = { ...data, warehouse: fallbackWh, items };
+  const { rules_supplier: _applied, supplier_guess: guess, ...fields } = data;
+  const candidate = { ...fields, ...(guess?.name === data.supplier ? { supplier_guess: guess } : {}), warehouse: fallbackWh, items };
   const parsed = InvoiceDataSchema.safeParse(candidate);
   return parsed.success ? parsed.data : candidate;
 }
@@ -100,6 +111,7 @@ export function hasInvoiceChanged(prev: InvoiceData, next: InvoiceData): boolean
   return (
     haveItemsChanged(next.items, prev.items) ||
     next.supplier !== prev.supplier ||
+    Boolean(next.supplier_guess) !== Boolean(prev.supplier_guess) ||
     next.supplier_invoice_number !== prev.supplier_invoice_number ||
     next.date !== prev.date ||
     next.warehouse !== prev.warehouse ||
