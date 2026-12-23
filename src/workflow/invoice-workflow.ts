@@ -92,6 +92,12 @@ export interface EditorInvoice {
   recentInvoices: ReturnType<InvoicesRepository['getRecentInvoicesWithData']>;
   householdRoots: readonly string[];
   hasPhoto: boolean;
+  /** Invoice ids whose photos belong to this invoice: its own and those of merged sheets. */
+  photoSheets: number[];
+  /** Assembled from several sheets: recognizing one photo again would lose the others. */
+  merged?: true;
+  /** This sheet was closed because it was merged into another invoice. */
+  mergedInto?: number;
   /** Send back on save: a save based on an outdated version is refused. */
   version: string;
   /** Confirmed and waiting for iiko to become reachable. */
@@ -725,6 +731,9 @@ export class InvoiceWorkflow {
       recentInvoices: this.repo.getRecentInvoicesWithData(15),
       householdRoots: HOUSEHOLD_KEYWORD_ROOTS,
       hasPhoto: this.hasPhoto(domain),
+      photoSheets: this.photoSheets(id),
+      ...(this.repo.getMergedSheets(id).length ? { merged: true as const } : {}),
+      ...(invoice.merged_into ? { mergedInto: invoice.merged_into } : {}),
       version: invoiceVersion(domain.invoice.raw_json),
       ...(this.sendQueue.has(id) ? { queued: true as const } : {})
     };
@@ -783,6 +792,9 @@ export class InvoiceWorkflow {
     if (!domain) return { success: false, message: 'Накладная не найдена в базе' };
     if (domain.invoice.status !== 'pending' || domain.invoice.iiko_kitchen_document) {
       return { success: false, message: 'Повторное распознавание доступно только для черновика в работе.' };
+    }
+    if (this.repo.getMergedSheets(invoiceId).length) {
+      return { success: false, message: 'Накладная собрана из нескольких листов. Повторное распознавание убрало бы позиции остальных, поэтому оно недоступно.' };
     }
     if (options?.expectedVersion !== undefined && !isCurrentVersion(domain.invoice.raw_json, options.expectedVersion)) {
       return { success: false, stale: true, message: 'Накладная изменилась. Обновите редактор перед перераспознаванием.' };
@@ -1102,8 +1114,14 @@ export class InvoiceWorkflow {
     return this.repo.getInvoice(invoiceId)?.invoice.photo_file_id || null;
   }
 
+  /** Invoices whose photos show this one: itself, then the sheets merged into it. */
+  photoSheets(invoiceId: number): number[] {
+    return [invoiceId, ...this.repo.getMergedSheets(invoiceId)]
+      .filter(id => this.getPhotoFileId(id) || this.getPhotoPath(id));
+  }
+
   private hasPhoto(domain: InvoiceDomainRecord): boolean {
-    return Boolean(domain.invoice.photo_file_id || this.getPhotoPath(domain.invoice.id));
+    return Boolean(domain.invoice.photo_file_id || this.photoSheets(domain.invoice.id).length);
   }
 
   /**
@@ -1124,7 +1142,12 @@ export class InvoiceWorkflow {
     }
 
     const session = this.repo.editSessions.get(input.userId);
-    return session?.chatId === input.chatId ? session.invoiceId : null;
+    if (session?.chatId !== input.chatId) return null;
+    // The invoice may have been sent or closed from the Mini App or by a colleague meanwhile.
+    const status = this.repo.getInvoice(session.invoiceId)?.invoice.status;
+    if (status !== 'pending' && status !== 'confirmed') return null;
+    this.repo.editSessions.touch(input.userId);
+    return session.invoiceId;
   }
 
   updateInvoiceTelegramMessage(invoiceId: number, chatId: number, cardMessageId: number): boolean {

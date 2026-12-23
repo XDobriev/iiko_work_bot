@@ -106,6 +106,13 @@ export function createRejectedKeyboard(invoiceId: number, hasPhoto?: boolean): I
   return hasPhoto ? new InlineKeyboard().text('🖼 Фото', `view_photo:${invoiceId}`) : undefined;
 }
 
+/** Status line of a closed invoice: a sheet merged into another one was not rejected. */
+export function closedStatusText(invoice: { merged_into?: number | null }): string {
+  return invoice.merged_into
+    ? `📎 <b>Объединена с накладной #${invoice.merged_into}.</b> Все позиции теперь там.`
+    : '❌ <b>Накладная отклонена.</b>';
+}
+
 export function createRejectConfirmKeyboard(invoiceId: number): InlineKeyboard {
   return new InlineKeyboard()
     .text('Да, отклонить', `reject_yes:${invoiceId}`)
@@ -208,7 +215,8 @@ export async function showMiniAppInvoiceRejected(
   if (!card) return;
   const { telegram_chat_id: chatId, card_message_id: messageId } = card.domain.invoice;
   if (!chatId) return;
-  const text = `${clampTelegramHtml(card.cardText, 3500)}\n\n❌ <b>Накладная отклонена.</b>`;
+  const status = closedStatusText(card.domain.invoice);
+  const text = `${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`;
   const reply_markup = createRejectedKeyboard(invoiceId, card.hasPhoto);
   if (messageId) {
     try {
@@ -218,7 +226,7 @@ export async function showMiniAppInvoiceRejected(
       if (err instanceof Error && err.message.includes('message is not modified')) return;
     }
   }
-  await bot.api.sendMessage(chatId, `❌ <b>Накладная #${invoiceId} отклонена.</b>`, { parse_mode: 'HTML', reply_markup }).catch(() => {});
+  await bot.api.sendMessage(chatId, `<b>#${invoiceId}</b> · ${status}`, { parse_mode: 'HTML', reply_markup }).catch(() => {});
 }
 
 /** Tells the chat that drafts of a sent invoice were rewritten from the Mini App. */

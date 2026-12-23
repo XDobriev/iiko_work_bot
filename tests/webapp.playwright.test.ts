@@ -1142,3 +1142,61 @@ test('Playwright: Mini App opens Personal Cabinet without invoiceId, rotates pho
   await page.locator('#btn-open-cabinet').click();
   await page.locator('#cabinet-view:not([hidden])').waitFor({ timeout: 5000 });
 });
+
+test('Playwright: a merged invoice lets the user switch between the photos of its sheets', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (name: string) => repo.saveInvoice({
+    date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name, qty: 1, price: 100, sum: 100, unit: 'кг', warehouse: 'kitchen' }]
+  }, { photoFileId: `photo-${name}` }).invoiceId;
+  const [first, second] = [save('Лук'), save('Мясо')];
+  assert.equal(workflow.mergeInvoices(first, second).success, true);
+
+  const requested: string[] = [];
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async fileId => {
+      requested.push(fileId);
+      return Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+    }
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${first}`);
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('#photo-sheets button').count(), 2);
+  assert.equal(await page.locator('#photo-reprocess').isHidden(), true, 'recognizing one sheet would drop the other');
+  await page.locator('#photo-rotate-right').click();
+
+  await page.getByRole('button', { name: 'Лист 2' }).click();
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  assert.deepEqual(requested, ['photo-Лук', 'photo-Мясо']);
+  assert.equal(await page.getByRole('button', { name: 'Лист 2' }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('#invoice-photo').evaluate(el => (el as HTMLElement).style.transform), '', 'each sheet keeps its own rotation');
+
+  await page.goto(`${webAppOrigin}/?invoiceId=${second}`);
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  assert.match(await page.locator('#status-badge').innerText(), new RegExp(`Объединена с #${first}`, 'i'));
+  assert.equal(await page.locator('#photo-sheets').isHidden(), true);
+});
+
+test('Playwright: notifications are visible in the cabinet, where the editor is hidden', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const workflow = new InvoiceWorkflow({ repo: new InvoicesRepository(db), iiko: new InMemoryIikoTransport() });
+  workflow.saveProductMapping('Лук крупный', 'Лук репчатый', 'onion');
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-cabinet-toast';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  page.on('dialog', dialog => dialog.accept());
+  await page.goto(`${webAppOrigin}/`);
+  await page.getByRole('button', { name: 'Сопоставления' }).click();
+  await page.locator('[data-del-mapping]').click();
+  await page.locator('#toast.show').waitFor({ state: 'visible', timeout: 5000 });
+  assert.match(await page.locator('#toast').innerText(), /Сопоставление удалено/);
+});

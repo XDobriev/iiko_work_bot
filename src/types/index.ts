@@ -109,6 +109,8 @@ export interface InvoiceRecord {
   card_message_id?: number | null;
   photo_file_id?: string | null;
   local_photo_path?: string | null;
+  /** The invoice this sheet was merged into; such a sheet is closed with status 'rejected'. */
+  merged_into?: number | null;
   raw_json?: string | null;
   model_used?: string | null;
   created_at: string;

@@ -110,13 +110,16 @@ export function prepareOcrDataset(options: PrepareOptions) {
     const photoColumns = ['recognition_source', 'photo_file_id', 'local_photo_path'].filter(column => columns.has(column));
     if (photoColumns.length && columns.has('restaurant_id') && columns.has('iiko_document_id')) {
       const repo = new InvoicesRepository(db);
+      // One photo cannot be the source of an invoice assembled from several sheets.
+      const singleSheet = columns.has('merged_into')
+        ? 'AND id NOT IN (SELECT merged_into FROM invoices WHERE merged_into IS NOT NULL)' : '';
       const recognition = columns.has('recognition_source') ? 'recognition_source' : 'NULL AS recognition_source';
       const invoices = db.prepare(`
         SELECT id, ${recognition} FROM invoices
         WHERE restaurant_id = ? AND status = 'synced' AND iiko_document_id IS NOT NULL
           AND (${photoColumns.map(column => `NULLIF(trim(${column}), '') IS NOT NULL`).join(' OR ')})
           AND trim(iiko_document_id) <> '' AND iiko_document_id NOT LIKE '%MOCK-%'
-          AND iiko_document_id NOT LIKE '%(Хоз склад:%'
+          AND iiko_document_id NOT LIKE '%(Хоз склад:%' ${singleSheet}
         ORDER BY id DESC
       `).all(restaurantId) as Array<{ id: number; recognition_source: string | null }>;
       stats.approvedInvoices = invoices.length;

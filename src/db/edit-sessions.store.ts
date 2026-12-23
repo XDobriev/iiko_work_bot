@@ -1,5 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 
+/** Забытая правка не должна перехватывать новые сообщения, поэтому сессия живёт ограниченное время. */
+export const EDIT_SESSION_TTL_MINUTES = 30;
+
 /** Какую накладную сейчас правит пользователь (bot_edit_sessions). */
 export class EditSessionStore {
   constructor(private readonly db: DatabaseSync) {}
@@ -38,9 +41,9 @@ export class EditSessionStore {
     const stmt = this.db.prepare(`
       SELECT invoice_id, card_message_id, chat_id, edit_prompt_message_id
       FROM bot_edit_sessions
-      WHERE user_id = ?
+      WHERE user_id = ? AND updated_at >= datetime('now', 'localtime', ?)
     `);
-    const row = stmt.get(userId) as {
+    const row = stmt.get(userId, `-${EDIT_SESSION_TTL_MINUTES} minutes`) as {
       invoice_id: number;
       card_message_id: number;
       chat_id: number;
@@ -54,6 +57,11 @@ export class EditSessionStore {
       chatId: row.chat_id,
       editPromptMessageId: row.edit_prompt_message_id ?? undefined
     };
+  }
+
+  /** Продлевает сессию, которой пользуются. */
+  touch(userId: number): void {
+    this.db.prepare("UPDATE bot_edit_sessions SET updated_at = datetime('now', 'localtime') WHERE user_id = ?").run(userId);
   }
 
   delete(userId: number): boolean {

@@ -120,7 +120,7 @@ test('CSV export includes every line of the selected invoices and uses line ware
   const invoice: InvoiceData = {
     date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
     items: [
-      { name: 'Лук', qty: 1, price: 100.25, sum: 100.25, warehouse: 'kitchen' },
+      { name: 'Лук', qty: 1.25, price: 100.2, sum: 125.25, unit: 'кг', warehouse: 'kitchen' },
       { name: 'Перчатки', qty: 1, price: 35.40, sum: 35.40, warehouse: 'household' }
     ]
   };
@@ -129,9 +129,21 @@ test('CSV export includes every line of the selected invoices and uses line ware
   const [, ...rows] = repo.exportCsv(1).split('\r\n');
 
   assert.deepEqual(rows, [
-    `${invoiceId};"08.12.2026";"Ферма";Кухня;pending;;"Лук";1;100.25;100.25`,
-    `${invoiceId};"08.12.2026";"Ферма";Хоз склад;pending;;"Перчатки";1;35.4;35.4`
+    `${invoiceId};"08.12.2026";"Ферма";Кухня;В работе;;"Лук";1,25;"кг";100,2;125,25`,
+    `${invoiceId};"08.12.2026";"Ферма";Хоз склад;В работе;;"Перчатки";1;"";35,4;35,4`
   ]);
+});
+
+test('CSV export leaves rejected invoices out and does not let them use up the limit', () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const invoice: InvoiceData = { date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100 }] };
+  const { invoiceId } = repo.saveInvoice(invoice);
+  repo.updateInvoiceStatus(invoiceId, 'synced', '0901');
+  repo.updateInvoiceStatus(repo.saveInvoice(invoice).invoiceId, 'rejected');
+  const [, ...rows] = repo.exportCsv(1).split('\r\n');
+  assert.equal(rows.length, 1);
+  assert.ok(rows[0].startsWith(`${invoiceId};`) && rows[0].includes(';Создана в iiko;'), rows[0]);
 });
 
 test('CSV export treats spreadsheet formulas in supplier and product names as text', () => {

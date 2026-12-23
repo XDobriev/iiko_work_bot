@@ -73,6 +73,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
     local_photo_path: "TEXT",
     raw_json: "TEXT",
     recognition_source: 'TEXT',
+    merged_into: 'INTEGER',
     model_used: "TEXT"
   };
 
@@ -181,6 +182,7 @@ export function getDatabase(customPath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_invoices_supplier ON invoices(supplier);
     CREATE INDEX IF NOT EXISTS idx_invoices_date ON invoices(date);
     CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
+    CREATE INDEX IF NOT EXISTS idx_invoices_merged ON invoices(merged_into) WHERE merged_into IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_invoices_restaurant ON invoices(restaurant_id);
     CREATE INDEX IF NOT EXISTS idx_invoices_telegram_input ON invoices(telegram_chat_id, telegram_message_id);
 

@@ -103,6 +103,8 @@
 
     .photo-toolbar[hidden] { display: none; }
 
+    .photo-toolbar button[aria-pressed="true"] { border-color: var(--text-color); font-weight: 600; }
+
     .photo-toolbar button, .reference-status button {
       padding: 5px 10px;
       border: 1px solid var(--border-color);
@@ -1405,6 +1407,7 @@
   <div class="container" id="editor-view">
     <details class="photo-review" id="photo-review" open hidden>
       <summary>Фото накладной</summary>
+      <div class="photo-toolbar" id="photo-sheets" role="group" aria-label="Листы накладной" hidden></div>
       <p id="photo-status" role="status"></p>
       <div class="photo-viewport" id="photo-viewport" hidden tabindex="0" role="region" aria-label="Область просмотра фото">
         <div class="photo-stage" id="photo-stage">
@@ -1559,18 +1562,18 @@
     </div>
     </main>
 
-    <!-- Toast Notification -->
-    <div id="toast" class="toast">
-      <span id="toast-icon">✅</span>
-      <span id="toast-text">Сохранено</span>
-    </div>
-
     <!-- Floating bottom bar -->
     <div class="bottom-bar" id="fallback-bottom-bar">
       <button type="button" class="btn-save-main" onclick="saveInvoice()">
         💾 Сохранить в iiko-bot
       </button>
     </div>
+  </div>
+
+  <!-- Toast Notification: outside both views, the cabinet hides the editor -->
+  <div id="toast" class="toast">
+    <span id="toast-icon">✅</span>
+    <span id="toast-text">Сохранено</span>
   </div>
 
   <datalist id="products-list"></datalist>
@@ -1670,6 +1673,9 @@
     let recognitionQueueCount = 0;
     let invoiceComparison = null;
     let invoiceHasPhoto = false;
+    let invoiceMerged = false; // assembled from several sheets
+    let mergedInto = null; // this sheet was closed because its lines moved to another invoice
+    let photoSheet = null; // the invoice whose photo is shown: itself or a merged sheet
     let cabinetMappingsData = null;
     let cabinetSentChecks = {};
     let cabinetLoaded = false;
@@ -3435,7 +3441,7 @@
     function renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument) {
       statusArgs = [status, iikoDocument, iikoKitchenDocument];
       const labels = {
-        synced: 'Создана в iiko', rejected: 'Отклонена',
+        synced: 'Создана в iiko', rejected: mergedInto ? `Объединена с #${mergedInto}` : 'Отклонена',
         needs_review: 'Проверьте в iikoWeb', unavailable: 'Недоступна'
       };
       isReadOnly = !iikoEditing && (Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly));
@@ -3467,7 +3473,7 @@
       const extraActions = document.getElementById('editor-extra-actions');
       if (extraActions) extraActions.hidden = !isEditablePending;
       const reprocessBtn = document.getElementById('photo-reprocess');
-      if (reprocessBtn) reprocessBtn.hidden = !(isEditablePending && invoiceHasPhoto);
+      if (reprocessBtn) reprocessBtn.hidden = !(isEditablePending && invoiceHasPhoto && !invoiceMerged);
       if (!isEditablePending) {
         const mergePanel = document.getElementById('merge-panel');
         if (mergePanel) mergePanel.hidden = true;
@@ -3796,7 +3802,7 @@
 
     function rotatePhoto(delta) {
       photoRotation = (photoRotation + delta + 360) % 360;
-      if (invoiceId) photoRotations.set(invoiceId, photoRotation);
+      if (photoSheet) photoRotations.set(photoSheet, photoRotation);
       applyPhotoTransform();
       haptic('light');
     }
@@ -3815,7 +3821,25 @@
       if (document.getElementById('photo-review')?.open && photoRotation) applyPhotoTransform();
     });
 
+    function renderPhotoSheets(sheets) {
+      const box = document.getElementById('photo-sheets');
+      box.hidden = sheets.length < 2;
+      box.replaceChildren(...(box.hidden ? [] : sheets).map((sheet, index) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = `Лист ${index + 1}`;
+        button.setAttribute('aria-pressed', String(index === 0));
+        button.onclick = () => {
+          for (const other of box.children) other.setAttribute('aria-pressed', String(other === button));
+          void loadInvoicePhoto(sheet, true);
+        };
+        return button;
+      }));
+      void loadInvoicePhoto(sheets[0], sheets.length > 0);
+    }
+
     async function loadInvoicePhoto(id, hasPhoto) {
+      photoSheet = hasPhoto ? id : null;
       photoRequest?.abort();
       const request = new AbortController();
       photoRequest = request;
@@ -3858,7 +3882,7 @@
     function cabinetStatusInfo(inv) {
       if (inv.queued) return { text: 'В очереди', cls: 'warning' };
       if (inv.status === 'synced') return { text: 'В iiko', cls: 'synced' };
-      if (inv.status === 'rejected') return { text: 'Отклонена', cls: 'rejected' };
+      if (inv.status === 'rejected') return { text: inv.mergedInto ? `Объединена с #${inv.mergedInto}` : 'Отклонена', cls: 'rejected' };
       if (inv.status === 'needs_review') return { text: 'Проверить в iiko', cls: 'warning' };
       if (inv.iikoKitchenDocument) return { text: 'Частично отправлена', cls: 'warning' };
       return { text: 'Черновик', cls: 'pending' };
@@ -4324,6 +4348,8 @@
           invoiceData = json.data;
           invoiceComparison = json.comparison || null;
           invoiceHasPhoto = Boolean(json.hasPhoto);
+          invoiceMerged = json.merged === true;
+          mergedInto = json.mergedInto || null;
           householdOnly = json.householdOnly === true;
           isQueued = json.queued === true;
           document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
@@ -4346,7 +4372,7 @@
           if (mergePanel) mergePanel.hidden = true;
           renderSupplierStatus();
           resetSentInvoice(json.status);
-          void loadInvoicePhoto(invoiceId, invoiceHasPhoto);
+          renderPhotoSheets(json.photoSheets || (invoiceHasPhoto ? [invoiceId] : []));
           renderWarehouse();
           clearDirty(false);
           renderItems(json.status, json.iikoDocument, json.iikoKitchenDocument);

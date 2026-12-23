@@ -3,6 +3,7 @@ import type { InvoiceCard, InvoiceWorkflow } from '../workflow/invoice-workflow.
 import type { SyncInvoiceResult } from '../iiko/invoice-sync.js';
 import { clampTelegramHtml, escapeHtml } from './formatter.js';
 import {
+  closedStatusText,
   createIikoResumeKeyboard,
   createIikoReviewKeyboard,
   createInvoiceKeyboard,
@@ -83,7 +84,7 @@ export async function sendSavedInvoiceCard(
   const invoiceId = invoice.id;
   if (invoice.status === 'rejected' || invoice.status === 'synced') {
     const status = invoice.status === 'rejected'
-      ? '❌ <b>Отклонена</b>'
+      ? invoice.merged_into ? closedStatusText(invoice) : '❌ <b>Отклонена</b>'
       : `✅ <b>Документ в iiko:</b> ${escapeHtml(invoice.iiko_document_id || 'создан')}`;
     await reply(`${clampTelegramHtml(card.cardText, 3500)}\n\n${status}`, {
       parse_mode: 'HTML',
