@@ -90,6 +90,8 @@ export interface IikoTransport {
   /** Replaces the content of an existing draft. Never creates a document. */
   updateDraft?(id: string, draft: IikoDraft): Promise<IikoDraftResult>;
   clearProductsCache?(): void;
+  /** Rejects when iiko cannot be reached. */
+  checkConnection?(): Promise<void>;
 }
 
 export interface InMemoryIikoTransportOptions {
