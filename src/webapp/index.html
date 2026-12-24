@@ -4251,6 +4251,7 @@
         return new Option(label, String(inv.id));
       }));
       panel.hidden = false;
+      panel.scrollIntoView({ block: 'center' }); // it opens under the button, below the edge or behind the save bar
     }
 
     async function applyMergeInvoice() {
