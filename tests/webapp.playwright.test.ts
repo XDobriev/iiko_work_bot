@@ -3088,6 +3088,32 @@ test('Playwright: checking sent invoices goes on with the next ones instead of r
   assert.deepEqual(asked, [range(35, 21), range(20, 6), range(5, 1).concat(range(35, 26)), range(25, 11)]);
 });
 
+test('Playwright: a hanging iiko check gives its button back', async t => {
+  const { page, url } = await openSentInvoice(t, 'playwright-check-hangs');
+  // Minutes of patience for iiko become half a second, the other limits stay
+  await page.addInitScript('{ const timeout = AbortSignal.timeout; AbortSignal.timeout = ms => timeout.call(AbortSignal, ms >= 90000 ? 500 : ms); }');
+  let hanging = true;
+  await page.route(/\/iiko$|\/check-sent$/, route => hanging ? undefined : route.fallback());
+  await page.goto(url);
+  const check = page.locator('#iiko-check');
+  await page.locator('#iiko-state', { hasText: 'Не удалось проверить' }).waitFor({ timeout: 5000 });
+  assert.equal(await check.isEnabled(), true);
+  hanging = false;
+  await check.click();
+  await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor({ timeout: 5000 });
+
+  hanging = true;
+  await page.goto(`${webAppOrigin}/?view=cabinet`);
+  await page.locator('.cabinet-tab[data-filter="synced"]').click();
+  const batch = page.locator('#btn-check-sent-batch');
+  await batch.click();
+  await page.locator('#toast-text', { hasText: 'Ошибка сети при сверке' }).waitFor({ timeout: 5000 });
+  assert.equal(await batch.isEnabled(), true);
+  hanging = false;
+  await batch.click();
+  await page.locator('#toast-text', { hasText: 'Сверено накладных: 1' }).waitFor({ timeout: 5000 });
+});
+
 test('Playwright: checking sent invoices tells when iiko did not answer', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

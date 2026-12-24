@@ -3748,7 +3748,7 @@
       document.getElementById('iiko-differences').replaceChildren();
       let check;
       try {
-        const response = await apiFetch(`/api/invoice/${id}/iiko`);
+        const response = await apiFetch(`/api/invoice/${id}/iiko`, timeLimit(90)); // the server itself waits for iiko
         check = await response.json();
       } catch {
         check = { success: false, message: 'Не удалось проверить документ в iiko. Проверьте соединение.' };
@@ -4657,6 +4657,7 @@
       btn.textContent = '⏳ Сверяем с iiko…';
       try {
         const res = await apiFetch('/api/invoices/check-sent', {
+          ...timeLimit(180), // up to 15 documents one by one, read only
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ invoiceIds: sentIds })
