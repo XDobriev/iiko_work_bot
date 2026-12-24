@@ -279,6 +279,7 @@
 
     input, select, .item-name-input {
       width: 100%;
+      min-height: 44px; /* a finger needs 44px; checkboxes reset it below */
       background: #121215;
       border: 1px solid var(--border-color);
       color: var(--text-color);
@@ -382,6 +383,7 @@
       font-weight: 600;
       font-size: 14px;
       line-height: 1.35;
+      padding-block: 11px; /* one line stays in the middle of 44px */
       flex: 1;
       display: block;
       resize: none;
@@ -893,6 +895,7 @@
       cursor: pointer;
     }
     .item-reviewed input { width: 18px; height: 18px; accent-color: #d4a373; }
+    input[type="checkbox"] { min-height: 0; }
 
     /* Toast Notification */
     .toast {
