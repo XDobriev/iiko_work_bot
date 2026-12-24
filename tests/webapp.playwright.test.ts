@@ -2748,6 +2748,13 @@ test('Playwright: every cabinet tab is visible without scrolling sideways', asyn
     assert.deepEqual(cut, [], `${width}px`);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
   }
+  // The open tab is told by more than its color
+  const tabs = page.getByRole('group', { name: 'Какие накладные показать' });
+  for (const name of ['Все', 'В работе', 'Отправленные', 'Отклонённые', 'Сопоставления', 'Все']) {
+    await tabs.getByRole('button', { name }).click();
+    const open = await tabs.getByRole('button', { pressed: true }).allInnerTexts();
+    assert.deepEqual(open.map(text => text.replace(/ \(\d+\)$/, '')), [name]);
+  }
 });
 
 test('Playwright: closing an invoice returns to the same place in the list', async t => {

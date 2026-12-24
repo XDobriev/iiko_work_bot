@@ -1532,12 +1532,12 @@
         <h1 class="cabinet-title" id="cabinet-title">Накладные</h1>
       </div>
       <div class="cabinet-queue-banner" id="cabinet-queue-banner" hidden role="status"></div>
-      <div class="cabinet-tabs" id="cabinet-tabs" role="tablist">
-        <button type="button" class="cabinet-tab active" data-filter="all" onclick="setCabinetFilter('all')">Все</button>
-        <button type="button" class="cabinet-tab" data-filter="work" onclick="setCabinetFilter('work')">В работе</button>
-        <button type="button" class="cabinet-tab" data-filter="synced" onclick="setCabinetFilter('synced')">Отправленные</button>
-        <button type="button" class="cabinet-tab" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
-        <button type="button" class="cabinet-tab" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
+      <div class="cabinet-tabs" id="cabinet-tabs" role="group" aria-label="Какие накладные показать">
+        <button type="button" class="cabinet-tab active" aria-pressed="true" data-filter="all" onclick="setCabinetFilter('all')">Все</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="work" onclick="setCabinetFilter('work')">В работе</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="synced" onclick="setCabinetFilter('synced')">Отправленные</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
       </div>
       <input type="search" id="cabinet-search" aria-label="Поиск в кабинете" placeholder="Поиск по поставщику, № или дате…" autocomplete="off" oninput="onCabinetSearch(this.value)">
       <div class="cabinet-actions-bar" id="cabinet-sent-actions" hidden>
@@ -4484,7 +4484,9 @@
     function setCabinetFilter(filter) {
       cabinetFilter = filter;
       document.querySelectorAll('#cabinet-tabs .cabinet-tab').forEach(btn => {
-        btn.classList.toggle('active', btn.getAttribute('data-filter') === filter);
+        const active = btn.getAttribute('data-filter') === filter;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
       });
       const searchInput = document.getElementById('cabinet-search');
       if (searchInput) {
