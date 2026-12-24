@@ -3088,6 +3088,38 @@ test('Playwright: checking sent invoices goes on with the next ones instead of r
   assert.deepEqual(asked, [range(35, 21), range(20, 6), range(5, 1).concat(range(35, 26)), range(25, 11)]);
 });
 
+test('Playwright: photos of the list give way to an opened invoice and load after coming back', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const [other, opened] = ['ООО Ферма', 'Рыбный мир'].map((supplier, index) => repo.saveInvoice({ date: '16.11.2026', supplier,
+    warehouse: 'kitchen', total_written: null, items: [] }, { photoFileId: `photo-${index}` }).invoiceId);
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  });
+  let slow = true;
+  let started = () => {};
+  const asked = new Promise<void>(resolve => { started = resolve; });
+  await page.route('**/api/invoice/*/photo', route => {
+    if (!slow) return route.fallback();
+    if (route.request().url().endsWith(`/${other}/photo`)) started();
+  });
+  await page.goto(`${webAppOrigin}/?view=cabinet`);
+  await page.locator('.cabinet-card').first().waitFor();
+  await asked;
+  const stopped = page.waitForEvent('requestfailed', { predicate: request => request.url().endsWith(`/${other}/photo`), timeout: 5000 });
+  await page.locator(`.cabinet-card[data-invoice-id="${opened}"]`).click();
+  await stopped;
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('#supplier-input')?.value === 'Рыбный мир');
+  slow = false;
+  await page.locator('#btn-open-cabinet').click();
+  for (const id of [other, opened]) await page.locator(`img.cabinet-thumb[data-thumb-id="${id}"][src^="blob:"]`).waitFor({ timeout: 5000 });
+});
+
 test('Playwright: a hanging iiko check gives its button back', async t => {
   const { page, url } = await openSentInvoice(t, 'playwright-check-hangs');
   // Minutes of patience for iiko become half a second, the other limits stay

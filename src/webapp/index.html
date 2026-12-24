@@ -1857,6 +1857,7 @@
     const cabinetThumbUrls = new Map();
     const cabinetThumbInFlight = new Set();
     let cabinetThumbObserver = null;
+    let cabinetThumbAbort = new AbortController();
 
     function revokeCabinetThumb(id) {
       const oldUrl = cabinetThumbUrls.get(id);
@@ -4709,8 +4710,9 @@
       }
       if (cabinetThumbInFlight.has(id)) return;
       cabinetThumbInFlight.add(id);
+      const { signal } = cabinetThumbAbort;
       try {
-        const res = await apiFetch(`/api/invoice/${id}/photo`);
+        const res = await apiFetch(`/api/invoice/${id}/photo`, { signal });
         if (!res.ok) {
           if (imgEl.isConnected) imgEl.hidden = true;
           return;
@@ -4726,7 +4728,10 @@
           el.src = url;
         });
       } catch {
-        if (imgEl.isConnected) imgEl.hidden = true;
+        if (!imgEl.isConnected) return;
+        // Interrupted by an opened invoice: asked again when the list is back on the screen
+        if (signal.aborted) cabinetThumbObserver?.observe(imgEl);
+        else imgEl.hidden = true;
       } finally {
         cabinetThumbInFlight.delete(id);
       }
@@ -4932,7 +4937,12 @@
 
     function showView(view) {
       const changed = currentView !== view;
-      if (changed && currentView === 'cabinet') cabinetScroll = window.scrollY;
+      if (changed && currentView === 'cabinet') {
+        cabinetScroll = window.scrollY;
+        // The list shows full size photos: they must not slow down the invoice being opened
+        cabinetThumbAbort.abort();
+        cabinetThumbAbort = new AbortController();
+      }
       currentView = view;
       const isCabinet = view === 'cabinet';
       document.getElementById('cabinet-view').hidden = !isCabinet;
