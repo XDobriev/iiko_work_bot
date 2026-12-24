@@ -5,12 +5,13 @@ import { choosePackage, collectSupplierObservations, packageVariants, type Packa
 import type { ConfirmedSupplierPhoto } from '../src/db/invoices.repo.js';
 import type { InvoiceItem } from '../src/types/index.js';
 
-const variant = (unitsPerPackage: number, unitPrice: number, dates = 2): PackageVariant => ({ unitsPerPackage, targetUnit: 'кг', dates, unitPrice });
+const variant = (unitsPerPackage: number, unitPrice: number, dates = 2): PackageVariant => ({ unitsPerPackage, targetUnit: 'кг', dates, unitPrice, own: true });
 const bucket = variant(2.5, 152);
 /** «2,5 без пометки», «2,5 ?», «2,5 цена?» or the list of options. */
 const outcome = (variants: PackageVariant[], sum: number, amount?: number) => {
   const choice = choosePackage(variants, { qty: 2, sum, amount });
   if (!choice) return undefined;
+  if (choice.kind === 'weighed') return 'weighed';
   if (choice.kind === 'choose') return choice.variants.map(v => v.unitsPerPackage);
   return `${choice.variant.unitsPerPackage}${choice.sure ? '' : choice.priceDiffers ? ' цена?' : ' ?'}`;
 };
@@ -44,9 +45,21 @@ test('the price picks one of several packages, an unclear choice stays with the 
   assert.deepEqual(outcome([bucket, big], 20000), [2.5, 10]);
 });
 
-test('the weight written on the paper beats the memory', () => {
-  assert.equal(outcome([bucket], 760, 5), undefined);
-  assert.equal(outcome([variant(2, 190), variant(4, 95)], 760, 4), '4');
+test('the weight written on the paper beats what was seen under other names', () => {
+  const other = (v: PackageVariant) => ({ ...v, own: false });
+  assert.equal(outcome([other(bucket)], 760, 5), undefined);
+  assert.equal(outcome([other(variant(2, 190)), other(variant(4, 95))], 760, 4), '4');
+  assert.equal(outcome([variant(6, 200)], 2400, 0.5), '6', 'approved for this very line');
+});
+
+test('a package seen only under another name or unit is used when the price fits', () => {
+  assert.equal(outcome([{ ...bucket, own: false }], 760), '2.5');
+  assert.equal(outcome([{ ...bucket, own: false }], 3000), undefined);
+});
+
+test('goods weighed at every delivery are not taken for packages', () => {
+  assert.equal(outcome([variant(5, 500), variant(8, 500, 1)], 5600), '5 ?', 'a size seen once means the weight varies');
+  assert.equal(outcome([variant(4, 500), variant(5, 500), variant(6, 500), variant(8, 500)], 5600), 'weighed');
 });
 
 let id = 0;
@@ -59,11 +72,17 @@ function delivery(date: string, factor: number, mark: Mark, extra: { name?: stri
   const base = { date, supplier: 'Ферма', warehouse: 'kitchen', total_written: null };
   return { id: ++id, date, source: JSON.stringify({ ...base, items: [{ name, qty: 2, unit, price, sum: 2 * price }] }), approved: JSON.stringify({ ...base, items: [item] }) } as ConfirmedSupplierPhoto;
 }
-const remembered = (history: ConfirmedSupplierPhoto[], through = 0) =>
-  packageVariants(collectSupplierObservations([...history].reverse()), 'cream', through).map(v => [v.unitsPerPackage, v.dates, v.unitPrice]);
+const remembered = (history: ConfirmedSupplierPhoto[], through = 0, sourceUnit = 'шт') =>
+  packageVariants(collectSupplierObservations([...history].reverse()), 'cream', { item: 'Сметана', sourceUnit }, () => through).map(v => [v.unitsPerPackage, v.dates, v.unitPrice]);
 
 test('the package belongs to the product, whatever the line and the package are called', () => {
   assert.deepEqual(remembered([delivery('01.12.2026', 2.5, 'typed'), delivery('05.12.2026', 2.5, 'manual', { name: 'Сметана 20%', unit: 'ведро' })]), [[2.5, 2, 152]]);
+});
+
+test('a box and a single package are different things', () => {
+  const history = [delivery('01.12.2026', 15, 'manual', { unit: 'ящ', price: 2280 }), delivery('02.12.2026', 2.5, 'manual')];
+  assert.deepEqual(remembered(history), [[2.5, 1, 152]]);
+  assert.deepEqual(remembered(history, 0, 'кор'), [[15, 1, 152]]);
 });
 
 test('a marked guess sent unchanged confirms the package, a silent one only refreshes the price', () => {

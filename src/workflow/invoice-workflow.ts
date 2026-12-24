@@ -136,6 +136,13 @@ export type InvoiceReports = Pick<
   'getDailyStats' | 'getRecentInvoices' | 'getInvoiceWorkList' | 'getSentInvoices' | 'exportCsv' | 'getModelStats'
 >;
 
+/** What approved invoices of the supplier teach; read from the database once per invoice. */
+interface SupplierMemory {
+  data: InvoiceData;
+  knowsSupplier: boolean;
+  observations?: ReturnType<typeof collectSupplierObservations>;
+}
+
 /**
  * Invoice lifecycle, organized by scenario:
  *  - intake: processPhotoInvoice / processVoiceInvoice
@@ -144,13 +151,6 @@ export type InvoiceReports = Pick<
  *  - iiko: confirmAndSync (IikoInvoiceSync behind an IikoTransport seam)
  *  - cards and reports for the bot
  */
-/** What approved invoices of the supplier teach; read from the database once per invoice. */
-interface SupplierMemory {
-  data: InvoiceData;
-  knowsSupplier: boolean;
-  observations?: ReturnType<typeof collectSupplierObservations>;
-}
-
 export class InvoiceWorkflow {
   private repo: InvoicesRepository;
   private recognizer: InvoiceRecognizer;
@@ -481,7 +481,10 @@ export class InvoiceWorkflow {
       item.iiko_mapping_scope = 'supplier';
       if (learned?.productId === product.id) {
         if (learned.warehouse) item.warehouse = learned.warehouse;
-        applySupplierPrice(item, learned);
+        // The last price per package says nothing about a package of another size.
+        const packages = remembered?.unitsPerPackage ? this.packagesOf(context, product.id, key) : [];
+        if (!remembered?.unitsPerPackage || (packages.length && packages.every(pack =>
+          pack.unitsPerPackage === remembered.unitsPerPackage && pack.targetUnit === remembered.targetUnit))) applySupplierPrice(item, learned);
       }
       if (remembered?.unitsPerPackage && remembered.targetUnit && this.isReadablePackage(item)
         && this.convertPackageLine(data.supplier, item, product, item.qty, item.unit!, remembered.unitsPerPackage, remembered.targetUnit)) return false;
@@ -501,8 +504,15 @@ export class InvoiceWorkflow {
   }
 
   private packagesOf(context: SupplierMemory, productId: string, key: SupplierItemKey) {
-    const through = Math.max(this.repo.getSupplierLearningReset(key)?.packageThrough ?? 0, this.repo.getPackageReset(key.supplier, productId));
-    return packageVariants(this.observationsOf(context), productId, through);
+    const forgottenProduct = this.repo.getPackageReset(key.supplier, productId);
+    const forgottenLines = new Map<string, number>();
+    return packageVariants(this.observationsOf(context), productId, key, ({ item, sourceUnit }) => {
+      const line = JSON.stringify([item, sourceUnit]);
+      if (!forgottenLines.has(line)) {
+        forgottenLines.set(line, this.repo.getSupplierLearningReset({ supplier: key.supplier, item, sourceUnit })?.packageThrough ?? 0);
+      }
+      return Math.max(forgottenProduct, forgottenLines.get(line)!);
+    });
   }
 
   /** A whole number of packages whose count, unit and sum are all clear on the photo. */
@@ -525,9 +535,11 @@ export class InvoiceWorkflow {
     const amount = amountInName(item.name, product.unit);
     const choice = choosePackage(variants, { qty: item.qty, sum: lineSum(item), amount });
     if (!choice) {
-      if (amount && convert(amount, variants[0].targetUnit)) item.package_conversion!.guess = 'name';
+      if (!amount) return true;
+      if (convert(amount, variants[0].targetUnit)) item.package_conversion!.guess = 'name';
       return false;
     }
+    if (choice.kind === 'weighed') return false;
     if (choice.kind === 'choose') {
       item.package_options = { supplier, productId: product.id, sourceUnit: item.unit, targetUnit: variants[0].targetUnit,
         units: choice.variants.map(pack => pack.unitsPerPackage) };
@@ -679,8 +691,11 @@ export class InvoiceWorkflow {
     const context: SupplierMemory = { data: { ...data, supplier: key.supplier }, knowsSupplier: true };
     const stored = this.repo.findSupplierRule(key);
     const learned = learnedSupplierRule(key, this.observationsOf(context), this.repo.getSupplierLearningReset(key), invoiceDate);
-    const productId = stored?.productId ?? learned?.productId ?? item.iiko_product_id;
-    return { stored, learned, productId, packages: productId ? this.packagesOf(context, productId, key) : [] };
+    // Packages belong to the product the line is bound to now, even if the rule names another one.
+    const bound = isLocalStandInId(item.iiko_product_id) ? undefined : item.iiko_product_id;
+    const ruleProductId = stored?.productId ?? learned?.productId ?? bound;
+    const productId = bound ?? ruleProductId;
+    return { stored, learned, ruleProductId, productId, packages: productId ? this.packagesOf(context, productId, key) : [] };
   }
 
   async describeSupplierRule(invoiceId: number, index: number, version: string): Promise<string> {
@@ -688,20 +703,22 @@ export class InvoiceWorkflow {
     const item = domain?.data.items[index];
     if (!domain || !item || !isCurrentVersion(domain.invoice.raw_json, version)) return 'Откройте свежую карточку и выберите строку заново.';
     const { key } = this.supplierLine(invoiceId, domain.data, item);
-    const { stored, learned, productId, packages } = this.supplierMemory(domain.data, item, key, domain.data.date);
+    const { stored, learned, ruleProductId, productId, packages } = this.supplierMemory(domain.data, item, key, domain.data.date);
     if (!stored && !learned && !packages.length) return `Для строки №${index + 1} пока нет правила.`;
-    const product = (await this.iikoSync.getProducts()).find(entry => entry.id === productId && !entry.isDeleted);
-    const name = product?.name || 'Товар сейчас не найден в каталоге iiko';
+    const products = (await this.iikoSync.getProducts()).filter(entry => !entry.isDeleted);
+    const product = products.find(entry => entry.id === productId);
+    const name = products.find(entry => entry.id === ruleProductId)?.name || 'Товар сейчас не найден в каталоге iiko';
     const amount = (units: number, unit?: string) => `${units.toLocaleString('ru-RU', { maximumFractionDigits: 10 })} ${unit}`;
-    const packing = stored?.unitsPerPackage ? [`1 ${key.sourceUnit} = ${amount(stored.unitsPerPackage, stored.targetUnit)}.`]
+    const label = productId === ruleProductId ? 'Фасовка' : `Фасовка товара «${product?.name || ''}»`;
+    const packing = stored?.unitsPerPackage && productId === ruleProductId ? [`1 ${key.sourceUnit} = ${amount(stored.unitsPerPackage, stored.targetUnit)}.`]
       : packages.map(pack => {
         const container = product?.containers?.find(c => c.id === pack.containerId && c.count === pack.unitsPerPackage);
         return `1 ${key.sourceUnit} = ${amount(pack.unitsPerPackage, pack.targetUnit)}. Проверено дат: ${pack.dates}. `
           + `Последняя цена ${roundMoney(pack.unitPrice)} ₽/${pack.targetUnit}.${container ? ' Тара iiko — ' + container.name : ''}`;
       });
-    const prior = learned?.productId === productId && learned?.prior
+    const prior = learned?.productId === ruleProductId && learned?.prior
       ? `\nЦена за ${key.sourceUnit} от ${learned.prior.date} — ${roundMoney(learned.prior.price)} ₽.` : '';
-    return `Поставщик: ${key.supplier}\nСтрока: ${key.item}\nТовар: ${name}${packing.map(text => `\nФасовка: ${text}`).join('')}${prior}`;
+    return `Поставщик: ${key.supplier}\nСтрока: ${key.item}\nТовар: ${name}${packing.map(text => `\n${label}: ${text}`).join('')}${prior}`;
   }
 
   async catalogProduct(id?: string): Promise<CatalogProduct | undefined> {
@@ -721,12 +738,13 @@ export class InvoiceWorkflow {
     }
     const { key, sourceQty } = this.supplierLine(invoiceId, domain.data, current);
     if ('forget' in edit) {
-      const { stored, learned, productId, packages } = this.supplierMemory(domain.data, current, key);
-      if (!packages.length && !stored?.unitsPerPackage && (edit.packageOnly || (!stored && !learned))) {
+      const { stored, learned, ruleProductId, productId, packages } = this.supplierMemory(domain.data, current, key);
+      const otherProduct = productId !== ruleProductId;
+      if (!packages.length && (otherProduct || !stored?.unitsPerPackage) && (edit.packageOnly || (!stored && !learned))) {
         return { success: false, message: 'Для этой строки и поставщика нет такого правила.' };
       }
       const message = edit.packageOnly ? 'Фасовка забыта. Связь с товаром iiko сохранена.' : 'Правило для следующих накладных удалено.';
-      return this.mutationEngine.applyCatalogEdit(invoiceId, version, domain.data, message, { forget: key, packageOnly: edit.packageOnly, productId });
+      return this.mutationEngine.applyCatalogEdit(invoiceId, version, domain.data, message, { forget: key, packageOnly: edit.packageOnly, productId, otherProduct });
     }
     if (edit.remember && (!key.supplier.trim() || normalizeIikoName(key.supplier) === 'не указан')) {
       return { success: false, message: 'Укажите поставщика перед сохранением правила.' };

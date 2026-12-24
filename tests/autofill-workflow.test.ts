@@ -314,3 +314,78 @@ test('choosing the product in the chat applies the remembered package', async t 
   assert.ok(chosen.success, chosen.message);
   assert.deepEqual(packed(repo.getInvoiceData(invoiceId)!.items[0]), [5, 'кг', 760, 2.5, undefined]);
 });
+
+/** What the photo said about one line and what the user approved. */
+const taught = (supplier: string, date: string, paper: InvoiceItem, approved: Partial<InvoiceItem>) =>
+  [invoice(supplier, [paper], { date }), invoice(supplier, [{ ...paper, ...approved }], { date })] as const;
+const both = ['01.12.2026', '05.12.2026'];
+
+test('pieces are never multiplied by the box this supplier also brings', async t => {
+  const { photo, sent } = setup(t, [{ id: 'cola', name: 'Кола', unit: 'шт' }]);
+  for (const date of both) sent(...taught(FARM, date, line('Кола', { unit: 'ящ', price: 600, sum: 1200 }),
+    { qty: 24, unit: 'шт', price: 50, iiko_product_id: 'cola', iiko_product_name: 'Кола' }));
+  const { data } = await photo(invoice(FARM, [line('Кола', { qty: 24, price: 50, sum: 1200 }), line('Кола', { unit: 'ящ', price: 600, sum: 1200 })]));
+  assert.deepEqual(data.items.map(packed), [[24, 'шт', 1200, undefined, undefined], [24, 'шт', 1200, 12, undefined]]);
+});
+
+test('a box approved for this line beats the size of one piece in its name', async t => {
+  const { photo, sent } = setup(t, [{ id: 'cream05', name: 'Сливки', unit: 'л' }]);
+  const paper = line('Сливки 0,5 л', { unit: 'ящ', price: 1200, sum: 2400 });
+  for (const date of both) sent(...taught(FARM, date, paper, { qty: 12, unit: 'л', price: 200, iiko_product_id: 'cream05', iiko_product_name: 'Сливки' }));
+  const { data } = await photo(invoice(FARM, [paper]));
+  assert.deepEqual(packed(data.items[0]), [12, 'л', 2400, 6, undefined]);
+});
+
+test('goods of a different weight every time are left for the user without a list of old weights', async t => {
+  const { photo, sent } = setup(t, [{ id: 'fish', name: 'Рыба', unit: 'кг' }]);
+  for (const [index, weight] of [4, 5, 6, 8].entries()) sent(...taught(FARM, `0${index + 1}.12.2026`, line('Рыба', { qty: 1, price: weight * 500, sum: weight * 500 }),
+    { qty: weight, unit: 'кг', price: 500, iiko_product_id: 'fish', iiko_product_name: 'Рыба' }));
+  const { data, cardText } = await photo(invoice(FARM, [line('Рыба', { qty: 1, price: 2800, sum: 2800 })]));
+  assert.deepEqual([...packed(data.items[0]), data.items[0].package_options], [1, 'шт', 2800, undefined, undefined, undefined]);
+  assert.match(cardText, /Сколько кг в одной шт\?/);
+});
+
+test('a package forgotten for one name before the product reset existed stays forgotten', async t => {
+  const { photo, sent, repo } = setup(t, plainCatalog);
+  sent(...creamSent('01.12.2026'));
+  sent(...creamSent('05.12.2026'));
+  const last = repo.getRecentInvoices(1)[0].id;
+  const db = (repo as unknown as { db: import('node:sqlite').DatabaseSync }).db;
+  db.prepare("INSERT INTO supplier_learning_resets VALUES ('ферма', 'сметана', 'ведро', 0, ?)").run(last);
+  const { data } = await photo(invoice(FARM, [line('Сметана', { unit: 'бан' })]));
+  assert.deepEqual(packed(data.items[0]), [2, 'бан', 760, undefined, undefined]);
+});
+
+test('forgetting works on the product the line is bound to now', async t => {
+  const { photo, sent, workflow, repo } = setup(t, [{ id: 'salmon', name: 'Семга', unit: 'кг' }, { id: 'trout', name: 'Форель', unit: 'кг' }]);
+  for (const date of both) {
+    sent(...taught(FARM, date, line('Рыба красная'), { qty: 10, unit: 'кг', price: 76, iiko_product_id: 'salmon', iiko_product_name: 'Семга' }));
+    sent(...taught(FARM, date, line('Форель'), { qty: 14, unit: 'кг', price: 760 / 14, iiko_product_id: 'trout', iiko_product_name: 'Форель' }));
+  }
+  const { invoiceId, version } = await photo(invoice(FARM, [line('Рыба красная')]));
+  const bound = await workflow.editCatalogLine(invoiceId, 0, version!, { productId: 'trout', remember: false });
+  assert.ok(bound.success, bound.message);
+  const now = () => repo.getInvoiceVersion(invoiceId)!;
+  assert.match(await workflow.describeSupplierRule(invoiceId, 0, now()), /1 шт = 7 кг/);
+  assert.ok((await workflow.editCatalogLine(invoiceId, 0, now(), { forget: true, packageOnly: true })).success);
+  const { data } = await photo(invoice(FARM, [line('Форель'), line('Рыба красная')]));
+  assert.deepEqual(data.items.map(packed), [[2, 'шт', 760, undefined, undefined], [10, 'кг', 760, 5, undefined]]);
+});
+
+test('a box of gloves does not switch off the approved glove rule', async t => {
+  const { photo, sent } = setup(t, [{ id: 'glove', name: '|Т| Перчатки черные', unit: 'шт' }]);
+  sent(...taught(OZDOEV, '01.12.2026', line('Перчатки черные', { qty: 1, unit: 'кор', price: 3000, sum: 3000 }),
+    { qty: 10, unit: 'шт', price: 300, iiko_product_id: 'glove', iiko_product_name: '|Т| Перчатки черные', warehouse: 'household' }));
+  const { data } = await photo(invoice(OZDOEV, [line('Перчатки L', { unit: 'уп', price: 300, sum: 600 })]));
+  assert.deepEqual([data.items[0].iiko_product_id, data.items[0].qty, data.items[0].unit, data.items[0].warehouse], ['glove', 2, 'шт', 'household']);
+});
+
+test('the last price of another package is not used with an explicitly saved one', async t => {
+  const { photo, sent, workflow } = setup(t, plainCatalog);
+  sent(...creamSent('01.12.2026'));
+  const first = await photo(invoice(FARM, [line('Сметана', { unit: 'ведро', price: 1400, sum: 2800 })]));
+  const saved = await workflow.editCatalogLine(first.invoiceId, 0, first.version!, { unitsPerPackage: 10, targetUnit: 'кг', remember: true });
+  assert.ok(saved.success, saved.message);
+  const { data } = await photo(invoice(FARM, [line('Сметана', { unit: 'ведро', price: 0, sum: 0, ocr_uncertain_fields: ['price', 'sum'] })]));
+  assert.deepEqual([data.items[0].price, data.items[0].sum, data.items[0].qty], [0, 0, 2]);
+});
