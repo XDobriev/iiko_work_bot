@@ -10,6 +10,7 @@
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
     :root {
+      color-scheme: dark; /* or the browser draws white checkboxes, arrows and lists for a light page */
       /* Beyni Craft Ledger Design System (Onyx & Bronze) */
       --bg-color: #101012;
       --secondary-bg: #17171a;
@@ -30,6 +31,9 @@
       --chip-bg: rgba(255, 255, 255, 0.04);
       --mono-font: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
       --font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      /* Fullscreen: the phone's status bar plus Telegram's own buttons over the page; Telegram sets and updates --tg-* */
+      --inset-top: calc(max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px)) + var(--tg-content-safe-area-inset-top, 0px));
+      scroll-padding-top: calc(12px + var(--inset-top));
     }
 
     * {
@@ -43,10 +47,21 @@
       font-family: var(--font-family);
       background-color: var(--bg-color);
       color: var(--text-color);
-      padding: calc(12px + env(safe-area-inset-top, 0px)) 14px calc(90px + env(safe-area-inset-bottom, 14px)) 14px;
+      padding: calc(12px + var(--inset-top)) 14px calc(90px + env(safe-area-inset-bottom, 14px)) 14px;
       line-height: 1.4;
       min-height: 100vh;
       -webkit-font-smoothing: antialiased;
+    }
+
+    /* Lines scrolled up do not show through behind Telegram's buttons */
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0 0 auto;
+      height: var(--inset-top);
+      background: var(--bg-color);
+      box-shadow: 0 -4px 0 var(--bg-color); /* no hairline at the very edge */
+      z-index: 90;
     }
 
     .container {
@@ -56,7 +71,7 @@
 
     .photo-review {
       position: sticky;
-      top: env(safe-area-inset-top, 0px);
+      top: var(--inset-top);
       z-index: 3;
       min-width: 0;
       margin-bottom: 12px;
@@ -151,7 +166,7 @@
         align-items: start;
       }
 
-      .photo-review { top: calc(12px + env(safe-area-inset-top, 0px)); }
+      .photo-review { top: calc(12px + var(--inset-top)); }
       .photo-viewport { max-height: min(74dvh, calc(100dvh - 200px)); }
       .editor-fields { min-width: 0; }
     }
@@ -279,6 +294,7 @@
 
     input, select, .item-name-input {
       width: 100%;
+      min-height: 44px; /* a finger needs 44px; checkboxes reset it below */
       background: #121215;
       border: 1px solid var(--border-color);
       color: var(--text-color);
@@ -320,6 +336,8 @@
       color: var(--hint-color);
       transition: all 0.15s ease;
     }
+
+    .wh-option span { display: block; font-variant-numeric: tabular-nums; }
 
     .wh-option.active {
       color: var(--text-color);
@@ -382,6 +400,7 @@
       font-weight: 600;
       font-size: 14px;
       line-height: 1.35;
+      padding-block: 11px; /* one line stays in the middle of 44px */
       flex: 1;
       display: block;
       resize: none;
@@ -575,7 +594,8 @@
     .mapping-save-checkbox-label {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 10px;
+      min-height: 44px; /* the whole line answers a tap */
       font-size: 12px;
       color: var(--hint-color);
       cursor: pointer;
@@ -583,17 +603,23 @@
     }
 
     .mapping-save-checkbox-label input {
-      width: 14px;
-      height: 14px;
+      flex: none;
+      width: 18px;
+      height: 18px;
+      accent-color: #d4a373;
     }
 
     /* Stepper & Inputs */
     .item-card-body {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: repeat(10, minmax(0, 1fr));
       gap: 8px;
       align-items: center;
     }
+    /* Quantity gets more room than the unit, so − and + fit a finger at 320px */
+    .item-card-body > * { grid-column: span 5; }
+    .item-card-body > .stepper-container { grid-column: span 6; }
+    .item-card-body > .unit-select { grid-column: span 4; }
 
     .stepper-container {
       display: flex;
@@ -610,7 +636,7 @@
       color: var(--btn-color);
       font-size: 15px;
       font-weight: 700;
-      flex: 0 1 40px;
+      flex: 0 1 48px;
       min-width: 0;
       height: 42px;
       cursor: pointer;
@@ -625,7 +651,7 @@
     }
 
     .stepper-input {
-      flex: 1 0 66px;
+      flex: 1 0 64px;
       min-width: 0;
       appearance: textfield; /* − and + are already there */
       -moz-appearance: textfield;
@@ -641,8 +667,6 @@
       color: var(--text-color);
       font-variant-numeric: tabular-nums;
     }
-
-    .stepper-input::-webkit-inner-spin-button, .stepper-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 
     .unit-select {
       padding: 4px 6px;
@@ -717,7 +741,8 @@
     }
     .amount-field .price-input-wrapper { min-width: 0; }
     .sum-input { color: var(--btn-color); }
-    .sum-input:invalid { border-color: var(--accent-house); }
+    :is(.sum-input, .price-input, #written-total-input, .catalog-unit input):invalid { border-color: var(--accent-house); }
+    .stepper-container:has(input:invalid) { border-color: var(--accent-house); }
     .amount-conflict.rounding { color: var(--hint-color); font-size: 12px; }
 
     /* Add Item Button */
@@ -763,6 +788,8 @@
 
     .summary-row {
       display: flex;
+      flex-wrap: wrap; /* a long total goes under its label as a whole */
+      column-gap: 10px;
       justify-content: space-between;
       align-items: center;
       margin-bottom: 4px;
@@ -780,7 +807,15 @@
       color: var(--btn-color);
       font-family: var(--mono-font);
       font-variant-numeric: tabular-nums;
+      margin-left: auto;
     }
+
+    /* A sum is never torn between lines, neither its thousands nor the ruble sign */
+    .summary-total-val, .summary-card b { white-space: nowrap; }
+    /* Each warehouse keeps its sum; on a narrow phone the second one takes its own line */
+    .summary-breakdown { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 6px; font-size: 13px; color: var(--hint-color); }
+    .summary-breakdown[hidden] { display: none; }
+    .summary-breakdown span { white-space: nowrap; }
 
     .written-warning {
       background: rgba(251, 191, 36, 0.12);
@@ -892,14 +927,17 @@
       font-size: 14px;
       cursor: pointer;
     }
-    .item-reviewed input { width: 18px; height: 18px; accent-color: #d4a373; }
+    .item-reviewed input { width: 18px; height: 18px; flex: none; accent-color: #d4a373; }
+    .item-reviewed:has(input:disabled) { color: var(--hint-color); cursor: default; }
+    .item-reviewed small { font-size: 12px; }
+    input[type="checkbox"] { min-height: 0; }
 
     /* Toast Notification */
     .toast {
       position: fixed;
-      top: calc(20px + env(safe-area-inset-top, 0px));
+      top: calc(20px + var(--inset-top));
       left: 50%;
-      transform: translate(-50%, calc(-100% - 24px - env(safe-area-inset-top, 0px)));
+      transform: translate(-50%, calc(-100% - 24px - var(--inset-top)));
       width: max-content;
       background: #17171a;
       border: 1px solid var(--border-color);
@@ -916,6 +954,11 @@
       gap: 8px;
       max-width: 90%;
     }
+
+    .toast:not(.show) { box-shadow: none; } /* a hidden one must not cast a shadow on the top edge */
+    #opening-note { pointer-events: none; }
+    #editor-view { transition: opacity 0.2s; }
+    #editor-view.opening { opacity: 0.45; }
 
     .toast.show {
       transform: translateX(-50%) translateY(0);
@@ -1027,6 +1070,9 @@
       cursor: pointer;
       white-space: nowrap;
     }
+
+    #cabinet-refresh-btn { min-width: 106px; } /* its label changes, the button must not jump */
+    #cabinet-refresh-btn[aria-busy] { opacity: 0.65; }
 
     .btn-back-cabinet:active {
       background: rgba(212, 163, 115, 0.16);
@@ -1500,20 +1546,20 @@
     <div class="cabinet-header">
       <div class="brand-bar">
         <span class="brand-title">БЕЙНИ • ЛИЧНЫЙ КАБИНЕТ</span>
-        <button type="button" class="btn-back-cabinet" id="cabinet-refresh-btn" onclick="refreshRecentInvoices(true)" aria-label="Обновить список">↻ Обновить</button>
+        <button type="button" class="btn-back-cabinet" id="cabinet-refresh-btn" onclick="refreshCabinet()" aria-label="Обновить список">↻ Обновить</button>
       </div>
       <div class="cabinet-title-row">
         <h1 class="cabinet-title" id="cabinet-title">Накладные</h1>
       </div>
       <div class="cabinet-queue-banner" id="cabinet-queue-banner" hidden role="status"></div>
-      <div class="cabinet-tabs" id="cabinet-tabs" role="tablist">
-        <button type="button" class="cabinet-tab active" data-filter="all" onclick="setCabinetFilter('all')">Все</button>
-        <button type="button" class="cabinet-tab" data-filter="work" onclick="setCabinetFilter('work')">В работе</button>
-        <button type="button" class="cabinet-tab" data-filter="synced" onclick="setCabinetFilter('synced')">Отправленные</button>
-        <button type="button" class="cabinet-tab" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
-        <button type="button" class="cabinet-tab" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
+      <div class="cabinet-tabs" id="cabinet-tabs" role="group" aria-label="Какие накладные показать">
+        <button type="button" class="cabinet-tab active" aria-pressed="true" data-filter="all" onclick="setCabinetFilter('all')">Все</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="work" onclick="setCabinetFilter('work')">В работе</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="synced" onclick="setCabinetFilter('synced')">Отправленные</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
+        <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
       </div>
-      <input type="search" id="cabinet-search" placeholder="Поиск по поставщику, № или дате…" autocomplete="off" oninput="onCabinetSearch(this.value)">
+      <input type="search" id="cabinet-search" enterkeyhint="search" aria-label="Поиск в кабинете" placeholder="Поиск: поставщик, № или дата" autocomplete="off" oninput="onCabinetSearch(this.value)">
       <div class="cabinet-actions-bar" id="cabinet-sent-actions" hidden>
         <button type="button" class="btn-back-cabinet" id="btn-check-sent-batch" onclick="checkSentStatusesInCabinet()">🔍 Сверить статусы с iiko</button>
       </div>
@@ -1580,9 +1626,11 @@
         <p class="form-label" id="iiko-state" role="status"></p>
         <ul id="iiko-differences"></ul>
         <p class="form-label" id="iiko-error" role="alert" hidden></p>
+        <p class="ocr-review-note" id="iiko-edit-hint" role="status" hidden>Исправьте накладную и нажмите «Обновить черновик в iiko» внизу. До этого в iiko ничего не изменится.</p>
         <div class="iiko-actions">
           <button type="button" class="btn-secondary" id="iiko-check" onclick="checkSentInvoice()">Проверить в iiko</button>
           <button type="button" class="btn-secondary" id="iiko-edit" onclick="startIikoEdit()" hidden>Изменить накладную</button>
+          <button type="button" class="btn-secondary" id="iiko-edit-stop" onclick="cancelIikoEdit()" hidden>Отменить правку</button>
         </div>
       </div>
 
@@ -1590,7 +1638,7 @@
         <div class="form-group" style="flex: 1.4;">
           <label class="form-label" for="supplier-input">Поставщик</label>
           <div class="combobox-wrap">
-            <input type="text" id="supplier-input" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" onfocus="openSupplierAutocomplete()" oninput="markDirty(); renderSupplierStatus(); openSupplierAutocomplete()" onchange="onSupplierChosen()">
+            <input type="text" id="supplier-input" enterkeyhint="done" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" onfocus="openSupplierAutocomplete()" oninput="markDirty(); renderSupplierStatus(); openSupplierAutocomplete()" onchange="onSupplierChosen()">
             <div class="autocomplete-list" id="supplier-autocomplete" role="listbox" hidden></div>
           </div>
           <datalist id="suppliers-list"></datalist>
@@ -1600,11 +1648,11 @@
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
           <label class="form-label" for="supplier-number-input">№ накладной поставщика</label>
-          <input type="text" id="supplier-number-input" placeholder="Без номера" autocomplete="off" oninput="markDirty()">
+          <input type="text" id="supplier-number-input" enterkeyhint="done" placeholder="Без номера" autocomplete="off" oninput="markDirty()">
         </div>
         <div class="form-group" style="flex: 1;">
           <label class="form-label" for="date-input">Дата</label>
-          <input type="text" id="date-input" placeholder="ДД.ММ.ГГГГ" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
+          <input type="text" id="date-input" enterkeyhint="done" placeholder="дд.мм.гггг" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
         </div>
       </div>
       <p class="reference-status" id="date-status" role="status" hidden></p>
@@ -1613,16 +1661,16 @@
         <label class="form-label">Склад поступления</label>
         <div class="warehouse-toggle">
           <button type="button" class="wh-option kitchen active" id="wh-kitchen" onclick="setWarehouse('kitchen')">
-            🍽 Склад Кухня
+            🍽 Склад Кухня<span></span>
           </button>
           <button type="button" class="wh-option household" id="wh-household" onclick="setWarehouse('household')">
-            🏠 Хоз склад
+            🏠 Хоз склад<span></span>
           </button>
         </div>
       </div>
       <div class="form-group" style="margin-bottom: 0;">
         <label class="form-label" for="notes-input">Комментарий для iiko</label>
-        <input type="text" id="notes-input" placeholder="Например: оплата наличными, без возврата тары" autocomplete="off" oninput="onNotesInput(this.value)">
+        <input type="text" id="notes-input" enterkeyhint="done" placeholder="Например: оплата наличными" autocomplete="off" oninput="onNotesInput(this.value)">
         <p class="notes-preview" id="notes-preview" hidden></p>
       </div>
     </div>
@@ -1652,11 +1700,11 @@
         <span class="summary-total-label">Итоговая сумма:</span>
         <span class="summary-total-val" id="total-val">0 ₽</span>
       </div>
-      <div id="warehouse-breakdown" class="summary-breakdown" style="font-size: 13px; color: var(--hint-color); margin-top: 6px; display: none;"></div>
+      <div id="warehouse-breakdown" class="summary-breakdown" hidden></div>
       <div id="unmatched-warning-container"></div>
       <div class="photo-total">
         <label class="form-label" for="written-total-input">Итог на документе, ₽</label>
-        <input type="number" id="written-total-input" inputmode="decimal" step="any" oninput="updateWrittenTotal(this.valueAsNumber)" disabled>
+        <input type="text" id="written-total-input" enterkeyhint="done" inputmode="decimal" autocomplete="off" oninput="updateWrittenTotal(readAmount(this))" disabled>
       </div>
       <div id="written-check-container"></div>
       <div class="readiness-box" id="readiness-checklist" hidden></div>
@@ -1707,6 +1755,7 @@
     <span id="toast-text">Сохранено</span>
     <button type="button" id="toast-action" hidden></button>
   </div>
+  <div id="opening-note" class="toast" role="status"></div>
 
   <datalist id="products-list"></datalist>
   <datalist id="recognized-products-list"></datalist>
@@ -1821,6 +1870,7 @@
     const cabinetThumbUrls = new Map();
     const cabinetThumbInFlight = new Set();
     let cabinetThumbObserver = null;
+    let cabinetThumbAbort = new AbortController();
 
     function revokeCabinetThumb(id) {
       const oldUrl = cabinetThumbUrls.get(id);
@@ -1908,6 +1958,19 @@
         }).join('') + moreHint;
       }
       list.hidden = false;
+      revealUnderField(list, input);
+    }
+
+    // Lifts a list from under the save bar, but never so far that its field leaves the screen or goes under the photo
+    function revealUnderField(list, input) {
+      const bar = document.getElementById('fallback-bottom-bar');
+      const photo = document.getElementById('photo-review');
+      const bottom = bar.offsetHeight ? bar.getBoundingClientRect().top : window.innerHeight;
+      const top = window.innerWidth < 850 && photo.offsetHeight ? Math.max(0, photo.getBoundingClientRect().bottom)
+        : parseFloat(getComputedStyle(document.body, '::before').height) || 0; // Telegram's buttons
+      const hidden = list.getBoundingClientRect().bottom + 8 - bottom;
+      const room = input.getBoundingClientRect().top - 8 - top;
+      if (hidden > 0 && room > 0) window.scrollBy(0, Math.min(hidden, room));
     }
 
     function normalizeName(str) {
@@ -1963,14 +2026,21 @@
       return trimmed ? catalogByName.get(normalizeName(trimmed)) : undefined;
     }
 
-    function apiFetch(url, options = {}) {
-      return fetch(url, {
+    // A read hanging on a bad connection ends as an ordinary failure instead of blocking the screen for good
+    const timeLimit = seconds => ({ signal: AbortSignal.timeout?.(seconds * 1000) });
+
+    async function apiFetch(url, options = {}) {
+      const res = await fetch(url, {
         ...options,
         headers: {
           ...(tg?.initData ? { Authorization: 'tma ' + tg.initData } : {}),
           ...options.headers
         }
       });
+      if (res.status !== 401) return res;
+      // Telegram signs the session for a day, and a minimized window may live longer. The server's reason is technical.
+      const reply = await res.json().catch(() => ({}));
+      return new Response(JSON.stringify({ ...reply, success: false, message: 'Сеанс Telegram устарел. Закройте окно и откройте его заново из чата с ботом.' }), { status: 401 });
     }
 
     // Auto-detect best iiko catalog match and suggestions for an item
@@ -2177,7 +2247,7 @@
       }
 
       const chipsHtml = analysis.status === 'needs_selection' ? renderChipsHtml(index, analysis.suggestions) : '';
-      const wasOpen = document.getElementById(`mapping-editor-${index}`)?.classList.contains('open');
+      const wasOpen = Boolean(document.getElementById(`mapping-editor-${index}`)?.classList.contains('open'));
       const hozCommentHint = analysis.status === 'matched' && isHouseholdNeedsName(analysis.matchedName) && item.name?.trim() && !isHouseholdNeedsName(item.name)
         ? `<div class="hoz-comment-hint" id="hoz-hint-${index}">💬 «${escapeHtml(item.name.trim())}» пойдёт в комментарий накладной</div>`
         : `<div class="hoz-comment-hint" id="hoz-hint-${index}" hidden></div>`;
@@ -2185,18 +2255,19 @@
       return `
         <div class="iiko-matcher-row">
           <span id="iiko-badge-${index}" class="${badgeClass}">${badgeHtml}</span>
-          <button type="button" class="btn-toggle-mapping" onclick="toggleMappingEditor(${index})" ${catalogProducts.length && !isReadOnly ? '' : 'disabled'}>
-            ${toggleBtnText}
+          <button type="button" class="btn-toggle-mapping" aria-expanded="${wasOpen}" aria-controls="mapping-editor-${index}" data-closed-text="${toggleBtnText}"
+            onclick="toggleMappingEditor(${index})" ${catalogProducts.length && !isReadOnly ? '' : 'disabled'}>
+            ${wasOpen ? 'Свернуть ▴' : toggleBtnText}
           </button>
         </div>
         ${hozCommentHint}
         <div id="chips-container-${index}">${chipsHtml}</div>
         <div id="mapping-editor-${index}" class="mapping-editor ${wasOpen ? 'open' : ''}">
           <div class="combobox-wrap">
-            <input type="text" class="mapping-input" autocomplete="off"
-              placeholder="Начните вводить товар, заготовку или услугу iiko"
+            <input type="text" class="mapping-input" enterkeyhint="done" aria-label="Товар в iiko" autocomplete="off"
+              placeholder="Товар, заготовка или услуга"
               value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}"
-              onfocus="openMappingAutocomplete(${index})"
+              onfocus="openMappingAutocomplete(${index})" onclick="openMappingAutocomplete(${index})"
               oninput="applyIikoMapping(${index}, this.value); openMappingAutocomplete(${index})">
             <div class="autocomplete-list" id="mapping-autocomplete-${index}" role="listbox" hidden></div>
           </div>
@@ -2294,7 +2365,7 @@
           badge.innerHTML = badgeHtml;
         }
         if (toggleBtn) {
-          toggleBtn.innerText = toggleBtnText;
+          toggleBtn.dataset.closedText = toggleBtnText; // the search is open now, so the button says «Свернуть»
         }
         if (chipsContainer) {
           chipsContainer.innerHTML = analysis.status === 'needs_selection' ? renderChipsHtml(index, analysis.suggestions) : '';
@@ -2427,8 +2498,8 @@
       const price = Number((sum / qty).toPrecision(15));
       if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || roundMoney(price * qty) !== sum) return false;
       Object.assign(item, { qty, unit, price, sum });
-      card.querySelector('.stepper-input').value = qty;
-      card.querySelector('.price-input').value = displayPrice(price);
+      showAmount(card.querySelector('.stepper-input'), qty);
+      showAmount(card.querySelector('.price-input'), displayPrice(price));
       const sumInput = card.querySelector('.sum-input');
       sumInput.value = sum;
       sumInput.setCustomValidity('');
@@ -2501,7 +2572,7 @@
         const suggested = hint?.productId === product.id && hint.supplier === invoiceData.supplier && hint.targetUnit === unit
           && hint.sourceQty === item.qty && hint.sourceUnit === item.unit ? Number((item.qty * hint.unitsPerPackage).toPrecision(15)) : '';
         html += `<small>В накладной ${item.qty} ${escapeHtml(item.unit)}. ${canPack && containers.length ? 'Выберите тару или укажите' : 'Укажите'} итог в ${base}.</small>
-          <input type="number" step="any" min="0" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
+          <input type="text" enterkeyhint="done" inputmode="decimal" autocomplete="off" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
           <button type="button" onclick="applyCatalogTotal(${index})">Пересчитать в ${base}</button>`;
       }
       panel.innerHTML = html;
@@ -2510,7 +2581,7 @@
     function applyCatalogTotal(index) {
       const panel = document.getElementById(`catalog-unit-${index}`);
       const item = invoiceData.items[index];
-      const qty = panel.querySelector('input').valueAsNumber;
+      const qty = readAmount(panel.querySelector('input'));
       const product = catalogById.get(item.iiko_product_id);
       if (!product?.unit || !updateAmounts(index, qty, product.unit, item.sum)) {
         showToast('Укажите положительное количество в единицах iiko', '⚠️');
@@ -2800,7 +2871,7 @@
       syncItemsFromDom();
       const total = invoiceData.items.length;
       const moved = invoiceData.items.filter(item => (item.warehouse || 'kitchen') !== wh).length;
-      if (!moved && invoiceData.warehouse === wh) return;
+      if (!moved && (total || invoiceData.warehouse === wh)) return; // every line is already there
       const wasMixed = moved > 0 && moved < total;
       if (wasMixed) {
         // The split between warehouses was made line by line and cannot be restored afterwards
@@ -2822,10 +2893,25 @@
       }
     }
 
+    // The warehouse of the lines when they all share one, else the one chosen for the invoice
+    function commonWarehouse() {
+      const used = [...new Set(invoiceData.items.map(item => item.warehouse))];
+      return (used.length === 1 && used[0]) || invoiceData.warehouse || 'kitchen';
+    }
+
+    // iiko takes the warehouse of every line, so the switch shows where the lines really go
     function renderWarehouse() {
       const wh = invoiceData.warehouse || 'kitchen';
-      document.getElementById('wh-kitchen').classList.toggle('active', wh === 'kitchen');
-      document.getElementById('wh-household').classList.toggle('active', wh === 'household');
+      const total = invoiceData.items.length;
+      for (const key of ['kitchen', 'household']) {
+        const count = invoiceData.items.filter(item => (item.warehouse || wh) === key).length;
+        const active = total ? count > 0 : wh === key;
+        const mixed = active && count < total;
+        const button = document.getElementById(`wh-${key}`);
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', mixed ? 'mixed' : String(active));
+        button.querySelector('span').textContent = mixed ? ` ${count} поз.` : '';
+      }
     }
 
     function escapeHtml(str) {
@@ -2836,9 +2922,18 @@
     function toggleMappingEditor(index) {
       haptic('light');
       const box = document.getElementById(`mapping-editor-${index}`);
-      if (box) {
-        box.classList.toggle('open');
-      }
+      if (!box) return;
+      const open = box.classList.toggle('open');
+      const button = document.querySelector(`#iiko-matcher-box-${index} .btn-toggle-mapping`);
+      button.setAttribute('aria-expanded', String(open));
+      button.textContent = open ? 'Свернуть ▴' : button.dataset.closedText;
+      if (!open) return closeAllAutocompletes();
+      // Ready to search at once: the first letter replaces the old product
+      const input = box.querySelector('.mapping-input');
+      input.focus(); // opens the list
+      input.select();
+      // With a product chosen the list holds only that product and covers the checkbox under the field
+      if (findCatalogProduct(input.value)) closeAllAutocompletes();
     }
 
     // Render items list
@@ -2862,6 +2957,8 @@
         const qtyVal = Number(item.qty) || 0;
         const priceVal = Number(item.price) || 0;
         const sumVal = lineSum(item);
+        // An empty field to fill in: with a ready 0 the typed 500 became 0500 or 5000. A sent invoice shows its zero.
+        const noAmount = ['synced', 'rejected'].includes(status) ? 0 : '';
         const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
         const suggestedPack = item.package_suggestion;
         const packageHint = suggestedPack && suggestedPack.productId === item.iiko_product_id && suggestedPack.supplier === invoiceData.supplier
@@ -2899,24 +2996,24 @@
           <div class="catalog-unit" id="catalog-unit-${index}"></div>
           <div class="item-card-body">
             <div class="stepper-container">
-              <button type="button" class="stepper-btn" onclick="stepQty(${index}, -1)">−</button>
-              <input type="number" inputmode="decimal" step="any" min="0" class="stepper-input" aria-label="Количество" value="${qtyVal}"
-                oninput="onItemQtyInput(${index}, this.value)">
-              <button type="button" class="stepper-btn" onclick="stepQty(${index}, 1)">+</button>
+              <button type="button" class="stepper-btn" aria-label="Уменьшить количество" onclick="stepQty(${index}, -1)">−</button>
+              <input type="text" inputmode="decimal" enterkeyhint="done" autocomplete="off" class="stepper-input" aria-label="Количество" value="${qtyVal}"
+                oninput="onItemQtyInput(${index}, this)">
+              <button type="button" class="stepper-btn" aria-label="Увеличить количество" onclick="stepQty(${index}, 1)">+</button>
             </div>
-            <select class="unit-select" onchange="onItemUnitChange(${index}, this.value)">
+            <select class="unit-select" aria-label="Единица измерения" onchange="onItemUnitChange(${index}, this.value)">
               ${unitOptions}
             </select>
             <label class="amount-field">Цена за единицу
               <span class="price-input-wrapper">
-                <input type="number" inputmode="decimal" step="any" min="0" class="price-input" value="${displayPrice(priceVal)}"
-                  placeholder="Цена" oninput="onItemPriceInput(${index}, this.value)">
+                <input type="text" inputmode="decimal" enterkeyhint="done" autocomplete="off" class="price-input" value="${displayPrice(priceVal) || noAmount}"
+                  placeholder="Цена" oninput="onItemPriceInput(${index}, this)">
                 <span class="currency-sign">₽</span>
               </span>
             </label>
             <label class="amount-field">Сумма строки
               <span class="price-input-wrapper">
-                <input type="text" inputmode="decimal" class="sum-input" id="item-sum-${index}" value="${sumVal}"
+                <input type="text" inputmode="decimal" enterkeyhint="done" class="sum-input" id="item-sum-${index}" value="${sumVal || noAmount}"
                   placeholder="Сумма" oninput="onItemSumInput(${index}, this)">
                 <span class="currency-sign">₽</span>
               </span>
@@ -2927,7 +3024,7 @@
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
           ${packageHint ? `<p class="ocr-review-note package-hint">${escapeHtml(packageHint)}</p>` : ''}
           ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly || iikoEditing ? 'hidden' : ''}>
-            <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
+            <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> <span>Сверено<small hidden> · сначала сохраните правки</small></span>
           </label>` : ''}
         `;
 
@@ -2993,9 +3090,23 @@
       calculateTotals();
     }
 
-    function onItemQtyInput(index, val) {
+    // Text fields instead of type="number": there Chromium with an English interface drops
+    // the comma (85,5 becomes 855), and «1 085,5» with a space reads as empty
+    function readAmount(input) {
+      const text = input.value.replace(/\s/g, '').replace(',', '.');
+      const valid = /^(\d+\.?\d*|\.\d+)?$/.test(text);
+      input.setCustomValidity(valid ? '' : 'Введите число, например 2,5');
+      return valid && text ? Number(text) : NaN;
+    }
+
+    function showAmount(input, value) {
+      input.value = value;
+      input.setCustomValidity('');
+    }
+
+    function onItemQtyInput(index, input) {
       markDirty(index);
-      const num = parseFloat(val) || 0;
+      const num = readAmount(input) || 0;
       invoiceData.items[index].qty = num;
       delete invoiceData.items[index].package_conversion;
       if (invoiceData.items[index].amount_input === 'sum') updatePriceFromSum(index);
@@ -3007,9 +3118,9 @@
       const input = document.querySelector(`#item-card-${index} .stepper-input`);
       if (!input) return;
       haptic('light');
-      const quantity = Math.max(0, (input.valueAsNumber || 0) + delta);
+      const quantity = Math.max(0, (readAmount(input) || 0) + delta);
       input.value = String(Number(quantity.toPrecision(15)));
-      onItemQtyInput(index, input.value);
+      onItemQtyInput(index, input);
     }
 
     function onItemUnitChange(index, val) {
@@ -3020,9 +3131,9 @@
       calculateTotals();
     }
 
-    function onItemPriceInput(index, val) {
+    function onItemPriceInput(index, input) {
       markDirty(index);
-      const num = parseFloat(val) || 0;
+      const num = readAmount(input) || 0;
       invoiceData.items[index].price = num;
       if (invoiceData.items[index].supplier_price?.filled) invoiceData.items[index].supplier_price.filled = false;
       updateLineSum(index);
@@ -3047,7 +3158,7 @@
     function updatePriceFromSum(index) {
       const item = invoiceData.items[index];
       item.price = item.qty > 0 ? item.sum / item.qty : 0;
-      document.querySelector(`#item-card-${index} .price-input`).value = item.qty > 0 ? displayPrice(item.price) : '';
+      showAmount(document.querySelector(`#item-card-${index} .price-input`), item.qty > 0 ? displayPrice(item.price) : '');
       calculateTotals();
     }
 
@@ -3071,6 +3182,13 @@
         showToast(`Строка №${index + 1}. ${input.validationMessage || 'Укажите количество больше нуля'}`, '⚠️');
         return false;
       }
+      const written = document.getElementById('written-total-input');
+      if (written.matches(':invalid')) {
+        written.focus();
+        written.scrollIntoView({ block: 'center' });
+        showToast(`Итог на документе. ${written.validationMessage}`, '⚠️');
+        return false;
+      }
       return true;
     }
 
@@ -3086,8 +3204,7 @@
       const sum = roundMoney((Number(item.qty) || 0) * (Number(item.price) || 0));
       item.sum = sum;
       const sumEl = document.getElementById(`item-sum-${index}`);
-      sumEl.value = sum;
-      sumEl.setCustomValidity('');
+      showAmount(sumEl, sum || '');
       calculateTotals();
     }
 
@@ -3120,7 +3237,7 @@
       haptic('light');
       markDirty();
       syncItemsFromDom();
-      const defaultWh = invoiceData.warehouse || 'kitchen';
+      const defaultWh = commonWarehouse();
       invoiceData.items.push({
         name: '',
         qty: 1,
@@ -3185,6 +3302,7 @@
       });
 
       const totalVal = invoiceTotal(invoiceData);
+      renderWarehouse();
       offerGloveRule();
       const issues = document.getElementById('review-links');
       issues.replaceChildren();
@@ -3211,10 +3329,10 @@
       const breakdownEl = document.getElementById('warehouse-breakdown');
       if (breakdownEl) {
         if (kitchenTotal > 0 && houseTotal > 0) {
-          breakdownEl.style.display = 'block';
-          breakdownEl.innerHTML = `🍽 Кухня: <b>${roundMoney(kitchenTotal).toLocaleString('ru-RU')} ₽</b> &nbsp;|&nbsp; 🏠 Хоз: <b>${roundMoney(houseTotal).toLocaleString('ru-RU')} ₽</b>`;
+          breakdownEl.hidden = false;
+          breakdownEl.innerHTML = `<span>🍽 Кухня: <b>${roundMoney(kitchenTotal).toLocaleString('ru-RU')} ₽</b></span><span>🏠 Хоз: <b>${roundMoney(houseTotal).toLocaleString('ru-RU')} ₽</b></span>`;
         } else {
-          breakdownEl.style.display = 'none';
+          breakdownEl.hidden = true;
         }
       }
 
@@ -3247,21 +3365,23 @@
         }
       }
 
-      // Check handwritten total discrepancy
+      // The total on the document may be printed, handwritten or typed in by the user
       const checkEl = document.getElementById('written-check-container');
       if (invoiceData.total_written != null && invoiceData.total_written > 0) {
         const written = roundMoney(invoiceData.total_written);
         const diff = roundMoney(Math.abs(totalVal - written));
         if (diff > 0) {
+          const more = totalVal > written;
+          const advice = isReadOnly ? '' : more ? ' Проверьте количество и цены или исправьте итог.' : ' Проверьте, все ли строки на месте, или исправьте итог.';
           checkEl.innerHTML = `
             <div class="written-warning">
-              ⚠️ На чеке от руки написано: <b>${written.toLocaleString('ru-RU')} ₽</b> (расхождение: ${diff.toLocaleString('ru-RU')} ₽)
+              ⚠️ Сумма позиций ${more ? 'больше' : 'меньше'} итога на документе на <b>${diff.toLocaleString('ru-RU')} ₽</b>.${advice}
             </div>
           `;
         } else {
           checkEl.innerHTML = `
             <div class="written-match">
-              ✅ Сумма совпадает с рукописной суммой чека (${written.toLocaleString('ru-RU')} ₽).
+              ✅ Сумма позиций совпадает с итогом на документе.
             </div>
           `;
         }
@@ -3381,6 +3501,7 @@
       document.querySelectorAll('.item-reviewed input').forEach((input, index) => {
         input.checked = reviewedItems.has(index);
         input.disabled = !ready;
+        input.parentElement.querySelector('small').hidden = !isDirty || input.checked;
       });
       document.getElementById('review-status').textContent = isSending ? 'Отправляем в iiko…'
         : isDirty ? 'Сохраните правки и отметьте сверенные позиции.'
@@ -3566,7 +3687,7 @@
             document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
             document.getElementById('date-input').value = invoiceData.date || '';
             document.getElementById('notes-input').value = invoiceData.notes || '';
-            document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+            showAmount(document.getElementById('written-total-input'), invoiceData.total_written ?? '');
             renderSupplierStatus();
             renderWarehouse();
             renderItems();
@@ -3623,6 +3744,7 @@
 
     function renderIikoControls() {
       document.getElementById('iiko-check').hidden = iikoEditing;
+      document.getElementById('iiko-edit-hint').hidden = document.getElementById('iiko-edit-stop').hidden = !iikoEditing;
       document.getElementById('iiko-edit').hidden = iikoEditing || !sentCheck?.canEdit;
       document.getElementById('iiko-apply-panel').hidden = !iikoEditing;
       document.getElementById('iiko-apply').disabled = !sentCheck?.canEdit;
@@ -3667,7 +3789,7 @@
       document.getElementById('iiko-differences').replaceChildren();
       let check;
       try {
-        const response = await apiFetch(`/api/invoice/${id}/iiko`);
+        const response = await apiFetch(`/api/invoice/${id}/iiko`, timeLimit(90)); // the server itself waits for iiko
         check = await response.json();
       } catch {
         check = { success: false, message: 'Не удалось проверить документ в iiko. Проверьте соединение.' };
@@ -3816,13 +3938,15 @@
         return;
       }
 
-      if (!e.target.closest('.combobox-wrap')) {
+      if (!e.target.closest('.combobox-wrap, .btn-toggle-mapping')) {
         closeAllAutocompletes();
       }
     });
 
     document.addEventListener('keydown', function(e) {
       if (e.key === 'Escape') closeAllAutocompletes();
+      // The phone keyboard covers half the screen: «Готово» puts it away, an open list stays for choosing
+      if (e.key === 'Enter' && !e.isComposing && e.target.matches?.('input:not([type="checkbox"])')) e.target.blur();
     });
 
     // Switch invoice from header dropdown
@@ -3851,7 +3975,7 @@
       };
       isReadOnly = !iikoEditing && (Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly));
       document.getElementById('editor-view').classList.toggle('read-only', isReadOnly);
-      document.getElementById('status-badge').innerText = labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
+      document.getElementById('status-badge').innerText = iikoEditing ? 'Правка' : labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
       const documentStatus = document.getElementById('iiko-document-status');
       documentStatus.textContent = householdOnly ? `Кухня: ${iikoKitchenDocument}. Здесь показаны только неотправленные позиции хозсклада.`
         : iikoKitchenDocument ? `Кухня: ${iikoKitchenDocument}. Продолжите работу с хозскладом в карточке Telegram.`
@@ -3929,7 +4053,7 @@
       renderReferencesRetry();
       renderSupplierStatus();
       try {
-        const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products');
+        const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products', timeLimit(90)); // the server itself waits for iiko
         if (!res.ok) throw new Error('Справочники недоступны');
         const refs = await res.json();
         refreshIssue = refs.refreshIssue || (refs.refreshFailed ? 'Не все справочники iiko обновились' : '');
@@ -4109,7 +4233,7 @@
     // The answer to an action was lost: the server may have done it anyway. Null means there is still no connection.
     async function invoiceOnServer(id) {
       try {
-        const res = await apiFetch(`/api/invoice/${id}?includeReferences=0`);
+        const res = await apiFetch(`/api/invoice/${id}?includeReferences=0`, timeLimit(15));
         return res.ok ? await res.json() : null;
       } catch {
         return null;
@@ -4118,7 +4242,7 @@
 
     async function rejectCurrentInvoice() {
       if (!invoiceId || isLoading || isSaving || isSending || isReadOnly) return;
-      if (!await askConfirm(`Отклонить накладную #${invoiceId}?`)) return;
+      if (!await askConfirm(`Отклонить накладную #${invoiceId}?${isDirty ? ' Несохранённые правки пропадут.' : ''}`)) return;
       const id = invoiceId;
       isSending = true;
       const container = document.querySelector('.container');
@@ -4248,6 +4372,7 @@
         return new Option(label, String(inv.id));
       }));
       panel.hidden = false;
+      panel.scrollIntoView({ block: 'center' }); // it opens under the button, below the edge or behind the save bar
     }
 
     async function applyMergeInvoice() {
@@ -4341,7 +4466,7 @@
         const panel = entry.target;
         const covers = panel.offsetHeight > 0 && !matchMedia('(min-width: 850px)').matches;
         document.documentElement.style.scrollPaddingTop = covers
-          ? `${panel.offsetHeight + (parseFloat(getComputedStyle(panel).top) || 0) + 10}px` : '12px';
+          ? `calc(${panel.offsetHeight + 10}px + var(--inset-top))` : '';
       }).observe(document.getElementById('photo-review'));
     }
 
@@ -4385,10 +4510,18 @@
 
       status.hidden = false;
       status.textContent = 'Загружаем фото…';
+      // A big photo may honestly take a minute on a bad connection: offer a retry but do not cut the request
+      const slow = setTimeout(() => {
+        if (request.signal.aborted) return;
+        status.textContent = 'Фото грузится дольше обычного. Подождите ещё или повторите.';
+        retry.hidden = false;
+      }, 15000);
       try {
         const response = await apiFetch(`/api/invoice/${id}/photo`, { signal: request.signal });
         if (response.status === 404) {
-          if (!request.signal.aborted) status.textContent = 'Фото этой накладной не сохранилось. Его можно открыть в карточке Telegram.';
+          if (request.signal.aborted) return;
+          status.textContent = 'Фото этой накладной не сохранилось. Его можно открыть в карточке Telegram.';
+          retry.hidden = true;
           return;
         }
         if (!response.ok) throw new Error('Фото недоступно');
@@ -4398,7 +4531,7 @@
         image.src = photoUrl;
         await image.decode();
         if (request.signal.aborted) return;
-        status.hidden = true;
+        status.hidden = retry.hidden = true;
         viewport.hidden = toolbar.hidden = image.hidden = false;
         zoomPhoto(100);
         viewport.scrollTo(0, 0);
@@ -4406,6 +4539,8 @@
         if (request.signal.aborted) return;
         status.textContent = 'Фото не удалось загрузить. Повторите или откройте его в карточке Telegram.';
         retry.hidden = false;
+      } finally {
+        clearTimeout(slow);
       }
     }
 
@@ -4422,13 +4557,15 @@
     function setCabinetFilter(filter) {
       cabinetFilter = filter;
       document.querySelectorAll('#cabinet-tabs .cabinet-tab').forEach(btn => {
-        btn.classList.toggle('active', btn.getAttribute('data-filter') === filter);
+        const active = btn.getAttribute('data-filter') === filter;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
       });
       const searchInput = document.getElementById('cabinet-search');
       if (searchInput) {
         searchInput.placeholder = filter === 'mappings'
-          ? 'Поиск по сопоставлениям и правилам…'
-          : 'Поиск по поставщику, № или дате…';
+          ? 'Поиск: товар или поставщик'
+          : 'Поиск: поставщик, № или дата';
       }
       if (filter === 'mappings') {
         void loadCabinetMappings();
@@ -4471,7 +4608,7 @@
       cabinetMappingsError = '';
       render();
       try {
-        const res = await apiFetch('/api/mappings');
+        const res = await apiFetch('/api/mappings', timeLimit(30));
         if (res.ok) cabinetMappingsData = await res.json();
         else cabinetMappingsError = res.status === 401 || res.status === 403
           ? 'Нет доступа к сопоставлениям. Закройте окно и откройте кабинет заново из чата с ботом.'
@@ -4484,6 +4621,9 @@
 
     const mappingKey = rawName => ({ kind: 'product_mapping', rawName });
     const ruleKey = (supplier, item, sourceUnit) => ({ kind: 'supplier_rule', supplier, item, sourceUnit });
+    const hasCabinetEntry = key => key.kind === 'product_mapping'
+      ? (cabinetMappingsData?.mappings || []).some(m => m.raw_name === key.rawName)
+      : (cabinetMappingsData?.supplierRules || []).some(r => r.supplier === key.supplier && r.item === key.item && (r.sourceUnit || '') === key.sourceUnit);
     const isDeletingEntry = key => deletingEntries.has(JSON.stringify(key));
 
     async function deleteCabinetMapping(rawName) {
@@ -4516,8 +4656,12 @@
         await loadCabinetMappings();
         return res.ok;
       } catch {
-        showToast('Ошибка сети', '❌');
-        return false;
+        // The answer was lost: the server may have deleted the entry anyway, so look at the fresh list
+        await loadCabinetMappings();
+        const deleted = !cabinetMappingsError && !hasCabinetEntry(key);
+        showToast(cabinetMappingsError ? 'Нет связи с сервером. Проверьте интернет и повторите.'
+          : deleted ? 'Связь прервалась, но запись удалена.' : 'Связь прервалась, запись не удалена. Попробуйте ещё раз.', deleted ? '🗑' : '⚠️');
+        return deleted;
       } finally {
         deletingEntries.delete(id);
         renderCabinet();
@@ -4556,6 +4700,7 @@
       btn.textContent = '⏳ Сверяем с iiko…';
       try {
         const res = await apiFetch('/api/invoices/check-sent', {
+          ...timeLimit(180), // up to 15 documents one by one, read only
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ invoiceIds: sentIds })
@@ -4607,8 +4752,9 @@
       }
       if (cabinetThumbInFlight.has(id)) return;
       cabinetThumbInFlight.add(id);
+      const { signal } = cabinetThumbAbort;
       try {
-        const res = await apiFetch(`/api/invoice/${id}/photo`);
+        const res = await apiFetch(`/api/invoice/${id}/photo`, { signal });
         if (!res.ok) {
           if (imgEl.isConnected) imgEl.hidden = true;
           return;
@@ -4624,7 +4770,10 @@
           el.src = url;
         });
       } catch {
-        if (imgEl.isConnected) imgEl.hidden = true;
+        if (!imgEl.isConnected) return;
+        // Interrupted by an opened invoice: asked again when the list is back on the screen
+        if (signal.aborted) cabinetThumbObserver?.observe(imgEl);
+        else imgEl.hidden = true;
       } finally {
         cabinetThumbInFlight.delete(id);
       }
@@ -4731,7 +4880,9 @@
       // No numbers before the list is loaded: a zero would read as "nothing here"
       const known = cabinetLoaded;
       const limited = all.length >= CABINET_LIMIT;
-      titleEl.textContent = !known ? 'Накладные' : limited ? `Последние накладные (${all.length})` : `Накладные (${all.length})`;
+      const entries = cabinetMappingsData && (cabinetMappingsData.mappings || []).length + (cabinetMappingsData.supplierRules || []).length;
+      titleEl.textContent = cabinetFilter === 'mappings' ? `Сопоставления${cabinetMappingsData ? ` (${entries})` : ''}`
+        : !known ? 'Накладные' : limited ? `Последние накладные (${all.length})` : `Накладные (${all.length})`;
 
       const tabLabels = { all: 'Все', work: 'В работе', synced: 'Отправленные', rejected: 'Отклонённые' };
       document.querySelectorAll('#cabinet-tabs .cabinet-tab').forEach(btn => {
@@ -4828,7 +4979,12 @@
 
     function showView(view) {
       const changed = currentView !== view;
-      if (changed && currentView === 'cabinet') cabinetScroll = window.scrollY;
+      if (changed && currentView === 'cabinet') {
+        cabinetScroll = window.scrollY;
+        // The list shows full size photos: they must not slow down the invoice being opened
+        cabinetThumbAbort.abort();
+        cabinetThumbAbort = new AbortController();
+      }
       currentView = view;
       const isCabinet = view === 'cabinet';
       document.getElementById('cabinet-view').hidden = !isCabinet;
@@ -4927,24 +5083,52 @@
       if (requested && cabinetLoaded) showToast('Не удалось обновить список. Показаны прежние данные.', '⚠️');
     }
 
-    let refreshingRecent = false;
-    async function refreshRecentInvoices(force = false) {
-      if ((!force && document.hidden) || isLoading || refreshingRecent) return;
-      refreshingRecent = true;
+    let refreshingRecent = null; // the running request, so that a tap can wait for it
+    // The button refreshes what is on screen: the mappings tab has its own list
+    async function refreshCabinet() {
+      const btn = document.getElementById('cabinet-refresh-btn');
+      if (btn.getAttribute('aria-busy') === 'true') return;
+      const withMappings = cabinetFilter === 'mappings';
+      clearTimeout(refreshLabelTimer);
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'Обновляем…';
+      let updated = false;
+      try {
+        await refreshingRecent; // the automatic refresh would swallow this tap
+        const [invoices] = await Promise.all([refreshRecentInvoices(true), withMappings && loadCabinetMappings()]);
+        const mappingsFailed = withMappings && Boolean(cabinetMappingsError);
+        if (mappingsFailed && cabinetMappingsData) showToast(cabinetMappingsError, '⚠️'); // the loaded list stays visible
+        updated = invoices === true && !mappingsFailed;
+      } finally {
+        btn.removeAttribute('aria-busy');
+        btn.textContent = updated ? '✓ Обновлено' : '↻ Обновить';
+        if (updated) refreshLabelTimer = setTimeout(() => { btn.textContent = '↻ Обновить'; }, 2000);
+      }
+    }
+    let refreshLabelTimer;
+
+    // Resolves to true when the fresh list has arrived
+    function refreshRecentInvoices(force = false) {
+      if ((!force && document.hidden) || isLoading || refreshingRecent) return Promise.resolve(false);
+      refreshingRecent = loadRecentInvoices(force).finally(() => { refreshingRecent = null; });
+      return refreshingRecent;
+    }
+
+    async function loadRecentInvoices(force) {
       if (force && cabinetLoadError) {
         cabinetLoadError = '';
         if (currentView === 'cabinet') renderCabinet();
       }
       try {
-        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`);
+        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`, timeLimit(30));
         if (!response.ok) {
           showCabinetLoadError(force, response.status === 401 || response.status === 403
             ? 'Нет доступа к накладным. Закройте окно и откройте кабинет заново из чата с ботом.' : undefined);
-          return;
+          return false;
         }
-        if (isLoading) return;
+        if (isLoading) return false;
         const payload = await response.json();
-        if (isLoading) return;
+        if (isLoading) return false;
         const invoices = payload.invoices || [];
         recognitionQueueCount = Number(payload.recognitionQueueCount) || 0;
         cabinetLoaded = true;
@@ -4952,11 +5136,11 @@
         cabinetInvoices = invoices;
         if (currentView === 'cabinet') renderCabinet();
         if (invoiceId) renderRecentInvoices(invoices);
+        return true;
       } catch {
         // A temporary connection failure leaves the current list and edits visible.
         showCabinetLoadError(force);
-      } finally {
-        refreshingRecent = false;
+        return false;
       }
     }
 
@@ -4978,6 +5162,17 @@
       document.getElementById('editor-view').classList.toggle('load-failed', failed);
     }
 
+    // Until the answer comes the screen still shows the previous invoice or an empty form
+    function showOpening(name) {
+      const note = document.getElementById('opening-note');
+      if (name) {
+        hideToast();
+        note.textContent = `⏳ ${name} открывается…`;
+      }
+      note.classList.toggle('show', Boolean(name));
+      document.getElementById('editor-view').classList.toggle('opening', Boolean(name));
+    }
+
     // Load invoice data
     async function loadInvoiceData(id) {
       if (isLoading || isSaving || isSending) return;
@@ -4992,12 +5187,14 @@
       const container = document.querySelector('.container');
       container.inert = true;
       const name = id ? `Накладная #${id}` : 'Накладная';
+      // A fast answer needs no note, and neither does a reload of the same invoice after saving.
+      const openingTimer = !id || id !== invoiceId ? setTimeout(() => showOpening(name), 400) : undefined;
       // Visible only when this is a retry after a failure.
       document.getElementById('load-error-text').textContent = 'Загружаем…';
       document.getElementById('load-retry').hidden = true;
       try {
         const url = id ? `/api/invoice/${id}` : '/api/invoice/latest';
-        const res = await apiFetch(url + '?includeReferences=0');
+        const res = await apiFetch(url + '?includeReferences=0', timeLimit(15));
         if (res.ok) {
           const json = await res.json();
           const anotherInvoice = invoiceId !== json.invoiceId;
@@ -5024,7 +5221,7 @@
           document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
           document.getElementById('date-input').value = invoiceData.date || '';
           document.getElementById('notes-input').value = invoiceData.notes || '';
-          document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+          showAmount(document.getElementById('written-total-input'), invoiceData.total_written ?? '');
           const mergePanel = document.getElementById('merge-panel');
           if (mergePanel) mergePanel.hidden = true;
           renderSupplierStatus();
@@ -5050,6 +5247,8 @@
         console.warn('Ошибка загрузки данных накладной:', err);
         fail(`${name} не загрузилась. Проверьте соединение.`, () => loadInvoiceData(id));
       } finally {
+        clearTimeout(openingTimer);
+        showOpening(null);
         isLoading = false;
         container.inert = false;
         renderReview();
