@@ -3536,6 +3536,7 @@
       }
       const id = invoiceId;
       let reload = false;
+      let lost = false;
       let duplicateOf = null;
       isSending = true;
       const container = document.querySelector('.container');
@@ -3546,7 +3547,8 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ version: invoiceVersion, reviewedItems: [...reviewedItems].sort((a, b) => a - b),
-            ...(duplicateAccepted ? { duplicateAccepted: true } : {}) })
+            ...(duplicateAccepted ? { duplicateAccepted: true } : {}) }),
+          ...timeLimit(180) // the server itself waits for iiko and refuses a second send meanwhile
         });
         const result = await response.json();
         duplicateOf = result.duplicateOf || null;
@@ -3562,14 +3564,19 @@
           showToast((result.message || 'Не удалось создать черновик') + duration, '⚠️');
         }
       } catch {
-        showToast('Не удалось получить ответ. Проверьте статус накладной.', '⚠️');
-        reload = true;
+        showToast('Ответа пока нет. Проверяем накладную…', '⚠️');
+        reload = lost = true;
       } finally {
         isSending = false;
         container.inert = false;
       }
       if (reload) await loadInvoiceData(id);
       else renderReview();
+      if (lost && invoiceId === id) { // otherwise the loading error is already on screen
+        if (statusArgs[0] === 'synced') showToast('Ответ не дошёл, но черновик в iiko создан.', '✅');
+        else if (isQueued) showToast('Связи с iiko нет. Накладная в очереди, бот отправит её сам.', '🕓');
+        else showToast('Ответа пока нет, отправка может ещё идти. Откройте накладную заново через минуту.', '⚠️');
+      }
       if (duplicateOf && await askConfirm(`Похоже на дубль накладной #${duplicateOf}: тот же поставщик и похожий состав. Это другая поставка, создать черновик?`)
         && invoiceId === id) await sendReviewedInvoice(true);
     }
@@ -3594,7 +3601,7 @@
         document.querySelector('.container').inert = false;
         renderReview();
       }
-      if (result === 'stale') await offerFreshVersion(id);
+      if (result === 'stale' || result === 'differs') await offerFreshVersion(id, result === 'differs');
     }
 
     // The form is locked meanwhile, so a slow connection must not look like a frozen window.
@@ -3607,8 +3614,10 @@
     }
 
     // The invoice was changed in the chat or another window. Declining keeps the form, so the edits can be copied.
-    async function offerFreshVersion(id) {
-      const load = await askConfirm('Накладную изменили в чате или в другом окне, правки не сохранены. Загрузить свежую версию? Ваши несохранённые правки пропадут.');
+    async function offerFreshVersion(id, answerLost = false) {
+      const load = await askConfirm(answerLost
+        ? 'Сервер не ответил, а накладная на сервере уже другая. Загрузить её? Правки на экране пропадут.'
+        : 'Накладную изменили в чате или в другом окне, правки не сохранены. Загрузить свежую версию? Ваши несохранённые правки пропадут.');
       if (invoiceId !== id) return;
       if (load) await loadInvoiceData(id);
       else showToast('Правки не сохранены. Чтобы загрузить свежую версию, нажмите «Сохранить» ещё раз.', '⚠️');
@@ -3656,10 +3665,13 @@
       return mappingsToSave;
     }
 
+    // Contents of saves of the open invoice that got no answer. The server may have any of them.
+    const unansweredSaves = new Set();
+
     async function saveInvoiceNow() {
-      let ok = false;
       const id = invoiceId;
       const mappingsToSave = collectEditorData();
+      const content = enteredContent(invoiceData);
 
       const payload = {
         invoiceId: invoiceId,
@@ -3674,47 +3686,69 @@
         const res = await apiFetch(`/api/invoice/${invoiceId}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
+          ...timeLimit(30)
         });
 
         if (res.ok) {
-          const saved = await res.json().catch(() => ({}));
-          if (saved.version) invoiceVersion = saved.version;
-          clearDirty(true);
-          if (tg?.initData && saved.data) {
-            invoiceData = saved.data;
-            document.getElementById('supplier-input').value = invoiceData.supplier || '';
-            document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
-            document.getElementById('date-input').value = invoiceData.date || '';
-            document.getElementById('notes-input').value = invoiceData.notes || '';
-            showAmount(document.getElementById('written-total-input'), invoiceData.total_written ?? '');
-            renderSupplierStatus();
-            renderWarehouse();
-            renderItems();
-          }
-          if (saved.unqueued) {
-            isQueued = false;
-            renderInvoiceStatus(...statusArgs);
-            calculateTotals();
-          }
-          haptic('success');
-          showToast(saved.unqueued ? 'Сохранено. Накладная снята с очереди, отправьте её заново.' : 'Сохранено в базу!', '✅');
-          ok = true;
-
-        } else {
-          const err = await res.json().catch(() => ({}));
-          if (err.stale) return 'stale';
-          showToast(err.message || 'Ошибка сохранения', '⚠️');
+          showSaved(await res.json(), 'Сохранено в базу!');
+          return true;
         }
+        const err = await res.json().catch(() => ({}));
+        if (err.stale) {
+          // The "foreign" change may be an own earlier save: then these edits go on top of it.
+          const current = unansweredSaves.size ? await invoiceOnServer(id) : null;
+          if (!current || !unansweredSaves.has(enteredContent(current.data))) return 'stale';
+          unansweredSaves.clear();
+          invoiceVersion = current.version;
+          return await saveInvoiceNow();
+        }
+        showToast(err.message || 'Ошибка сохранения', '⚠️');
       } catch (err) {
         console.error('Fetch error:', err);
-        showToast('Нет связи с сервером. Правки остались на экране. Проверьте интернет и повторите.', '❌', {
+        unansweredSaves.add(content);
+        const current = await invoiceOnServer(id);
+        if (current && current.version !== invoiceVersion) {
+          const stored = enteredContent(current.data);
+          if (!unansweredSaves.has(stored)) return 'differs';
+          if (stored === content) {
+            showSaved({ version: current.version, data: current.data, unqueued: isQueued && !current.queued }, 'Сервер ответил не сразу, но правки сохранены.');
+            return true;
+          }
+          invoiceVersion = current.version;
+        }
+        showToast(current ? 'Сервер не ответил, накладная не сохранена. Правки остались на экране, повторите.'
+          : 'Нет связи с сервером. Правки остались на экране. Проверьте интернет и повторите.', '❌', {
           label: 'Повторить',
           // After the tap has closed this message, so that it cannot close the next one.
           run: () => setTimeout(() => { if (invoiceId === id) saveInvoice(); })
         });
       }
-      return ok;
+      return false;
+    }
+
+    function showSaved(saved, text) {
+      unansweredSaves.clear();
+      if (saved.version) invoiceVersion = saved.version;
+      clearDirty(true);
+      if (tg?.initData && saved.data) {
+        invoiceData = saved.data;
+        document.getElementById('supplier-input').value = invoiceData.supplier || '';
+        document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
+        document.getElementById('date-input').value = invoiceData.date || '';
+        document.getElementById('notes-input').value = invoiceData.notes || '';
+        showAmount(document.getElementById('written-total-input'), invoiceData.total_written ?? '');
+        renderSupplierStatus();
+        renderWarehouse();
+        renderItems();
+      }
+      if (saved.unqueued) {
+        isQueued = false;
+        renderInvoiceStatus(...statusArgs);
+        calculateTotals();
+      }
+      haptic('success');
+      showToast(saved.unqueued ? 'Сохранено. Накладная снята с очереди, отправьте её заново.' : text, '✅');
     }
 
     // Sent invoices: compare with iiko, then rewrite the same draft
@@ -3849,7 +3883,8 @@
         const response = await apiFetch(`/api/invoice/${id}/iiko`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ version: invoiceVersion, iikoVersion: sentCheck.iikoVersion, data: invoiceData, mappings })
+          body: JSON.stringify({ version: invoiceVersion, iikoVersion: sentCheck.iikoVersion, data: invoiceData, mappings }),
+          ...timeLimit(180) // the server itself waits for iiko
         });
         result = await response.json();
       } catch {
@@ -4230,6 +4265,12 @@
       if (shouldReload) await loadInvoiceData(id);
     }
 
+    // What a person enters in an invoice. The server adds its own marks when saving, so only this is compared.
+    function enteredContent(data) {
+      return JSON.stringify([data.supplier, data.supplier_invoice_number || '', data.date || '', data.notes || '', data.total_written ?? null,
+        data.items.map(it => [it.name, it.qty, it.unit || '', it.price, it.sum ?? 0, it.warehouse || '', it.iiko_product_name || ''])]);
+    }
+
     // The answer to an action was lost: the server may have done it anyway. Null means there is still no connection.
     async function invoiceOnServer(id) {
       try {
@@ -4251,7 +4292,7 @@
       let problem = '';
       try {
         try {
-          const res = await apiFetch(`/api/invoice/${id}/reject`, { method: 'POST' });
+          const res = await apiFetch(`/api/invoice/${id}/reject`, { method: 'POST', ...timeLimit(30) });
           const json = await res.json().catch(() => ({}));
           rejected = res.ok && json.success;
           problem = json.message || 'Не удалось отклонить накладную';
@@ -4285,7 +4326,7 @@
       let problem = '';
       try {
         try {
-          const res = await apiFetch(`/api/invoice/${id}/restore`, { method: 'POST' });
+          const res = await apiFetch(`/api/invoice/${id}/restore`, { method: 'POST', ...timeLimit(30) });
           const json = await res.json().catch(() => ({}));
           restored = res.ok && json.success;
           problem = json.message || 'Не удалось вернуть накладную';
@@ -4398,7 +4439,8 @@
           body: JSON.stringify({
             sourceInvoiceId: sourceId,
             ...(invoiceVersion ? { version: invoiceVersion } : {})
-          })
+          }),
+          ...timeLimit(30)
         });
         const json = await res.json().catch(() => ({}));
         merged = res.ok && json.success;
@@ -5213,6 +5255,7 @@
             window.history.replaceState({}, '', pageUrl.toString());
           }
           invoiceVersion = json.version || null;
+          unansweredSaves.clear();
           if (Array.isArray(json.householdRoots)) {
             householdRoots = json.householdRoots;
           }
