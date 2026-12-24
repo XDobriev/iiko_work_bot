@@ -7,6 +7,7 @@ import { completeInvoiceDate } from '../workflow/invoice-date.js';
 import { roundMoney } from '../workflow/invoice-rules.js';
 import { GeminiAutopilot } from './model-selection.js';
 import { mergeOcrReview } from './ocr-review.js';
+import { splitPhotoRows } from './photo-rows.js';
 import { VertexOcrTransport } from './vertex-ocr.js';
 
 export type RecognizerTask = 'photo' | 'voice' | 'complex' | 'general';
@@ -96,6 +97,7 @@ export const GEMINI_INVOICE_RESPONSE_SCHEMA = {
 };
 
 const photoItems = GEMINI_INVOICE_RESPONSE_SCHEMA.properties.items;
+const paperAmount = (what: string) => ({ type: 'NUMBER', nullable: true, description: `${what}. Если на бумаге пусто, верни null.` });
 export const GEMINI_PHOTO_RESPONSE_SCHEMA = {
   ...GEMINI_INVOICE_RESPONSE_SCHEMA,
   properties: {
@@ -104,22 +106,27 @@ export const GEMINI_PHOTO_RESPONSE_SCHEMA = {
       type: 'ARRAY', items: { type: 'STRING', enum: OCR_INVOICE_FIELDS },
       description: 'Поля накладной, которые трудно прочитать на фото, или items, если часть строк плохо видна. Иначе пустой массив.'
     },
+    rows_total: { type: 'INTEGER', description: 'Сколько всего строк с товарами на бумаге, включая пустые, без перечёркнутых' },
     items: {
       ...photoItems,
       items: {
         ...photoItems.items,
         properties: {
+          row: { type: 'INTEGER', description: 'Номер строки товара на бумаге сверху вниз, начиная с 1, включая пустые строки' },
           ...photoItems.items.properties,
+          qty: paperAmount('Количество'),
+          price: paperAmount('Цена за единицу в рублях'),
+          sum: paperAmount('Сумма по позиции'),
           ocr_uncertain_fields: {
             type: 'ARRAY', items: { type: 'STRING', enum: OCR_ITEM_FIELDS },
             description: 'Поля этой строки, которые трудно прочитать на фото. Иначе пустой массив.'
           }
         },
-        required: [...photoItems.items.required, 'ocr_uncertain_fields']
+        required: ['row', ...photoItems.items.required, 'ocr_uncertain_fields']
       }
     }
   },
-  required: [...GEMINI_INVOICE_RESPONSE_SCHEMA.required, 'ocr_uncertain_fields']
+  required: [...GEMINI_INVOICE_RESPONSE_SCHEMA.required, 'rows_total', 'ocr_uncertain_fields']
 };
 
 export const GEMINI_EDIT_RESPONSE_SCHEMA = {
@@ -400,6 +407,8 @@ export class GeminiInvoiceRecognizer implements InvoiceRecognizer {
   private autopilot?: GeminiAutopilot;
   private readonly vertexSettings?: typeof config.gemini.vertexOcr;
   private vertexOcr?: VertexOcrTransport;
+  /** Paper lines a photo reading skipped. */
+  private readonly missingRows = new WeakMap<InvoiceData, number>();
 
   constructor(
     apiKey?: string,
@@ -571,12 +580,15 @@ ${userHintContext}
             throw new Error(`Некорректный JSON от ${model}${detail}`);
           }
 
-          const validation = InvoiceDataSchema.safeParse(parsed);
+          // The tuned Vertex model answers in the older format, without row numbers and empty fields.
+          const paper = isVoice || vertex ? { data: parsed, missingRows: 0 } : splitPhotoRows(parsed);
+          const validation = InvoiceDataSchema.safeParse(paper.data);
           if (!validation.success) {
             if (vertex) throw new Error('Vertex AI вернул накладную с неверными полями.');
             throw validation.error;
           }
           const validated = validation.data;
+          this.missingRows.set(validated, paper.missingRows);
           validated.items = classifyInvoiceItems(validated.items, validated.warehouse);
           validated.model_used = model;
           validated.date = completeInvoiceDate(validated.date);
@@ -723,11 +735,15 @@ ${userHintContext}
     const isPdfFile = resolvedMime === PDF_MIME;
     const systemPrompt = GeminiInvoiceRecognizer.buildRecognitionPrompt(options) +
       '\n9. Заполняй ocr_uncertain_fields в накладной и каждой строке. Отметь поле, если есть несколько правдоподобных прочтений или текст закрыт.' +
-      ' Впиши items на уровне накладной, если часть строк не видна. Если количество совсем неразборчиво, поставь 0 и отметь qty.' +
+      ' Впиши items на уровне накладной, если часть строк не видна. Если количество написано, но совсем неразборчиво, поставь 0 и отметь qty.' +
       ' При ясном прочтении верни пустой массив.' +
       '\n10. В смешанной накладной отдельно перечитай хозяйственные позиции, включая фольгу и перчатки. Не подменяй неразборчивое слово знакомым продуктом из справочника.' +
       ' Сохраняй размер перчаток (M, L и т. п.). Знак повтора в следующей строке повторяет название, но размер считывай из самой строки.' +
-      ' Для ящика с пометкой о числе штук не умножай дважды. Если цена и сумма обе не видны, верни для них 0 и отметь price и sum.' +
+      ' Для ящика с пометкой о числе штук не умножай дважды. Если цена и сумма написаны, но не читаются, верни для них 0 и отметь price и sum.' +
+      '\nПустые места. Если в строке нет количества, цены или суммы, верни для них null и не отмечай как сомнительные. ' +
+      'Не переноси числа из соседних строк и не вычисляй недостающие: количество, цена и сумма должны стоять в одной строке с названием. ' +
+      'Строку, где есть только название, тоже верни. ' +
+      'В row укажи номер строки товара сверху вниз, считая пустые, но не перечёркнутые. В rows_total укажи, сколько всего таких строк. Дойди до последней строки.' +
       '\n11. Читай только передний документ. Бейни — покупатель. Если продавец не указан, верни «Не указан». ' +
       'Не переноси дату и товары с листа под чеком. Перепиши суммы из столбца без исправления арифметики поставщика. ' +
       'Если количество × цена отличается от записанной суммы, пометь sum для сверки.' +
@@ -792,7 +808,11 @@ ${userHintContext}
     const initialCalcSum = initialResult.items.reduce((acc, i) => acc + (i.sum || i.qty * i.price), 0);
 
     if (shouldCheckEscalation) {
-      if (initialResult.items.length === 0) {
+      const lost = this.missingRows.get(initialResult);
+      if (lost) {
+        needsEscalation = true;
+        escalationReason = `Пропущены строки бумаги: ${lost}.`;
+      } else if (initialResult.items.length === 0) {
         needsEscalation = true;
         escalationReason = 'Первичная модель не обнаружила позиций на изображении накладной.';
       } else if (initialResult.ocr_uncertain_fields?.length || initialResult.items.some(item => item.ocr_uncertain_fields?.length)) {
@@ -859,6 +879,9 @@ ${userHintContext}
             phase: 'escalation'
           });
           let isImproved = false;
+          const lost = this.missingRows.get(initialResult) ?? 0;
+          const escalatedLost = this.missingRows.get(escalatedResult) ?? 0;
+          const foundLines = escalatedLost < lost && escalatedResult.items.length > initialResult.items.length;
 
           if (initialResult.items.length === 0 && escalatedResult.items.length > 0) {
             isImproved = true;
@@ -874,13 +897,13 @@ ${userHintContext}
             if (targetTotal != null) {
               const initialDisc = Math.abs(initialCalcSum - targetTotal);
               const escDisc = Math.abs(escCalcSum - targetTotal);
-              if (escDisc < initialDisc) {
+              if (escDisc < initialDisc || (foundLines && escDisc === initialDisc)) {
                 isImproved = true;
               }
             } else {
               const initialItemErrors = initialResult.items.filter(it => Math.abs(it.sum - it.qty * it.price) > 30).length;
               const escItemErrors = escalatedResult.items.filter(it => Math.abs(it.sum - it.qty * it.price) > 30).length;
-              if (escItemErrors < initialItemErrors) {
+              if (escItemErrors < initialItemErrors || (foundLines && escItemErrors === initialItemErrors)) {
                 isImproved = true;
               }
             }
@@ -889,11 +912,11 @@ ${userHintContext}
           if (isImproved) {
             console.log(`[Gemini] ✅ Эскалация на ${escalatedResult.model_used} улучшила результат распознавания!`);
             escalatedResult.model_used = `${escalatedResult.model_used} (эскалация)`;
-            mergeOcrReview(escalatedResult, initialResult, true);
-            return escalatedResult;
+            mergeOcrReview(escalatedResult, initialResult, true, lost);
+            return this.markLostRows(escalatedResult);
           } else {
             console.log(`[Gemini] Эскалация не дала явного улучшения. Сохраняем результат ${initialResult.model_used}.`);
-            mergeOcrReview(initialResult, escalatedResult, true);
+            mergeOcrReview(initialResult, escalatedResult, true, escalatedLost);
           }
         } catch (escErr: any) {
           console.warn(`[Gemini] Ошибка при каскадной эскалации: ${escErr.message}. Возврат первичного результата.`);
@@ -901,7 +924,12 @@ ${userHintContext}
       }
     }
 
-    return initialResult;
+    return this.markLostRows(initialResult);
+  }
+
+  private markLostRows(data: InvoiceData): InvoiceData {
+    if (this.missingRows.get(data)) data.ocr_uncertain_fields = [...new Set([...(data.ocr_uncertain_fields ?? []), 'items' as const])];
+    return data;
   }
 
   /**
