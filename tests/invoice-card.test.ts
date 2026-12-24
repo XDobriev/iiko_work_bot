@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { formatInvoiceMessage } from '../src/bot/formatter.js';
+import { formatInvoiceMessage as formatCard } from '../src/bot/formatter.js';
 import { createInvoiceKeyboard } from '../src/bot/invoice-card.js';
 import { HistoricalComparison, InvoiceData } from '../src/types/index.js';
 
@@ -11,6 +11,10 @@ const item = (name: string, extra: Partial<InvoiceData['items'][number]> = {}) =
   ({ name, qty: 2, price: 100, sum: 200, unit: 'кг', iiko_product_id: name, iiko_product_name: name, ...extra });
 const invoice = (items: InvoiceData['items'], extra: Partial<InvoiceData> = {}): InvoiceData =>
   ({ date: '02.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null, items, ...extra });
+/** The invoices are dated December 2026: the warning about an old date must not appear as time goes by. */
+const formatInvoiceMessage = (id: number, data: InvoiceData, comparison: HistoricalComparison,
+  products?: Parameters<typeof formatCard>[3], options?: { sent?: boolean }) =>
+  formatCard(id, data, comparison, products, { ...options, now: new Date('2026-12-10T09:00:00Z') });
 const rows = (count: number) => Array.from({ length: count }, (_, i) => item(`Товар ${i + 1}`));
 
 test('a clean invoice is a header with the total and one line per item', () => {

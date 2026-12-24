@@ -53,8 +53,8 @@ test('parseInvoiceEditText returns isDeterministicError for out-of-range index a
   assert.strictEqual(addIncomplete.isDeterministicError, true);
   assert.match(addIncomplete.message, /укажите количество и цену/);
 
-  // 5. Incomplete edit line (missing price)
-  const editIncomplete = parseInvoiceEditText('1: 15кг', initial);
+  // 5. A bare number may be a quantity or a price
+  const editIncomplete = parseInvoiceEditText('1: 15', initial);
   assert.strictEqual(editIncomplete.success, false);
   assert.strictEqual(editIncomplete.isDeterministicError, true);
   assert.match(editIncomplete.message, /укажите количество и цену/);

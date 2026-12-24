@@ -15,7 +15,21 @@ function nameOf(user: NonNullable<Context['from']>): string {
   return user.username ? `${name} (@${user.username})` : name;
 }
 
+/** In a group people talk to each other: the bot answers only a command meant for it. */
+function addressesBot(ctx: Context): boolean {
+  if (ctx.chat?.type === 'private') return Boolean(ctx.message);
+  const command = ctx.message?.text?.match(/^\/\w+(?:@(\w+))?/);
+  return Boolean(command && (!command[1] || command[1].toLowerCase() === ctx.me.username.toLowerCase()));
+}
+
 async function refuse(ctx: Context): Promise<void> {
+  if (ctx.callbackQuery) {
+    await ctx.answerCallbackQuery({
+      text: 'Доступ ограничен. Чтобы попросить доступ, откройте личный чат с ботом.', show_alert: true
+    });
+    return;
+  }
+  if (!addressesBot(ctx)) return;
   const id = `Ваш ID: <code>${ctx.from!.id}</code>`;
   if (backupAdminId() === null) {
     await ctx.reply(

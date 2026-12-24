@@ -329,11 +329,12 @@ export function withEditableBlock(intro: string, editableText: string, label: st
 }
 
 /** The "how to edit" prompt shown under a card. */
-export function editPromptText(invoiceId: number, editableText: string): string {
+export function editPromptText(invoiceId: number, editableText: string, chatId?: number): string {
   return withEditableBlock(
     `✏️ <b>Редактирование накладной #${invoiceId}</b>\n\n` +
-      'Напишите или наговорите правку:\n' +
+      (chatId && chatId < 0 ? 'Ответьте на это сообщение текстом или голосом:\n' : 'Напишите или наговорите правку:\n') +
       '<code>1: 10 кг * 45</code> — количество и цена строки 1\n' +
+      '<code>1: 12 кг</code>, <code>1: цена 50</code> — одно значение\n' +
       '<code>удалить 2</code> — убрать строку 2\n' +
       '<code>+ Чеснок 2 кг по 300</code> — добавить строку\n' +
       '<code>поставщик: …</code>, <code>дата: …</code>, <code>склад: хоз</code>\n' +

@@ -1393,6 +1393,8 @@ export class InvoiceWorkflow {
       if (invoice && (!invoice.telegram_chat_id || invoice.telegram_chat_id === input.chatId)) return invoice.id;
     }
 
+    // In a group people also talk to each other: only a reply to the bot is an edit there.
+    if (input.chatId < 0) return null;
     const session = this.repo.editSessions.get(input.userId);
     if (session?.chatId !== input.chatId) return null;
     // The invoice may have been sent or closed from the Mini App or by a colleague meanwhile.

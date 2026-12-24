@@ -4,6 +4,7 @@ import type { QualityReport } from '../workflow/quality-report.js';
 import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { checkUnitMismatch, getUnitCategory, normalizeIikoName, type CatalogProduct } from '../iiko/matcher.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
+import { invoiceDateIssue } from '../workflow/invoice-date.js';
 import { currentPackageConversion, currentPackageSuggestion, hasAmountConflict, invoiceTotal, lineSum } from '../workflow/invoice-rules.js';
 
 const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', supplier_invoice_number: 'номер накладной поставщика', total_written: 'итог на фото', items: 'полнота списка позиций' };
@@ -90,9 +91,11 @@ function boundName(item: InvoiceItem): string | undefined {
 
 /** Everything the user should look at before sending, most serious first. */
 function cardChecks(
-  data: InvoiceData, comparison: HistoricalComparison, products: readonly CatalogProduct[], total: number
+  data: InvoiceData, comparison: HistoricalComparison, products: readonly CatalogProduct[], total: number, now?: Date
 ): string[] {
   const checks: string[] = [];
+  const dateIssue = invoiceDateIssue(data.date, now);
+  if (dateIssue) checks.push(escapeHtml(dateIssue));
   if (comparison.isDuplicate) {
     checks.push(`Возможный дубль накладной #${comparison.duplicateInvoiceId}: тот же поставщик и дата`);
   }
@@ -171,10 +174,10 @@ const MAX_SUMMARY_CHECKS = 5;
 
 /** What matters before sending, without the item list: the total and the open checks. */
 export function formatInvoiceSummary(
-  data: InvoiceData, comparison: HistoricalComparison, products: readonly CatalogProduct[] = []
+  data: InvoiceData, comparison: HistoricalComparison, products: readonly CatalogProduct[] = [], now?: Date
 ): string {
   const total = invoiceTotal(data);
-  const checks = cardChecks(data, comparison, products, total);
+  const checks = cardChecks(data, comparison, products, total, now);
   const lines = [`Итого <b>${money(total)} ₽</b> · позиций: ${data.items.length}`];
   if (checks.length) {
     lines.push('⚠️ <b>Проверьте</b>', ...checks.slice(0, MAX_SUMMARY_CHECKS).map(check => `• ${check}`));
@@ -220,7 +223,7 @@ export function formatInvoiceMessage(
   data: InvoiceData,
   comparison: HistoricalComparison,
   products: readonly CatalogProduct[] = [],
-  { sent = false }: { sent?: boolean } = {}
+  { sent = false, now }: { sent?: boolean; now?: Date } = {}
 ): string {
   const total = invoiceTotal(data);
   const groups = (['kitchen', 'household'] as const).map(warehouse => ({
@@ -241,7 +244,7 @@ export function formatInvoiceMessage(
     head.push(`💬 ${escapeHtml(data.notes.trim())}`);
   }
 
-  const checks = sent ? [] : cardChecks(data, comparison, products, total);
+  const checks = sent ? [] : cardChecks(data, comparison, products, total, now);
   if (checks.length) {
     head.push('', '⚠️ <b>Проверьте</b>', ...checks.slice(0, MAX_CHECKS).map(check => `• ${check}`));
     if (checks.length > MAX_CHECKS) head.push(`• ещё замечаний: ${checks.length - MAX_CHECKS}, все видны в редакторе`);
