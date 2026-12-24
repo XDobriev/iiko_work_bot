@@ -111,3 +111,25 @@ test('Vertex configuration uses a Google resource and reports malformed credenti
     endpoint: 'projects/fixture/locations/us/endpoints/123', serviceAccountJson: '{secret broken JSON'
   }), { message: 'Проверьте JSON сервисного аккаунта в GEMINI_VERTEX_SERVICE_ACCOUNT_JSON.' });
 });
+
+test('a blank line read by the tuned model is checked by a base model and never becomes an item', async t => {
+  const oldVertex = config.gemini.vertexOcr;
+  const oldKey = config.gemini.apiKey;
+  const endpoint = 'projects/fixture/locations/global/endpoints/678';
+  config.gemini.vertexOcr = { endpoint, serviceAccountJson };
+  config.gemini.apiKey = 'test-developer-key';
+  t.after(() => { config.gemini.vertexOcr = oldVertex; config.gemini.apiKey = oldKey; });
+  let baseCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    if (input === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'test-oauth', expires_in: 3600 });
+    const tuned = input.includes(endpoint);
+    if (!tuned) baseCalls++;
+    const empty = tuned ? 0 : null;
+    const text = JSON.stringify({ date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: 240, items: [
+      { name: 'Сыр', unit: 'кг', qty: 2, price: 120, sum: 240 }, { name: 'Лук', qty: empty, price: empty, sum: empty }] });
+    return Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+  });
+  const result = await new GeminiInvoiceRecognizer().recognize(Buffer.from([0xff, 0xd8, 0xff]));
+  assert.equal(baseCalls, 1);
+  assert.deepEqual([result.items.map(i => i.name), result.blank_items, result.ocr_uncertain_fields], [['Сыр'], ['Лук'], undefined]);
+});

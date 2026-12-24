@@ -393,3 +393,10 @@ test('a photo with only blank lines keeps their names', async t => {
   const result = await readPhoto();
   assert.deepEqual([result.items, result.blank_items], [[], ['Лук', 'Укроп']]);
 });
+
+test('a skipped number the second reading explains as a blank line is not a lost line', async t => {
+  answers(t, { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(3, 'Мясо')] },
+    { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(2, 'Лук', null, null), paperRow(3, 'Мясо')] });
+  const result = await readPhoto();
+  assert.deepEqual([result.items.length, result.blank_items, result.ocr_uncertain_fields], [2, ['Лук'], undefined]);
+});
