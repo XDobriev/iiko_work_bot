@@ -4,6 +4,7 @@ import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bo
 import { downloadTelegramFile, showMiniAppIikoResult, showMiniAppInvoiceRejected, showSendQueueEvent, showSentUpdate } from './bot/invoice-card.js';
 import { showDraftCheck, showDraftSearch } from './bot/card-delivery.js';
 import { EveningReminder } from './bot/evening-reminder.js';
+import { IikoConnectionAlert } from './bot/connection-alert.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
 import { GeminiAutopilot } from './gemini/model-selection.js';
@@ -180,6 +181,13 @@ async function main() {
     console.log('ℹ️ Напоминание о накладных выключено (REMINDERS_ENABLED=false)');
   }
 
+  // 9. Tell the admin when iiko cannot be reached
+  const connectionAlert = config.iiko.password && adminId !== null ? new IikoConnectionAlert({
+    check: () => workflow.checkIikoConnection(),
+    send: text => bot.api.sendMessage(adminId, text)
+  }) : null;
+  connectionAlert?.start();
+
   console.log('🚀 Запуск Telegram Polling...');
   const polling = bot.start({
     onStart: async (botInfo) => {
@@ -241,6 +249,7 @@ async function main() {
     bot.stop();
     dailyBackup?.stop();
     eveningReminder?.stop();
+    connectionAlert?.stop();
     workflow.sendQueue.stop();
     workflow.draftSearch.stop();
     if (webappInstance) {

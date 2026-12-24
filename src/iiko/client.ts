@@ -207,6 +207,13 @@ export class IikoClient implements IikoTransport {
     throw lastErr;
   }
 
+  /** Rejects when iiko cannot be reached. Reads one page without logging in. */
+  async checkConnection(): Promise<void> {
+    const res = await this.fetchWithTimeout('/', { method: 'GET', headers: { ...BASE_HEADERS }, redirect: 'manual' }, true);
+    await res.body?.cancel();
+    if (res.status >= 500) throw new Error(`iiko ответил ошибкой ${res.status}`);
+  }
+
   private async authenticate(): Promise<void> {
     if (this.authPromise) {
       return this.authPromise;

@@ -154,6 +154,7 @@ interface SupplierMemory {
 export class InvoiceWorkflow {
   private repo: InvoicesRepository;
   private recognizer: InvoiceRecognizer;
+  private iiko: IikoTransport;
   private iikoSync: IikoInvoiceSync;
   readonly sendQueue: SendQueue;
   readonly draftSearch: DraftSearchRunner;
@@ -169,7 +170,7 @@ export class InvoiceWorkflow {
     this.repo = deps.repo || new InvoicesRepository();
     this.recognizer = deps.recognizer || new GeminiInvoiceRecognizer();
     this.photosDir = deps.photosDir || path.resolve(path.dirname(config.db.path), 'photos');
-    const iiko = deps.iiko || defaultIikoTransport();
+    const iiko = this.iiko = deps.iiko || defaultIikoTransport();
     this.iikoSync = new IikoInvoiceSync(iiko, this.repo);
     this.sentInvoices = new SentInvoices(this.repo, iiko, this.iikoSync);
     this.lostDrafts = new LostDrafts(this.repo, iiko, this.iikoSync);
@@ -1253,6 +1254,11 @@ export class InvoiceWorkflow {
 
   markReminded(chatId: number, day: string): void {
     this.repo.markReminded(chatId, day);
+  }
+
+  /** Rejects when iiko cannot be reached. */
+  async checkIikoConnection(): Promise<void> {
+    await this.iiko.checkConnection?.();
   }
 
   async refreshIikoReferences() {
