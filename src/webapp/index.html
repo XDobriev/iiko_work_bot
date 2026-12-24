@@ -1513,7 +1513,7 @@
         <button type="button" class="cabinet-tab" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
         <button type="button" class="cabinet-tab" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
       </div>
-      <input type="search" id="cabinet-search" placeholder="Поиск по поставщику, № или дате…" autocomplete="off" oninput="onCabinetSearch(this.value)">
+      <input type="search" id="cabinet-search" placeholder="Поиск: поставщик, товар, №, дата" autocomplete="off" oninput="onCabinetSearch(this.value)">
       <div class="cabinet-actions-bar" id="cabinet-sent-actions" hidden>
         <button type="button" class="btn-back-cabinet" id="btn-check-sent-batch" onclick="checkSentStatusesInCabinet()">🔍 Сверить статусы с iiko</button>
       </div>
@@ -1585,6 +1585,16 @@
           <button type="button" class="btn-secondary" id="iiko-edit" onclick="startIikoEdit()" hidden>Изменить накладную</button>
         </div>
       </div>
+
+      <div class="iiko-panel" id="draft-check" hidden>
+        <p class="form-label" id="draft-check-text" role="status"></p>
+        <div class="iiko-actions">
+          <button type="button" class="btn-secondary" id="draft-link" onclick="checkLostDraft('link')" hidden></button>
+          <button type="button" class="btn-secondary" id="draft-find" onclick="checkLostDraft('find')">Найти черновик в iiko</button>
+          <button type="button" class="btn-secondary" id="draft-absent" onclick="checkLostDraft('absent')">Черновика нет</button>
+        </div>
+      </div>
+      <button type="button" class="btn-secondary" id="open-merged" style="margin-bottom: 12px;" onclick="switchInvoice(mergedInto)" hidden></button>
 
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
@@ -1807,6 +1817,7 @@
     let invoiceComparison = null;
     let invoiceHasPhoto = false;
     let invoiceMerged = false; // assembled from several sheets
+    let lostDraft = null; // iiko did not confirm the last send: { token, warehouse, outcome }
     let mergedInto = null; // this sheet was closed because its lines moved to another invoice
     let photoSheet = null; // the invoice whose photo is shown: itself or a merged sheet
     let cabinetMappingsData = null;
@@ -1867,19 +1878,32 @@
         return;
       }
       closeAllAutocompletes();
-      const matches = filterAutocomplete(supplierNames, input.value, name => name, 40);
-      if (!matches.length) {
-        list.innerHTML = '<div class="autocomplete-empty">Поставщик не найден в справочнике iiko</div>';
-      } else {
-        const moreHint = !normalizeName(input.value) && supplierNames.length > matches.length
-          ? `<div class="autocomplete-empty">Показаны первые ${matches.length} из ${supplierNames.length} — введите название для поиска</div>` : '';
-        list.innerHTML = matches.map(name => `
-          <button type="button" class="autocomplete-item" role="option" data-supplier="${escapeHtml(name)}">
-            <span>${escapeHtml(name)}</span>
-          </button>
-        `).join('') + moreHint;
-      }
+      if (normalizeName(input.value) === 'не указан') input.value = ''; // a stand-in, not a name to search by
+      let matches = filterAutocomplete(supplierNames, input.value, name => name, 40);
+      const unknown = matches.length ? ''
+        : `<div class="autocomplete-empty">«${escapeHtml(input.value.trim())}» нет в справочнике iiko. Выберите поставщика:</div>`;
+      if (unknown) matches = similarSuppliers(input.value).slice(0, 40);
+      const moreHint = !normalizeName(input.value) && supplierNames.length > matches.length
+        ? `<div class="autocomplete-empty">Показаны первые ${matches.length} из ${supplierNames.length} — введите название для поиска</div>` : '';
+      list.innerHTML = unknown + matches.map(name => `
+        <button type="button" class="autocomplete-item" role="option" data-supplier="${escapeHtml(name)}">
+          <span>${escapeHtml(name)}</span>
+        </button>
+      `).join('') + moreHint;
       list.hidden = false;
+    }
+
+    // A misread name is usually one or two letters away from the right one, so the closest names go first
+    function similarSuppliers(name) {
+      const words = value => normalizeName(value).split(' ').filter(word => word && !/^(ооо|оао|зао|пао|ао|ип|тд|кфх)$/.test(word));
+      const asked = words(name);
+      const likeness = supplier => {
+        const own = words(supplier);
+        return asked.reduce((sum, word) => sum + Math.max(0, ...own.map(other =>
+          1 - levenshtein(word, other) / Math.max(word.length, other.length))), 0);
+      };
+      return supplierNames.map(supplier => ({ supplier, score: likeness(supplier) }))
+        .sort((a, b) => b.score - a.score).map(entry => entry.supplier);
     }
 
     function openMappingAutocomplete(index) {
@@ -1973,8 +1997,22 @@
       });
     }
 
-    // Auto-detect best iiko catalog match and suggestions for an item
+    // Every digit typed anywhere asks about every line, and a name missing in iiko is compared with the whole catalog
+    const itemMatches = new Map();
+
     function analyzeItemMatch(rawName, explicitVal, explicitId, uncertain = false) {
+      const key = JSON.stringify([rawName, explicitVal, explicitId, uncertain]);
+      let match = itemMatches.get(key);
+      if (!match) {
+        if (itemMatches.size > 1000) itemMatches.clear();
+        match = findItemMatch(rawName, explicitVal, explicitId, uncertain);
+        itemMatches.set(key, match);
+      }
+      return match;
+    }
+
+    // Auto-detect best iiko catalog match and suggestions for an item
+    function findItemMatch(rawName, explicitVal, explicitId, uncertain) {
       if (!rawName || !rawName.trim()) {
         return { status: 'not_found', matchedName: '', matchedId: '', suggestions: [] };
       }
@@ -2359,20 +2397,28 @@
         if (form() !== sent) return void prefillLines(index);
         const shown = item => JSON.stringify([item.qty, item.unit || '', item.price, item.iiko_product_id || '', item.warehouse]);
         let completed = 0;
+        const changed = [];
         filled.data.items.forEach((item, at) => {
           const old = invoiceData.items[at];
           if (shown(item) !== shown(old)) completed++;
+          else item.amount_input ??= old.amount_input;
           item.iikoMapping = item.iiko_product_name || '';
           if ((item.iiko_product_id || '') === (old.iiko_product_id || '')) item.saveMapping = old.saveMapping;
+          if (!sameItem(item, old)) changed.push(at);
         });
         invoiceData = filled.data;
         document.getElementById('supplier-input').value = invoiceData.supplier || '';
         renderSupplierStatus();
-        renderItems();
+        refreshItemCards(changed);
         if (completed) showToast(`Дополнено строк: ${completed}. Проверьте`, '✨');
       } catch (err) {
         console.warn('Не удалось дополнить строки:', err);
       }
+    }
+
+    function sameItem(a, b) {
+      const text = value => JSON.stringify(value === '' || value === undefined ? null : value);
+      return Object.keys({ ...a, ...b }).every(key => key === 'saveMapping' || text(a[key]) === text(b[key]));
     }
 
     function acceptPackage(index) {
@@ -2599,7 +2645,8 @@
     function normalizeDateField() {
       const input = document.getElementById('date-input');
       const date = parseInvoiceDate(input.value);
-      if (date && !input.disabled) input.value = date;
+      // Completing lines reads the form too: a date still being typed must not change under the finger
+      if (date && !input.disabled && document.activeElement !== input) input.value = date;
       renderDateStatus();
     }
 
@@ -2683,14 +2730,14 @@
         : invoiceComparison.priceComparisons.find(c => normalizeName(c.name) === normItem);
       if (!cmp) return '';
       if (cmp.isAnomaly && cmp.anomalyMessage) {
-        return `<p class="price-history-note anomaly">🚨 ${escapeHtml(cmp.anomalyMessage)}</p>`;
+        return `<p class="price-history-note anomaly" data-price="${cmp.currentPrice}">🚨 ${escapeHtml(cmp.anomalyMessage)}</p>`;
       }
       if ((cmp.trend === 'up' || cmp.trend === 'down') && cmp.deltaRub != null && cmp.deltaPercent != null) {
         const sign = cmp.trend === 'up' ? '+' : '';
         const icon = cmp.trend === 'up' ? '🔺' : '🔻';
         const prevDate = cmp.previousDate ? ` от ${escapeHtml(cmp.previousDate)}` : '';
         const prevPrice = cmp.previousPrice != null ? ` (было ${roundMoney(cmp.previousPrice).toLocaleString('ru-RU')} ₽${prevDate})` : '';
-        return `<p class="price-history-note ${cmp.trend}">${icon} ${sign}${roundMoney(cmp.deltaRub).toLocaleString('ru-RU')} ₽ (${sign}${roundMoney(cmp.deltaPercent)}%)${prevPrice}</p>`;
+        return `<p class="price-history-note ${cmp.trend}" data-price="${cmp.currentPrice}">${icon} ${sign}${roundMoney(cmp.deltaRub).toLocaleString('ru-RU')} ₽ (${sign}${roundMoney(cmp.deltaPercent)}%)${prevPrice}</p>`;
       }
       return '';
     }
@@ -2845,16 +2892,70 @@
     const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', supplier_invoice_number: 'номер накладной поставщика', total_written: 'итог на фото', items: 'полнота списка позиций' };
     const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
 
-    function renderItems(status, iikoDocument, iikoKitchenDocument) {
-      const container = document.getElementById('items-list');
-      container.innerHTML = '';
-      document.getElementById('items-count').innerText = invoiceData.items.length;
+    function renderOcrNote(status) {
       const headerNote = document.getElementById('ocr-invoice-note');
       const headerFields = status === 'synced' ? [] : (invoiceData.ocr_uncertain_fields || []).filter(field => field !== 'supplier' || !invoiceData.supplier_guess).map(field => ocrInvoiceLabels[field]).filter(Boolean);
       headerNote.hidden = !headerFields.length;
       headerNote.textContent = headerFields.length ? `Сверка с фото · ${headerFields.join(', ')}` : '';
+    }
 
-      invoiceData.items.forEach((item, index) => {
+    function renderItems(status, iikoDocument, iikoKitchenDocument) {
+      const container = document.getElementById('items-list');
+      container.innerHTML = '';
+      document.getElementById('items-count').innerText = invoiceData.items.length;
+      renderOcrNote(status);
+
+      container.append(...invoiceData.items.map((item, index) => createItemCard(item, index, status)));
+
+      if (status) renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument);
+      invoiceData.items.forEach((_, index) => renderCatalogUnit(index));
+      if (isReadOnly) document.querySelectorAll('.catalog-unit :is(input,select,button)').forEach(control => { control.disabled = true; });
+      if (!invoiceData.items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'cabinet-empty';
+        empty.textContent = 'В накладной нет позиций.' + (isReadOnly ? ''
+          : document.getElementById('photo-reprocess').hidden ? ' Добавьте их вручную.'
+            : ' Добавьте их вручную или нажмите «Перераспознать» под фото.');
+        container.append(empty);
+      }
+      renderDuplicateWarning();
+      renderNotesPreview();
+      calculateTotals();
+      renderReview();
+      renderReadinessChecklist();
+      fitNameFields();
+    }
+
+    // Replaces only the given lines: the others keep the field that is being filled in
+    function refreshItemCards(indexes) {
+      let field = null;
+      let caret = null;
+      for (const index of indexes) {
+        const old = document.getElementById(`item-card-${index}`);
+        const card = createItemCard(invoiceData.items[index], index);
+        if (old.contains(document.activeElement)) {
+          const name = document.activeElement.classList[0];
+          caret = [document.activeElement.selectionStart, document.activeElement.selectionEnd];
+          field = name ? card.getElementsByClassName(name)[0] : null;
+        }
+        old.replaceWith(card);
+        renderCatalogUnit(index);
+      }
+      renderOcrNote();
+      calculateTotals();
+      renderReview();
+      fitNameFields();
+      if (!field) return;
+      field.focus({ preventScroll: true });
+      // A new field starts with the caret in front: the next digit would become the first one
+      if (field.type === 'number') { // it does not tell or take a position, but a new value moves the caret to its end
+        const { value } = field;
+        field.value = '';
+        field.value = value;
+      } else if (caret[0] != null) field.setSelectionRange(...caret);
+    }
+
+    function createItemCard(item, index, status) {
         const card = document.createElement('div');
         card.className = 'item-card';
         card.id = `item-card-${index}`;
@@ -2931,26 +3032,7 @@
           </label>` : ''}
         `;
 
-        container.appendChild(card);
-      });
-
-      if (status) renderInvoiceStatus(status, iikoDocument, iikoKitchenDocument);
-      invoiceData.items.forEach((_, index) => renderCatalogUnit(index));
-      if (isReadOnly) document.querySelectorAll('.catalog-unit :is(input,select,button)').forEach(control => { control.disabled = true; });
-      if (!invoiceData.items.length) {
-        const empty = document.createElement('div');
-        empty.className = 'cabinet-empty';
-        empty.textContent = 'В накладной нет позиций.' + (isReadOnly ? ''
-          : document.getElementById('photo-reprocess').hidden ? ' Добавьте их вручную.'
-            : ' Добавьте их вручную или нажмите «Перераспознать» под фото.');
-        container.append(empty);
-      }
-      renderDuplicateWarning();
-      renderNotesPreview();
-      calculateTotals();
-      renderReview();
-      renderReadinessChecklist();
-      fitNameFields();
+        return card;
     }
 
     function fitNameField(field) {
@@ -3182,6 +3264,12 @@
         } else {
           kitchenTotal += s;
         }
+      });
+
+      // The warning compares the saved price: after a correction it is about another number
+      document.querySelectorAll('.price-history-note').forEach(note => {
+        const item = invoiceData.items[Number(note.closest('.item-card').id.slice('item-card-'.length))];
+        note.hidden = !item || Math.abs(item.price - Number(note.dataset.price)) >= 0.01;
       });
 
       const totalVal = invoiceTotal(invoiceData);
@@ -3462,6 +3550,7 @@
       if (!validAmounts()) return;
       const id = invoiceId;
       let result;
+      stateSequence++;
       isSaving = true;
       document.querySelector('.container').inert = true;
       showSaving(true);
@@ -3535,6 +3624,14 @@
       return mappingsToSave;
     }
 
+    function showHeaderFields() {
+      document.getElementById('supplier-input').value = invoiceData.supplier || '';
+      document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
+      document.getElementById('date-input').value = invoiceData.date || '';
+      document.getElementById('notes-input').value = invoiceData.notes || '';
+      document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+    }
+
     async function saveInvoiceNow() {
       let ok = false;
       const id = invoiceId;
@@ -3559,14 +3656,11 @@
         if (res.ok) {
           const saved = await res.json().catch(() => ({}));
           if (saved.version) invoiceVersion = saved.version;
+          if (saved.comparison) invoiceComparison = saved.comparison;
           clearDirty(true);
           if (tg?.initData && saved.data) {
             invoiceData = saved.data;
-            document.getElementById('supplier-input').value = invoiceData.supplier || '';
-            document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
-            document.getElementById('date-input').value = invoiceData.date || '';
-            document.getElementById('notes-input').value = invoiceData.notes || '';
-            document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+            showHeaderFields();
             renderSupplierStatus();
             renderWarehouse();
             renderItems();
@@ -3583,6 +3677,13 @@
         } else {
           const err = await res.json().catch(() => ({}));
           if (err.stale) return 'stale';
+          if (err.expired && keepEdits(id)) {
+            showToast('Окно открыто больше суток. Правки сохранены на этом устройстве: закройте окно и откройте накладную заново из чата.', '⚠️');
+            return false;
+          }
+          // Sent or rejected in the chat meanwhile: only the fresh version helps, repeating the save does not
+          const current = await invoiceOnServer(id);
+          if (current && current.status !== statusArgs[0]) return 'stale';
           showToast(err.message || 'Ошибка сохранения', '⚠️');
         }
       } catch (err) {
@@ -3594,6 +3695,41 @@
         });
       }
       return ok;
+    }
+
+    // The sign-in of a window opened a day ago is over and cannot be renewed from inside.
+    const keptEditsKey = id => `iiko-bot-edits-${id}`;
+
+    function keepEdits(id) {
+      try {
+        localStorage.setItem(keptEditsKey(id), JSON.stringify({ version: invoiceVersion, data: invoiceData }));
+        return true;
+      } catch {
+        return false; // the storage is closed or full: the usual message stays
+      }
+    }
+
+    async function offerKeptEdits() {
+      const id = invoiceId;
+      if (!id || isDirty) return;
+      let kept;
+      try {
+        kept = JSON.parse(localStorage.getItem(keptEditsKey(id)));
+        localStorage.removeItem(keptEditsKey(id));
+      } catch {}
+      if (!kept?.data?.items) return;
+      if (kept.version !== invoiceVersion || isReadOnly) {
+        showToast(`Накладную #${id} изменили после ваших несохранённых правок. Показана свежая версия.`, '⚠️');
+        return;
+      }
+      if (!await askConfirm(`Вернуть правки накладной #${id}, которые не успели сохраниться?`)) return;
+      if (invoiceId !== id || invoiceVersion !== kept.version || isDirty || isLoading || isSaving || isSending) return;
+      invoiceData = kept.data;
+      showHeaderFields();
+      markDirty();
+      renderSupplierStatus();
+      renderWarehouse();
+      renderItems();
     }
 
     // Sent invoices: compare with iiko, then rewrite the same draft
@@ -3886,8 +4022,82 @@
         const mergePanel = document.getElementById('merge-panel');
         if (mergePanel) mergePanel.hidden = true;
       }
+      const openMerged = document.getElementById('open-merged');
+      openMerged.hidden = status !== 'rejected' || !mergedInto;
+      openMerged.textContent = `Открыть #${mergedInto}`;
+      renderLostDraft();
       updateNextWorkButtons();
       renderReferencesRetry();
+    }
+
+    function lostDraftText({ warehouse, outcome }) {
+      const list = numbers => numbers.map(number => `№${number}`).join(', ');
+      switch (outcome?.status) {
+        case 'found': {
+          const { number, lineCount, sum, posted } = outcome.document;
+          return `Нашёл ${posted ? 'проведённый документ' : 'черновик'} №${number}: ${lineCount} поз. на ${roundMoney(sum).toLocaleString('ru-RU')} ₽. Поставщик, дата, склад и строки совпадают.`;
+        }
+        case 'incomplete':
+          return `В iiko есть черновик ${list(outcome.numbers)} без позиций. Удалите его в iikoWeb и нажмите «Черновика нет», чтобы отправить накладную заново.`;
+        case 'different':
+          return `Точного совпадения нет. У ${list(outcome.numbers)} другие строки или реквизиты, сверьте их в iikoWeb. Если это ваш документ, укажите его номер на карточке в чате.`;
+        case 'many':
+          return `Подходят несколько черновиков: ${list(outcome.numbers)}. Сверьте их в iikoWeb и укажите нужный номер на карточке в чате.`;
+        case 'none':
+          return 'Похожий черновик в iiko не нашёлся. Проверьте «Документы» в iikoWeb и нажмите «Черновика нет», чтобы отправить накладную заново.';
+        case 'unavailable':
+          return `Поискать в iiko не удалось: ${outcome.reason}.`;
+        default:
+          return `iiko не ответил на отправку${warehouse === 'household' ? ' хозсклада' : ''}, черновик мог создаться. Найдите его, чтобы не отправить накладную дважды.`;
+      }
+    }
+
+    function renderLostDraft() {
+      const panel = document.getElementById('draft-check');
+      panel.hidden = statusArgs[0] !== 'needs_review' || !tg?.initData;
+      if (panel.hidden) return;
+      document.getElementById('draft-check-text').textContent = lostDraft ? lostDraftText(lostDraft)
+        : 'iiko не ответил на отправку, черновик мог создаться. Проверьте «Документы» в iikoWeb и выберите результат на карточке в чате.';
+      const found = lostDraft?.outcome?.status === 'found' ? lostDraft.outcome.document : null;
+      const link = document.getElementById('draft-link');
+      link.hidden = !found;
+      link.textContent = found ? `✅ Это он, №${found.number}` : '';
+      document.getElementById('draft-find').hidden = document.getElementById('draft-absent').hidden = !lostDraft;
+      document.getElementById('draft-find').textContent = lostDraft?.outcome ? 'Найти ещё раз' : 'Найти черновик в iiko';
+    }
+
+    async function checkLostDraft(action) {
+      if (!lostDraft || isLoading || isSaving || isSending) return;
+      const id = invoiceId;
+      if (action === 'absent' && !await askConfirm('В iikoWeb точно нет этого черновика? Если он есть, повторная отправка создаст дубль.')) return;
+      if (invoiceId !== id || !lostDraft || isLoading || isSending) return;
+      isSending = true;
+      stateSequence++;
+      const container = document.querySelector('.container');
+      container.inert = true;
+      document.getElementById('draft-check-text').textContent = action === 'absent' ? 'Возвращаем накладную в работу…' : 'Ищем черновик в iiko…';
+      let reply = {};
+      try {
+        const response = await apiFetch(`/api/invoice/${id}/draft-check`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, token: lostDraft.token, ...(action === 'link' ? { number: lostDraft.outcome.document.number } : {}) })
+        });
+        reply = await response.json();
+      } catch {
+        reply = { success: false, lost: true, message: 'Не удалось получить ответ. Проверьте соединение и повторите.' };
+      } finally {
+        isSending = false;
+        container.inert = false;
+      }
+      if (reply.outcome) lostDraft = { ...lostDraft, outcome: reply.outcome };
+      renderLostDraft();
+      if (!reply.success) showToast(reply.message || 'Проверка не завершилась. Попробуйте ещё раз.', '⚠️');
+      if (reply.stale || reply.lost || (reply.success && action !== 'find')) await loadInvoiceData(id);
+      if (reply.success && action !== 'find') {
+        haptic('success');
+        showToast(action === 'link' ? 'Черновик найден и записан за накладной' : 'Накладная снова в работе. Сверьте её и отправьте заново.', '✅');
+      }
     }
 
     function renderSupplierStatus() {
@@ -3961,6 +4171,7 @@
         }
         document.getElementById('recognized-products-list').innerHTML = (refs.knownItems || []).map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
         existingMappings = refs.mappings || [];
+        itemMatches.clear();
         if (invoiceId && !isSaving) {
           invoiceData.items.forEach((item, index) => {
             const checkbox = document.querySelector(`#item-card-${index} .mapping-checkbox`);
@@ -4237,7 +4448,9 @@
         panel.hidden = true;
         return;
       }
-      const others = getOtherPendingInvoices();
+      const supplier = normalizeName(invoiceData.supplier);
+      const own = inv => Number(normalizeName(inv.supplier) === supplier);
+      const others = getOtherPendingInvoices().sort((a, b) => own(b) - own(a)); // sheets of one invoice share the supplier
       if (!others.length) {
         showToast('Нет других черновиков для объединения', 'ℹ️');
         return;
@@ -4250,6 +4463,20 @@
       panel.hidden = false;
     }
 
+    function mergeQuestion(sourceId) {
+      const source = (cabinetInvoices || []).find(inv => inv.id === sourceId) || {};
+      const known = value => value && normalizeName(value) !== 'не указан';
+      const short = value => value.length > 30 ? `${value.slice(0, 29)}…` : value;
+      const differs = [];
+      if (known(source.supplier) && known(invoiceData.supplier) && normalizeName(source.supplier) !== normalizeName(invoiceData.supplier)) {
+        differs.push(`поставщик там «${short(source.supplier)}», здесь «${short(invoiceData.supplier)}»`);
+      }
+      if (source.date && invoiceData.date && parseInvoiceDate(source.date) !== parseInvoiceDate(invoiceData.date)) {
+        differs.push(`дата там ${source.date}, здесь ${invoiceData.date}`);
+      }
+      return `Перенести все позиции из #${sourceId} в #${invoiceId}? Отменить объединение нельзя.${differs.length ? ` Внимание: ${differs.join('; ')}.` : ''}`;
+    }
+
     async function applyMergeInvoice() {
       const select = document.getElementById('merge-source-select');
       const sourceId = Number(select?.value);
@@ -4258,7 +4485,7 @@
         showToast('Сначала сохраните текущие правки перед объединением', '⚠️');
         return;
       }
-      if (!await askConfirm(`Перенести все позиции из накладной #${sourceId} в #${invoiceId}? Накладная #${sourceId} будет закрыта как объединённая.`)) return;
+      if (!await askConfirm(mergeQuestion(sourceId))) return;
       const targetId = invoiceId;
       isSending = true;
       const container = document.querySelector('.container');
@@ -4385,6 +4612,7 @@
 
       status.hidden = false;
       status.textContent = 'Загружаем фото…';
+      let type = '';
       try {
         const response = await apiFetch(`/api/invoice/${id}/photo`, { signal: request.signal });
         if (response.status === 404) {
@@ -4394,6 +4622,7 @@
         if (!response.ok) throw new Error('Фото недоступно');
         const photo = await response.blob();
         if (request.signal.aborted) return;
+        type = photo.type;
         photoUrl = URL.createObjectURL(photo);
         image.src = photoUrl;
         await image.decode();
@@ -4404,6 +4633,10 @@
         viewport.scrollTo(0, 0);
       } catch {
         if (request.signal.aborted) return;
+        if (/hei[cf]/.test(type)) { // iPhones show it, most other devices never will
+          status.textContent = 'Фото в формате HEIC здесь не открывается. Посмотрите его кнопкой «Фото» на карточке в чате.';
+          return;
+        }
         status.textContent = 'Фото не удалось загрузить. Повторите или откройте его в карточке Telegram.';
         retry.hidden = false;
       }
@@ -4428,7 +4661,7 @@
       if (searchInput) {
         searchInput.placeholder = filter === 'mappings'
           ? 'Поиск по сопоставлениям и правилам…'
-          : 'Поиск по поставщику, № или дате…';
+          : 'Поиск: поставщик, товар, №, дата';
       }
       if (filter === 'mappings') {
         void loadCabinetMappings();
@@ -4490,6 +4723,7 @@
       if (!rawName) return;
       if (await deleteCabinetEntry(mappingKey(rawName), `Удалить сопоставление «${rawName}»?`, 'Сопоставление удалено')) {
         existingMappings = existingMappings.filter(m => m.raw_name !== rawName);
+        itemMatches.clear();
       }
     }
 
@@ -4524,6 +4758,22 @@
       }
     }
 
+    function matchesCabinetQuery(inv, query) {
+      const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''} ${inv.supplierNumber || ''} ${inv.itemNames || ''}`);
+      return query.split(' ').every(tok => hay.includes(tok));
+    }
+
+    // The card does not list its lines, so it says which of them the search has found
+    function cabinetFoundHtml(inv, query) {
+      if (!query) return '';
+      const words = query.split(' ');
+      const found = value => words.some(word => normalizeName(value).includes(word));
+      const lines = (inv.itemNames || '').split(' · ').filter(name => name && found(name));
+      const parts = [inv.supplierNumber && found(inv.supplierNumber) ? `№ поставщика ${inv.supplierNumber}` : '',
+        lines.slice(0, 2).join(', ') + (lines.length > 2 ? ` и ещё ${lines.length - 2}` : '')].filter(Boolean);
+      return parts.length ? `<div class="cabinet-card-meta">🔎 ${escapeHtml(parts.join(' · '))}</div>` : '';
+    }
+
     function getSentToCheck() {
       const query = normalizeName(cabinetSearch);
       const checked = id => Boolean(cabinetSentChecks[id]?.success);
@@ -4531,8 +4781,7 @@
         .filter(inv => {
           if (inv.status !== 'synced') return false;
           if (!query) return true;
-          const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''}`);
-          return query.split(' ').every(tok => hay.includes(tok));
+          return matchesCabinetQuery(inv, query);
         })
         .map(inv => inv.id)
         .sort((a, b) => checked(a) - checked(b) || (cabinetCheckOrder.get(a) || 0) - (cabinetCheckOrder.get(b) || 0));
@@ -4772,8 +5021,7 @@
 
       const matching = all.filter(inv => {
         if (!query) return true;
-        const hay = normalizeName(`#${inv.id} ${inv.id} ${inv.supplier || ''} ${inv.date || ''} ${inv.document || ''}`);
-        return query.split(' ').every(tok => hay.includes(tok));
+        return matchesCabinetQuery(inv, query);
       });
       const filtered = matching.filter(inv => {
         if (cabinetFilter === 'work' && (inv.status === 'synced' || inv.status === 'rejected')) return false;
@@ -4798,7 +5046,7 @@
         const unmatchedHtml = isPending && inv.unmatchedCount > 0
           ? `<div class="cabinet-unmatched-badge">⚠️ Не сопоставлено: ${inv.unmatchedCount}</div>` : '';
         const sentCheckHtml = inv.status === 'synced' ? formatCabinetSentCheck(cabinetSentChecks[inv.id]) : '';
-        const thumbHtml = inv.hasPhoto ? `<img class="cabinet-thumb" data-thumb-id="${inv.id}" alt="">` : '';
+        const thumbHtml = inv.hasPhoto ? `<img class="cabinet-thumb" data-thumb-id="${inv.id}" alt="" onerror="this.hidden = true">` : '';
         return `
           <button type="button" class="cabinet-card" data-invoice-id="${inv.id}" onclick="openInvoiceFromCabinet(${inv.id})">
             <div class="cabinet-card-body">
@@ -4813,6 +5061,7 @@
                   <span>${escapeHtml(subMeta)}</span>
                   <span class="cabinet-card-total">${escapeHtml(total)}</span>
                 </div>
+                ${cabinetFoundHtml(inv, query)}
                 ${unmatchedHtml}
                 ${sentCheckHtml}
               </div>
@@ -4927,6 +5176,32 @@
       if (requested && cabinetLoaded) showToast('Не удалось обновить список. Показаны прежние данные.', '⚠️');
     }
 
+    let stateSequence = 0; // grows with every load and save, so that a list requested earlier is not compared with them
+    let reportedChange = '';
+
+    // The open invoice was sent, rejected or returned in the chat, by the queue or in another window
+    function noticeStatusChange(invoices, seen) {
+      if (seen !== stateSequence || !invoiceId || currentView !== 'editor' || isSaving || isSending || iikoEditing) return;
+      const now = invoices.find(inv => inv.id === invoiceId);
+      if (!now || (now.status === statusArgs[0] && Boolean(now.queued) === isQueued)) return;
+      const id = invoiceId;
+      const wasQueued = isQueued;
+      const show = async () => {
+        await loadInvoiceData(id);
+        if (invoiceId === id) showToast(wasQueued && now.status === 'synced' ? `Бот отправил накладную #${id} из очереди`
+          : `Накладная #${id} изменилась в чате или в другом окне. Показано актуальное состояние.`, 'ℹ️');
+      };
+      if (!isDirty) return void show();
+      if (now.status === statusArgs[0]) return; // only the queue changed, the edits can still be saved
+      const change = `${id} ${now.status}`;
+      if (reportedChange === change) return;
+      reportedChange = change;
+      showToast(`Накладная #${id} изменилась в чате или в другом окне: «${cabinetStatusInfo(now).text}». Правки на экране уже не сохранить.`, '⚠️',
+        { label: 'Показать', run: () => setTimeout(() => { if (invoiceId === id) void show(); }) });
+    }
+
+    let recentTag = '';
+    let recentPayload = null; // what the tag stands for: an unchanged list comes back as 304 without a body
     let refreshingRecent = false;
     async function refreshRecentInvoices(force = false) {
       if ((!force && document.hidden) || isLoading || refreshingRecent) return;
@@ -4936,14 +5211,20 @@
         if (currentView === 'cabinet') renderCabinet();
       }
       try {
-        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`);
-        if (!response.ok) {
+        const seen = stateSequence;
+        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`, recentTag ? { headers: { 'If-None-Match': recentTag } } : {});
+        const unchanged = response.status === 304 ? recentPayload : null;
+        if (!response.ok && !unchanged) {
           showCabinetLoadError(force, response.status === 401 || response.status === 403
             ? 'Нет доступа к накладным. Закройте окно и откройте кабинет заново из чата с ботом.' : undefined);
           return;
         }
         if (isLoading) return;
-        const payload = await response.json();
+        const payload = unchanged || await response.json();
+        if (!unchanged) {
+          recentPayload = payload;
+          recentTag = response.headers.get('ETag') || '';
+        }
         if (isLoading) return;
         const invoices = payload.invoices || [];
         recognitionQueueCount = Number(payload.recognitionQueueCount) || 0;
@@ -4952,6 +5233,7 @@
         cabinetInvoices = invoices;
         if (currentView === 'cabinet') renderCabinet();
         if (invoiceId) renderRecentInvoices(invoices);
+        noticeStatusChange(invoices, seen);
       } catch {
         // A temporary connection failure leaves the current list and edits visible.
         showCabinetLoadError(force);
@@ -4982,6 +5264,7 @@
     async function loadInvoiceData(id) {
       if (isLoading || isSaving || isSending) return;
       isLoading = true;
+      stateSequence++;
       // Switching inside the editor: on failure the current invoice and its unsaved edits stay.
       const staysOn = currentView === 'editor' && invoiceId !== id ? invoiceId : null;
       const fail = (message, retry) => {
@@ -5007,6 +5290,7 @@
           invoiceHasPhoto = Boolean(json.hasPhoto);
           invoiceMerged = json.merged === true;
           mergedInto = json.mergedInto || null;
+          lostDraft = json.review || null;
           householdOnly = json.householdOnly === true;
           isQueued = json.queued === true;
           document.getElementById('invoice-id-display').innerText = `#${invoiceId}`;
@@ -5020,11 +5304,7 @@
             householdRoots = json.householdRoots;
           }
 
-          document.getElementById('supplier-input').value = invoiceData.supplier || '';
-          document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
-          document.getElementById('date-input').value = invoiceData.date || '';
-          document.getElementById('notes-input').value = invoiceData.notes || '';
-          document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+          showHeaderFields();
           const mergePanel = document.getElementById('merge-panel');
           if (mergePanel) mergePanel.hidden = true;
           renderSupplierStatus();
@@ -5053,6 +5333,7 @@
         isLoading = false;
         container.inert = false;
         renderReview();
+        void offerKeptEdits();
         if (!cabinetLoaded) void refreshRecentInvoices(); // opened from a chat link: get the whole list now
       }
     }

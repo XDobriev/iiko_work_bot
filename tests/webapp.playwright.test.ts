@@ -10,7 +10,9 @@ import { InvoiceWorkflow } from '../src/workflow/invoice-workflow.js';
 import { createWebAppRequestHandler, type WebAppServerOptions } from '../src/webapp/server.js';
 import { InvoiceData } from '../src/types/index.js';
 import { webAppFetch } from './helpers/webapp-request.js';
-import { InMemoryIikoTransport } from '../src/iiko/transport.js';
+import { InMemoryIikoTransport, type IikoDraft } from '../src/iiko/transport.js';
+import type { CatalogProduct } from '../src/iiko/matcher.js';
+import { invoiceDateInMoscow } from '../src/workflow/invoice-date.js';
 
 const webAppOrigin = 'http://webapp.test';
 const windows = process.platform === 'win32';
@@ -1775,6 +1777,296 @@ test('Playwright: merging a sheet shows its lines at once and the next save is a
   await page.locator('#inline-save-btn').click();
   await page.waitForFunction(() => document.getElementById('toast-text')?.textContent === 'Сохранено в базу!');
   assert.deepEqual(repo.getInvoiceData(target)?.items.map(item => item.price), [110, 100]);
+});
+
+const twoLines = (overrides: Partial<InvoiceData> = {}): InvoiceData => ({
+  date: invoiceDateInMoscow().split('-').reverse().join('.'), supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+  items: [
+    { name: 'Лук', qty: 5, price: 40, sum: 200, unit: 'кг', iiko_product_id: 'onion', iiko_product_name: 'Лук' },
+    { name: 'Соль', qty: 1, price: 100, sum: 100, unit: 'кг', iiko_product_id: 'salt', iiko_product_name: 'Соль' }
+  ], ...overrides
+});
+
+/** A signed in phone with a small catalog; every question of the page is answered with yes and kept. */
+async function openScenario(t: import('node:test').TestContext, options: { products?: CatalogProduct[]; iiko?: object } = {}) {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ suppliers: ['Ферма', 'ИП Ахмедов', 'Метро'],
+    products: [{ id: 'onion', name: 'Лук', unit: 'кг' }, { id: 'salt', name: 'Соль', unit: 'кг' }, ...(options.products ?? [])], ...options.iiko });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const context = await browser.newContext({ viewport: { width: 390, height: 760 }, hasTouch: true });
+  t.after(() => context.close());
+  const botToken = 'playwright-scenarios';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  const questions: string[] = [];
+  page.on('dialog', dialog => { questions.push(dialog.message()); return dialog.accept(); });
+  const save = (overrides?: Partial<InvoiceData>) => repo.saveInvoice(twoLines(overrides), { userId: 123, chatId: 123 }).invoiceId;
+  const open = async (id: number) => {
+    await page.goto(`${webAppOrigin}/?invoiceId=${id}`);
+    await page.locator('#supplier-status', { hasText: /справочнике|выберите/ }).waitFor();
+  };
+  const toast = (text: string | RegExp) => page.locator('#toast.show', { hasText: text }).waitFor({ timeout: 8000 });
+  return { repo, iiko, workflow, page, save, open, toast, questions };
+}
+
+test('Playwright: names missing in a large catalog do not slow down typing', async t => {
+  const words = ['Говядина', 'Свинина', 'Курица', 'Сыр', 'Молоко', 'Сливки', 'Рыба', 'Лосось', 'Креветки', 'Мука'];
+  const kinds = ['охлаждённая', 'замороженная', 'фермерская', 'импортная', 'копчёная', 'маринованная', 'резаная', 'очищенная'];
+  const products = Array.from({ length: 2000 }, (_, i) => ({ id: `p${i}`, name: `${words[i % 10]} ${kinds[Math.floor(i / 10) % 8]} арт ${i}`, unit: 'кг' }));
+  const { page, save, open } = await openScenario(t, { products });
+  await open(save({ items: Array.from({ length: 15 }, (_, i) => ({ name: `${words[i % 10]} ${kinds[i % 8]} отборная`, qty: 2, price: 10, sum: 20, unit: 'кг' })) }));
+  const spent = await page.evaluate(() => {
+    const price = document.querySelector<HTMLInputElement>('#item-card-0 .price-input')!;
+    const start = performance.now();
+    for (const value of ['1', '12', '125', '1250']) {
+      price.value = value;
+      price.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return performance.now() - start;
+  });
+  assert.ok(spent < 800, `four digits took ${Math.round(spent)} ms`);
+  assert.equal(await page.locator('#item-sum-0').inputValue(), '2500');
+});
+
+test('Playwright: completing lines keeps the field being filled in', async t => {
+  const { page, save, open, toast } = await openScenario(t, { products: [{ id: 'cream', name: 'Сливки 33%', unit: 'л' }, { id: 'cream2', name: 'Сливки 10%', unit: 'л' }] });
+  const id = save({ items: [{ name: 'Сливки', qty: 3, price: 100, sum: 300, unit: 'шт' }, twoLines().items[0]] });
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/prefill', async route => { await held; return route.fallback(); });
+  await open(id);
+  await page.locator('#item-card-0 .chip-suggestion-btn').first().click();
+  const price = page.locator('#item-card-1 .price-input');
+  await price.click();
+  await page.evaluate(() => { (document.activeElement as any).kept = true; });
+  const answered = page.waitForResponse('**/prefill');
+  release();
+  await answered;
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(() => (document.activeElement as any).kept), true, 'the same field stays focused');
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.type('55');
+  assert.equal(await price.inputValue(), '55');
+  assert.equal(await page.locator('#item-sum-1').inputValue(), '275');
+  await page.locator('#inline-save-btn').click();
+  await toast('Сохранено');
+});
+
+test('Playwright: completing the line being filled in keeps typing where it was', async t => {
+  const { page, save, open } = await openScenario(t, { products: [{ id: 'cream', name: 'Сливки 33%', unit: 'л' }, { id: 'cream2', name: 'Сливки 10%', unit: 'л' }] });
+  const id = save({ items: [{ name: 'Сливки', qty: 3, price: 100, sum: 300, unit: 'шт' }] });
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/prefill', async route => {
+    await held;
+    const { data } = route.request().postDataJSON();
+    data.items[0].unit = 'л';
+    return route.fulfill({ json: { success: true, data } });
+  });
+  await open(id);
+  await page.locator('#item-card-0 .chip-suggestion-btn').first().click();
+  const price = page.locator('#item-card-0 .price-input');
+  await price.click();
+  await page.evaluate(() => { (document.activeElement as any).old = true; });
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.type('12');
+  release();
+  await page.waitForFunction(() => !(document.querySelector('#item-card-0 .price-input') as any).old);
+  await page.keyboard.type('5');
+  assert.equal(await price.inputValue(), '125');
+  assert.equal(await page.locator('#item-sum-0').inputValue(), '375');
+});
+
+test('Playwright: an unknown or misread supplier opens a list to choose from', async t => {
+  const { page, save, open } = await openScenario(t);
+  const options = page.locator('#supplier-autocomplete .autocomplete-item');
+  await open(save({ supplier: 'Не указан' }));
+  await page.locator('#supplier-input').click();
+  assert.deepEqual((await options.allInnerTexts()).map(text => text.trim()), ['Ферма', 'ИП Ахмедов', 'Метро']);
+  await options.filter({ hasText: 'Метро' }).click();
+  assert.equal(await page.locator('#supplier-input').inputValue(), 'Метро');
+
+  await page.evaluate(() => (window as any).clearDirty());
+  await open(save({ supplier: 'ИП Ахмэдов' }));
+  await page.locator('#supplier-input').click();
+  assert.equal((await options.first().innerText()).trim(), 'ИП Ахмедов');
+  assert.match(await page.locator('#supplier-autocomplete').innerText(), /нет в справочнике/);
+  assert.equal(await options.count(), 3);
+});
+
+test('Playwright: a price warning goes away when the price is corrected', async t => {
+  const { workflow, page, save, open, toast } = await openScenario(t);
+  await workflow.confirmAndSync(save());
+  const wrong = twoLines();
+  wrong.items[0] = { ...wrong.items[0], price: 400, sum: 2000 };
+  await open(save(wrong));
+  const warning = page.locator('#item-card-0 .price-history-note:visible');
+  assert.match(await warning.innerText(), /900%/);
+  await page.locator('#item-card-0 .price-input').fill('40');
+  assert.equal(await warning.count(), 0, 'the old warning is about another price');
+  await page.locator('#inline-save-btn').click();
+  await toast('Сохранено');
+  assert.equal(await warning.count(), 0);
+});
+
+test('Playwright: an invoice closed in the chat is shown closed in the open editor', async t => {
+  const { workflow, page, save, open, toast } = await openScenario(t);
+  const rejected = save();
+  await open(rejected);
+  workflow.rejectInvoice(rejected);
+  await page.locator('#status-badge', { hasText: 'Отклонена' }).waitFor({ timeout: 9000 });
+  await toast('в чате или в другом окне');
+  assert.equal(await page.locator('#inline-save-btn').isVisible(), false);
+});
+
+test('Playwright: edits of an invoice sent from the chat are not dropped without a question', async t => {
+  const { workflow, page, save, open, questions } = await openScenario(t);
+  const id = save({ supplier: 'Метро' });
+  await open(id);
+  await page.locator('#item-card-0 .price-input').fill('45');
+  assert.equal((await workflow.confirmAndSync(id)).success, true);
+  await page.locator('#toast.show', { hasText: 'Правки на экране уже не сохранить' }).waitFor({ timeout: 9000 });
+  assert.equal(await page.locator('#item-card-0 .price-input').inputValue(), '45');
+  assert.deepEqual(questions, []);
+  await page.evaluate(() => (window as any).saveInvoice());
+  await page.locator('#status-badge', { hasText: 'Создана в iiko' }).waitFor();
+  assert.match(questions[0], /правки не сохранены/);
+  assert.equal(await page.locator('#item-card-0 .price-input').inputValue(), '40');
+});
+
+test('Playwright: an unconfirmed send is finished without leaving the Mini App', async t => {
+  let lost = true;
+  const iiko: InMemoryIikoTransport[] = [];
+  const scenario = await openScenario(t, { iiko: { failDraft: (draft: IikoDraft) => {
+    if (!lost) return undefined;
+    iiko[0].documents.set('lost', { id: 'lost', number: '0961', status: 'DRAFT', editable: true, ...iiko[0].contentOf(draft) });
+    return { message: 'Нет ответа', requiresReview: true };
+  } } });
+  const { workflow, page, save, open, questions } = scenario;
+  iiko.push(scenario.iiko);
+  const id = save();
+  await workflow.confirmAndSync(id);
+  await open(id);
+  assert.match(await page.locator('#draft-check').innerText(), /не ответил/);
+  await page.getByRole('button', { name: 'Найти черновик в iiko' }).click();
+  const link = page.getByRole('button', { name: 'Это он, №0961' });
+  await link.waitFor();
+  assert.match(await page.locator('#draft-check').innerText(), /2 поз\. на 300 ₽/);
+  await link.click();
+  await page.locator('#status-badge', { hasText: 'Создана в iiko' }).waitFor();
+  assert.equal(await page.locator('#draft-check').isVisible(), false);
+
+  scenario.iiko.documents.clear();
+  const other = save({ supplier: 'Метро' });
+  await workflow.confirmAndSync(other);
+  scenario.iiko.documents.clear();
+  lost = false;
+  await open(other);
+  await page.getByRole('button', { name: 'Черновика нет' }).click();
+  await page.locator('#status-badge', { hasText: 'Черновик' }).waitFor();
+  assert.match(questions.at(-1)!, /дубль/);
+  assert.equal(await page.locator('#item-card-0 .price-input').isEnabled(), true);
+});
+
+test('Playwright: merging warns about another supplier and date', async t => {
+  const { page, save, open, questions, workflow } = await openScenario(t);
+  const target = save();
+  const source = save({ supplier: 'ИП Ахмедов', date: '01.12.2026' });
+  const same = save();
+  await open(target);
+  await page.locator('#btn-merge-toggle').click();
+  assert.equal(await page.locator('#merge-source-select').inputValue(), String(same), 'the same supplier comes first');
+  await page.locator('#merge-source-select').selectOption(String(source));
+  await page.locator('#btn-merge-apply').click();
+  await page.locator('#item-card-3').waitFor();
+  assert.match(questions[0], /ИП Ахмедов/);
+  assert.match(questions[0], /01\.12\.2026/);
+  assert.match(questions[0], /Отменить объединение нельзя/);
+  assert.ok(questions[0].length <= 250);
+
+  await page.locator('#btn-merge-toggle').click();
+  await page.locator('#btn-merge-apply').click();
+  await page.locator('#item-card-5').waitFor();
+  assert.doesNotMatch(questions[1], /Внимание/);
+
+  await open(source);
+  await page.getByRole('button', { name: `Открыть #${target}` }).click();
+  await page.locator('#invoice-id-display', { hasText: `#${target}` }).waitFor();
+  assert.equal(workflow.getInvoiceCard(source)!.domain.invoice.status, 'rejected');
+});
+
+test('Playwright: the cabinet finds an invoice by item and supplier number', async t => {
+  const { page, save } = await openScenario(t);
+  const first = save({ supplier_invoice_number: 'УТ-7788' });
+  save({ supplier: 'Метро', items: [{ name: 'Сельдерей', qty: 1, price: 10, sum: 10, unit: 'кг' }] });
+  await page.goto(webAppOrigin);
+  await page.locator('.cabinet-card').first().waitFor();
+  const found = async (query: string) => {
+    await page.locator('#cabinet-search').fill(query);
+    return page.locator('.cabinet-card').evaluateAll(cards => cards.map(card => Number(card.getAttribute('data-invoice-id'))));
+  };
+  assert.deepEqual(await found('ут-7788'), [first]);
+  assert.deepEqual(await found('ферма лук'), [first]);
+  assert.match(await page.locator('.cabinet-card').innerText(), /Лук/);
+  assert.equal((await found('сельдер')).length, 1);
+});
+
+test('Playwright: edits made in an expired window come back after it is opened again', async t => {
+  const { repo, page, save, open, toast, questions } = await openScenario(t);
+  const id = save();
+  await open(id);
+  let expired = true;
+  await page.route(`**/api/invoice/${id}`, route => expired && route.request().method() === 'POST'
+    ? route.fulfill({ status: 401, json: { success: false, expired: true, message: 'Окно открыто больше суток.' } }) : route.fallback());
+  await page.locator('#item-card-0 .price-input').fill('45');
+  await page.locator('#inline-save-btn').click();
+  await toast('Правки сохранены на этом устройстве');
+  expired = false;
+  await page.waitForFunction('!isSaving');
+  await page.evaluate(() => (window as any).clearDirty());
+  let offline = true;
+  await page.route(`**/api/invoice/${id}?*`, route => offline ? route.abort() : route.fallback());
+  await page.evaluate(id => (window as any).loadInvoiceData(id), id);
+  assert.equal(questions.length, 0, 'a failed load does not use up the kept edits');
+  offline = false;
+  await open(id);
+  await page.locator('#inline-save-btn').waitFor();
+  assert.match(questions.at(-1)!, /Вернуть/);
+  assert.equal(await page.locator('#item-card-0 .price-input').inputValue(), '45');
+  assert.equal(repo.getInvoiceData(id)!.items[0].price, 40, 'nothing is saved without the user');
+  await page.locator('#inline-save-btn').click();
+  await toast('Сохранено');
+  assert.equal(repo.getInvoiceData(id)!.items[0].price, 45);
+  const asked = questions.length;
+  await open(id);
+  assert.equal(questions.length, asked);
+});
+
+test('Playwright: a HEIC photo the browser cannot show is explained instead of offering a retry', async t => {
+  const { workflow, page, save, open } = await openScenario(t);
+  const id = save();
+  t.mock.method(workflow, 'photoSheets' as any, () => [id]);
+  await page.route('**/photo', route => route.fulfill({ status: 200, contentType: 'image/heic', body: Buffer.from('not a picture') }));
+  await open(id);
+  await page.locator('#photo-status', { hasText: 'HEIC' }).waitFor();
+  assert.equal(await page.locator('#photo-retry').isVisible(), false);
+});
+
+test('Playwright: an open cabinet does not download the same list again', async t => {
+  const { workflow, page, save } = await openScenario(t);
+  const id = save();
+  const answers: number[] = [];
+  page.on('response', response => { if (response.url().includes('/api/invoices/recent')) answers.push(response.status()); });
+  await page.goto(webAppOrigin);
+  await page.locator('.cabinet-card').waitFor();
+  await page.evaluate(() => (window as any).refreshRecentInvoices(true));
+  assert.deepEqual(answers.slice(0, 2), [200, 304]);
+  assert.equal(await page.locator('.cabinet-card').count(), 1);
+  workflow.rejectInvoice(id);
+  await page.evaluate(() => (window as any).refreshRecentInvoices(true));
+  await page.locator('.cabinet-status', { hasText: 'Отклонена' }).waitFor();
 });
 
 test('Playwright: a mapping or rule being deleted ignores a second tap', async t => {

@@ -18,6 +18,8 @@ export interface TelegramAuthValidationResult {
   user?: any;
   authDate?: number;
   error?: string;
+  /** Signed long ago: the window has to be opened again. */
+  expired?: boolean;
 }
 
 /**
@@ -54,7 +56,7 @@ export function validateTelegramInitData(
     }
     const now = Math.floor(Date.now() / 1000);
     if (maxAgeSeconds > 0 && (now - authDate > maxAgeSeconds || authDate > now + 300)) {
-      return { isValid: false, error: 'initData has expired' };
+      return { isValid: false, error: 'initData has expired', expired: now > authDate };
     }
 
     // Sort all keys except hash alphabetically
@@ -170,6 +172,8 @@ export interface WebAppServerOptions {
   onIikoResult?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['confirmAndSync']>>) => Promise<void> | void;
   downloadInvoicePhoto?: (fileId: string) => Promise<Buffer>;
   onIikoUpdated?: (invoiceId: number, result: Awaited<ReturnType<InvoiceWorkflow['updateSentInvoice']>>) => Promise<void> | void;
+  /** The draft of an unconfirmed send was searched for, linked or declared missing. */
+  onDraftCheck?: (invoiceId: number) => Promise<void> | void;
   botToken?: string;
   requireAuth?: boolean;
   allowedUserIds?: number[];
@@ -186,7 +190,7 @@ export function createWebAppRequestHandler(
     // Enable CORS
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Telegram-Init-Data');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Telegram-Init-Data, If-None-Match');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -203,10 +207,11 @@ export function createWebAppRequestHandler(
     const reprocessMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/reprocess$/);
     const prefillMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/prefill$/);
     const mergeMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/merge$/);
+    const draftCheckMatch = req.method === 'POST' && pathname.match(/^\/api\/invoice\/(\d+)\/draft-check$/);
     const deleteMappingRoute = req.method === 'DELETE' && pathname === '/api/mappings';
     const batchSentCheckRoute = req.method === 'POST' && pathname === '/api/invoices/check-sent';
     const requiresStrictAuth = Boolean(
-      invoiceConfirmation || sentDocuments || rejectMatch || restoreMatch || reprocessMatch || mergeMatch || deleteMappingRoute || batchSentCheckRoute
+      invoiceConfirmation || sentDocuments || rejectMatch || restoreMatch || reprocessMatch || mergeMatch || draftCheckMatch || deleteMappingRoute || batchSentCheckRoute
     );
     const allowedIds = options?.allowedUserIds ?? config.telegram.allowedUserIds;
 
@@ -256,6 +261,11 @@ export function createWebAppRequestHandler(
 
         const authResult = validateTelegramInitData(initData, botToken);
         if (!authResult.isValid) {
+          if (authResult.expired) {
+            sendJson(res, 401, { success: false, expired: true,
+              message: 'Окно открыто больше суток. Закройте его и откройте заново из чата с ботом.' });
+            return;
+          }
           res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ success: false, message: `Ошибка авторизации Telegram WebApp: ${authResult.error || 'неверная подпись'}` }));
           return;
@@ -408,11 +418,21 @@ export function createWebAppRequestHandler(
     if (pathname === '/api/invoices/recent' && req.method === 'GET') {
       const requestedLimit = parseInt(parsedUrl.searchParams.get('limit') || '', 10);
       const limit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.min(500, requestedLimit) : 100;
-      sendJson(res, 200, {
+      const body = JSON.stringify({
         success: true,
         invoices: workflow.getRecentInvoicesWithData(limit),
         recognitionQueueCount: workflow.telegramInputs.pending().length
       });
+      // An open page asks every few seconds, mostly for the same list.
+      const etag = `"${crypto.createHash('sha1').update(body).digest('hex')}"`;
+      res.setHeader('ETag', etag);
+      if (req.headers['if-none-match'] === etag) {
+        res.writeHead(304);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(body);
       return;
     }
 
@@ -449,7 +469,7 @@ export function createWebAppRequestHandler(
         }
 
         sendJson(res, 200, {
-          success: true, message: saved.message, data: saved.data, cardText: saved.cardText, version: saved.version,
+          success: true, message: saved.message, data: saved.data, cardText: saved.cardText, version: saved.version, comparison: saved.comparison,
           ...(wasQueued && !workflow.sendQueue.has(invoiceId) ? { unqueued: true } : {})
         });
       } catch (err) {
@@ -656,6 +676,41 @@ export function createWebAppRequestHandler(
         console.warn('[WebApp] Не удалось обновить объединённую карточку в Telegram:', err);
       }
       sendJson(res, 200, { success: true, message: result.message, data: result.data, version: result.version });
+      return;
+    }
+
+    // 12.1. POST /api/invoice/:id/draft-check — finish a send that iiko never confirmed
+    if (draftCheckMatch) {
+      const invoiceId = Number(draftCheckMatch[1]);
+      let body: { action?: unknown; token?: unknown; number?: unknown } | null;
+      try {
+        body = JSON.parse(await readRequestBody(req));
+      } catch (err) {
+        sendJson(res, err instanceof RequestBodyTooLarge ? 413 : 400, { success: false, message: 'Не удалось прочитать запрос' });
+        return;
+      }
+      const { action, token, number } = body ?? {};
+      if (typeof token !== 'string' || !['find', 'link', 'absent'].includes(String(action)) || (action === 'link' && typeof number !== 'string')) {
+        sendJson(res, 400, { success: false, message: 'Не удалось прочитать запрос' });
+        return;
+      }
+      const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+      let done = invoice?.status === 'needs_review' && invoice.iiko_attempt_token === token;
+      if (!done) {
+        sendJson(res, 409, { success: false, stale: true, message: 'Эта проверка устарела, загружено актуальное состояние.' });
+        return;
+      }
+      if (action === 'find') done = Boolean(await workflow.draftSearch.run(invoiceId));
+      else if (action === 'link') done = await workflow.linkFoundDraft(invoiceId, token, String(number));
+      else done = workflow.allowIikoRetry(invoiceId, token);
+      try {
+        await options?.onDraftCheck?.(invoiceId);
+      } catch (err) {
+        console.warn('[WebApp] Не удалось показать проверку черновика в Telegram:', err);
+      }
+      const outcome = workflow.draftSearch.last(invoiceId, token)?.outcome;
+      sendJson(res, done ? 200 : 409, { success: done, ...(outcome ? { outcome } : {}),
+        ...(done ? {} : { message: action === 'link' ? 'Черновик в iiko изменился или пропал. Проверьте его ещё раз.' : 'Проверка не завершилась. Попробуйте ещё раз.' }) });
       return;
     }
 

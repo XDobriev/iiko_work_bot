@@ -165,6 +165,20 @@ export async function showDraftSearch(
   });
 }
 
+/** The draft of an unconfirmed send was checked in the Mini App: the chat card shows the same state. */
+export async function showDraftCheck(bot: Pick<Bot, 'api'>, workflow: InvoiceWorkflow, invoiceId: number): Promise<void> {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  if (!invoice) return;
+  if (invoice.status === 'needs_review') {
+    const search = workflow.draftSearch.last(invoiceId, invoice.iiko_attempt_token);
+    if (search) await showDraftSearch(bot, workflow, { invoiceId, search, notify: false });
+  } else if (invoice.status === 'synced') {
+    await showMiniAppIikoResult(bot, workflow, invoiceId, { success: true, documentNumber: invoice.iiko_document_id || undefined });
+  } else {
+    await updateTelegramInvoiceCard(bot, workflow, invoiceId);
+  }
+}
+
 /** Показывает итог отправки в iiko в карточке; если её нельзя изменить — отдельным сообщением. */
 export async function presentSyncOutcome(
   ctx: Context, workflow: InvoiceWorkflow, card: InvoiceCard, result: SyncInvoiceResult
