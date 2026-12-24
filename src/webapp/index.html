@@ -1916,6 +1916,30 @@
       return matches.slice(0, limit).map(m => m.item);
     }
 
+    // Goods, prepared items and services by name or by kind: «услуга» lists all services.
+    function searchCatalog(query, limit = 40) {
+      // Services are few and would never show up among the first names of a long catalog.
+      if (!normalizeName(query)) {
+        const isService = product => product.type === 'SERVICE';
+        return [...catalogProducts.filter(isService), ...catalogProducts.filter(p => !isService(p))].slice(0, 30);
+      }
+      const label = product => `${product.name} ${productTypeLabel(product.type)}`;
+      const exact = filterAutocomplete(catalogProducts, query, label, limit);
+      if (exact.length) return exact;
+      // Another word form or a typo: «Транспортные расходы» is «Транспортный расход» in iiko.
+      const tokens = tokenize(query);
+      return catalogProducts.filter(product => {
+        const words = tokenize(label(product));
+        return tokens.every(token => words.some(word => word.includes(token) || isSimilarWord(token, word)));
+      }).slice(0, limit);
+    }
+
+    function isSimilarWord(a, b) {
+      const shorter = Math.min(a.length, b.length);
+      if (shorter < 4 || Math.abs(a.length - b.length) > 2 || /\d/.test(a + b)) return false;
+      return levenshtein(a, b) <= (shorter >= 5 ? 2 : 1);
+    }
+
     function closeAllAutocompletes() {
       document.querySelectorAll('.autocomplete-list').forEach(el => { el.hidden = true; });
     }
@@ -1964,7 +1988,7 @@
         return;
       }
       closeAllAutocompletes();
-      const matches = filterAutocomplete(catalogProducts, input.value, p => p.name, 40);
+      const matches = searchCatalog(input.value);
       if (!matches.length) {
         list.innerHTML = '<div class="autocomplete-empty">Ничего не найдено в номенклатуре iiko</div>';
       } else {
@@ -2326,11 +2350,6 @@
       invoiceData.items[index].iikoMapping = chosenName;
       invoiceData.items[index].iiko_product_name = chosenName;
       invoiceData.items[index].iiko_product_id = found?.id || (id && !isStandInId(id) ? id : undefined);
-      if (found?.type === 'SERVICE' && !found.unit && /^(кг|г|гр|л|мл)$/i.test(invoiceData.items[index].unit || '')) {
-        invoiceData.items[index].unit = 'шт';
-        const unitSel = document.querySelector(`#item-card-${index} .unit-select`);
-        if (unitSel) unitSel.value = 'шт';
-      }
       markDirty(index);
       updateItemMatcherBox(index);
       calculateTotals();
@@ -2580,13 +2599,18 @@
         updateAmounts(index, pack.sourceQty, pack.sourceUnit, item.sum);
         delete item.package_conversion;
       }
+      // A new line starts in kilograms, but a service has no weight. The amounts stay as they are.
+      const metric = /^(кг|г|гр|л|мл)$/i;
+      if (!isReadOnly && product?.type === 'SERVICE' && metric.test(item.unit || '') && !metric.test(product.unit || '')) {
+        item.unit = product.unit || 'шт';
+        delete item.package_conversion;
+        const select = document.querySelector(`#item-card-${index} .unit-select`);
+        if (![...select.options].some(o => o.value === item.unit)) select.add(new Option(item.unit, item.unit));
+        select.value = item.unit;
+        markDirty(index);
+      }
       if (!product?.unit) {
-        if (product?.type === 'SERVICE') {
-          const isMetric = /^(кг|г|гр|л|мл)$/i.test(item.unit || '');
-          panel.innerHTML = `<b>Услуга iiko</b>` + (isMetric && !isReadOnly
-            ? `<small>У услуги в iiko не указана весовая единица — лучше указать «шт».</small><button type="button" onclick="onItemUnitChange(${index}, 'шт'); renderItems();">Перевести в шт</button>`
-            : '');
-        }
+        if (product?.type === 'SERVICE') panel.innerHTML = '<b>Услуга iiko</b>';
         return;
       }
       const unit = product.unit;
@@ -3546,11 +3570,6 @@
           const an = analyzeItemMatch(item.name, explicit, item.iiko_product_id, item.ocr_uncertain_fields?.includes('name'));
           if (an.status !== 'matched') {
             problems.push({ label: `№${index + 1}: выбрать товар iiko`, target: `#item-card-${index}` });
-          } else {
-            const matchedProd = catalogById.get(an.matchedId || item.iiko_product_id);
-            if (matchedProd?.type === 'SERVICE' && !matchedProd.unit && /^(кг|г|гр|л|мл)$/i.test(item.unit || '')) {
-              problems.push({ label: `№${index + 1}: указать шт для услуги`, target: `#item-card-${index}` });
-            }
           }
         }
       });
