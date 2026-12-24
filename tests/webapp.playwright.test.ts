@@ -389,7 +389,11 @@ test('Playwright: all visible lines must be reviewed again after an edit before 
     assert.equal(await all.isDisabled(), true);
     assert.equal(await send.isDisabled(), true);
     assert.equal(await first.isChecked(), false);
+    // The changed line tells why it cannot be ticked yet; the one still ticked has nothing to explain
+    const labels = () => page.locator('.item-reviewed').evaluateAll(els => els.map(el => (el as HTMLElement).innerText.trim()));
+    assert.deepEqual(await labels(), ['Сверено · сначала сохраните правки', 'Сверено']);
     await page.evaluate(() => (window as unknown as { saveInvoice: () => Promise<void> }).saveInvoice());
+    assert.deepEqual(await labels(), ['Сверено', 'Сверено']);
     assert.equal(await send.isDisabled(), true);
     assert.equal(iiko.drafts.length, 0);
     assert.match(await page.locator('#item-card-0 .ocr-review-note').innerText(), /с фото/);

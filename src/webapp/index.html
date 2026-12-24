@@ -914,7 +914,9 @@
       font-size: 14px;
       cursor: pointer;
     }
-    .item-reviewed input { width: 18px; height: 18px; accent-color: #d4a373; }
+    .item-reviewed input { width: 18px; height: 18px; flex: none; accent-color: #d4a373; }
+    .item-reviewed:has(input:disabled) { color: var(--hint-color); cursor: default; }
+    .item-reviewed small { font-size: 12px; }
     input[type="checkbox"] { min-height: 0; }
 
     /* Toast Notification */
@@ -2995,7 +2997,7 @@
           ${uncertain.length ? `<p class="ocr-review-note">Сверка с фото · ${escapeHtml(uncertain.join(', '))}</p>` : ''}
           ${packageHint ? `<p class="ocr-review-note package-hint">${escapeHtml(packageHint)}</p>` : ''}
           ${tg?.initData ? `<label class="item-reviewed" ${isReadOnly || iikoEditing ? 'hidden' : ''}>
-            <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> Сверено
+            <input type="checkbox" onchange="setItemReviewed(${index}, this.checked)" aria-label="Позиция ${index + 1} сверена"> <span>Сверено<small hidden> · сначала сохраните правки</small></span>
           </label>` : ''}
         `;
 
@@ -3452,6 +3454,7 @@
       document.querySelectorAll('.item-reviewed input').forEach((input, index) => {
         input.checked = reviewedItems.has(index);
         input.disabled = !ready;
+        input.parentElement.querySelector('small').hidden = !isDirty || input.checked;
       });
       document.getElementById('review-status').textContent = isSending ? 'Отправляем в iiko…'
         : isDirty ? 'Сохраните правки и отметьте сверенные позиции.'
