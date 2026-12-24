@@ -798,6 +798,10 @@
 
     /* A sum is never torn between lines, neither its thousands nor the ruble sign */
     .summary-total-val, .summary-card b { white-space: nowrap; }
+    /* Each warehouse keeps its sum; on a narrow phone the second one takes its own line */
+    .summary-breakdown { display: flex; flex-wrap: wrap; gap: 4px 18px; margin-top: 6px; font-size: 13px; color: var(--hint-color); }
+    .summary-breakdown[hidden] { display: none; }
+    .summary-breakdown span { white-space: nowrap; }
 
     .written-warning {
       background: rgba(251, 191, 36, 0.12);
@@ -1680,7 +1684,7 @@
         <span class="summary-total-label">Итоговая сумма:</span>
         <span class="summary-total-val" id="total-val">0 ₽</span>
       </div>
-      <div id="warehouse-breakdown" class="summary-breakdown" style="font-size: 13px; color: var(--hint-color); margin-top: 6px; display: none;"></div>
+      <div id="warehouse-breakdown" class="summary-breakdown" hidden></div>
       <div id="unmatched-warning-container"></div>
       <div class="photo-total">
         <label class="form-label" for="written-total-input">Итог на документе, ₽</label>
@@ -3275,10 +3279,10 @@
       const breakdownEl = document.getElementById('warehouse-breakdown');
       if (breakdownEl) {
         if (kitchenTotal > 0 && houseTotal > 0) {
-          breakdownEl.style.display = 'block';
-          breakdownEl.innerHTML = `🍽 Кухня: <b>${roundMoney(kitchenTotal).toLocaleString('ru-RU')} ₽</b> &nbsp;|&nbsp; 🏠 Хоз: <b>${roundMoney(houseTotal).toLocaleString('ru-RU')} ₽</b>`;
+          breakdownEl.hidden = false;
+          breakdownEl.innerHTML = `<span>🍽 Кухня: <b>${roundMoney(kitchenTotal).toLocaleString('ru-RU')} ₽</b></span><span>🏠 Хоз: <b>${roundMoney(houseTotal).toLocaleString('ru-RU')} ₽</b></span>`;
         } else {
-          breakdownEl.style.display = 'none';
+          breakdownEl.hidden = true;
         }
       }
 

@@ -2730,6 +2730,36 @@ test('Playwright: cabinet numbers appear only when known and say when the list i
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
+test('Playwright: each warehouse stays on one line with its sum', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty: 1, price: 1234567.89, sum: 1234567.89, unit: 'кг' },
+      { name: 'Перчатки', qty: 1, price: 98765.43, sum: 98765.43, unit: 'уп', warehouse: 'household' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#warehouse-breakdown').filter({ hasText: 'Хоз' }).waitFor({ timeout: 5000 });
+  for (const width of [320, 360, 390, 1000]) {
+    await page.setViewportSize({ width, height: 640 });
+    // How far each sum is from the middle of the label before it, in pixels of height
+    const apart = await page.locator('#warehouse-breakdown b').evaluateAll(sums => sums.map(sum => {
+      const label = document.createRange();
+      const text = sum.previousSibling as Text;
+      label.setStart(text, text.data.lastIndexOf(':'));
+      label.setEnd(text, text.data.lastIndexOf(':') + 1);
+      const [a, b] = [label.getBoundingClientRect(), sum.getBoundingClientRect()];
+      return Math.round(Math.abs(a.top + a.bottom - b.top - b.bottom) / 2);
+    }));
+    assert.equal(apart.length, 2);
+    assert.ok(apart.every(distance => distance < 5), `${width}px: ${apart}`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+  }
+});
+
 test('Playwright: field hints are not cut on the narrowest phone', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
