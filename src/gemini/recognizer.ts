@@ -580,8 +580,7 @@ ${userHintContext}
             throw new Error(`Некорректный JSON от ${model}${detail}`);
           }
 
-          // The tuned Vertex model answers in the older format, without row numbers and empty fields.
-          const paper = isVoice || vertex ? { data: parsed, missingRows: 0 } : splitPhotoRows(parsed);
+          const paper = isVoice ? { data: parsed, missingRows: 0 } : splitPhotoRows(parsed);
           const validation = InvoiceDataSchema.safeParse(paper.data);
           if (!validation.success) {
             if (vertex) throw new Error('Vertex AI вернул накладную с неверными полями.');
@@ -778,6 +777,7 @@ ${userHintContext}
     const primary = { ...options, phase: 'primary' as const };
     if (options.vertexOnly && !this.vertexSettings) throw new Error('Для --vertex настройте дообученную модель в конфиге Gemini.');
     let initialResult: InvoiceData | undefined;
+    let tuned = false;
     if (this.vertexSettings && (!isPdfFile || options.vertexOnly)) { // tuned on photos only
       try {
         const vertex = this.vertexOcr ??= new VertexOcrTransport(this.vertexSettings);
@@ -789,6 +789,7 @@ ${userHintContext}
           generationConfig: { temperature: 0.1 }
         };
         initialResult = await this.executeGenerateContent(tunedBody, false, [vertex.modelLabel], primary, vertex);
+        tuned = true;
       } catch (err) {
         if (options.vertexOnly) throw err;
         console.warn('[Gemini] Дообученная модель фото недоступна. Используем базовые модели.');
@@ -812,6 +813,10 @@ ${userHintContext}
       if (lost) {
         needsEscalation = true;
         escalationReason = `Пропущены строки бумаги: ${lost}.`;
+      } else if (tuned && initialResult.blank_items) {
+        // The tuned model answers in the older format, where zero means both an empty and an unreadable field.
+        needsEscalation = true;
+        escalationReason = 'Дообученная модель вернула строки без количества.';
       } else if (initialResult.items.length === 0) {
         needsEscalation = true;
         escalationReason = 'Первичная модель не обнаружила позиций на изображении накладной.';
@@ -917,6 +922,8 @@ ${userHintContext}
           } else {
             console.log(`[Gemini] Эскалация не дала явного улучшения. Сохраняем результат ${initialResult.model_used}.`);
             mergeOcrReview(initialResult, escalatedResult, true, escalatedLost);
+            // The complete reading has the same delivered lines, so the skipped row was a blank one.
+            if (!escalatedLost && !initialResult.ocr_uncertain_fields?.includes('items')) this.missingRows.delete(initialResult);
           }
         } catch (escErr: any) {
           console.warn(`[Gemini] Ошибка при каскадной эскалации: ${escErr.message}. Возврат первичного результата.`);
