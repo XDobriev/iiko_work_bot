@@ -4240,11 +4240,12 @@
         const response = await apiFetch(`/api/invoice/${id}/draft-check`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action, token: lostDraft.token, ...(action === 'link' ? { number: lostDraft.outcome.document.number } : {}) })
+          body: JSON.stringify({ action, token: lostDraft.token, ...(action === 'link' ? { number: lostDraft.outcome.document.number } : {}) }),
+          ...timeLimit(90) // the server itself waits for iiko
         });
         reply = await response.json();
       } catch {
-        reply = { success: false, lost: true, message: 'Не удалось получить ответ. Проверьте соединение и повторите.' };
+        reply = { success: false, lost: true, message: 'Ответа пока нет. Проверяем накладную…' };
       } finally {
         isSending = false;
         container.inert = false;
@@ -4256,6 +4257,12 @@
       if (reply.success && action !== 'find') {
         haptic('success');
         showToast(action === 'link' ? 'Черновик найден и записан за накладной' : 'Накладная снова в работе. Сверьте её и отправьте заново.', '✅');
+      }
+      if (reply.lost && invoiceId === id) { // otherwise the loading error is already on screen
+        const status = statusArgs[0]; // back to work: 'pending', or 'confirmed' when the kitchen part is already sent
+        if (action === 'link' && status !== 'needs_review') showToast('Ответ не дошёл, но черновик записан за накладной.', '✅');
+        else if (action === 'absent' && (status === 'pending' || status === 'confirmed')) showToast('Ответ не дошёл, но накладная снова в работе. Сверьте её и отправьте заново.', '✅');
+        else showToast('Ответа пока нет. Показано то, что известно серверу. Повторите через минуту.', '⚠️');
       }
     }
 
@@ -4442,7 +4449,8 @@
         const res = await apiFetch(`/api/invoice/${id}/reprocess`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          ...timeLimit(180) // one attempt of a model takes up to 2 minutes; a late result never replaces a changed invoice
         });
         const json = await res.json().catch(() => ({}));
         // Our server always explains a refusal. Without a message this is a proxy that did not wait for the answer.

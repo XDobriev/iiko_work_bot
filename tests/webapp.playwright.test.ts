@@ -3848,3 +3848,91 @@ test('Playwright: a hanging rewrite of a sent draft releases the screen and keep
   assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '3');
   assert.equal([...iiko.documents.values()][0].lines[0].qty, 2);
 });
+
+test('Playwright: a hanging recognition releases the screen, keeps the edits and never replaces them silently', async t => {
+  const { repo, page, invoiceId, questions, unlocked, message, url } = await openHangingInvoice(t, 180000);
+  await page.route(`**/api/invoice/${invoiceId}/reprocess`, () => undefined);
+  await page.goto(url);
+  await page.locator('#item-card-0 .price-input').fill('120');
+  await page.evaluate(() => { void (window as any).reprocessInvoicePhoto(); });
+  await message.filter({ hasText: 'распознавание может ещё идти' }).waitFor({ timeout: 5000 });
+  await unlocked();
+  assert.equal(await page.locator('#item-card-0 .price-input').inputValue(), '120');
+  assert.equal(questions.length, 1);
+
+  // The recognition ends after all: the edits on the screen meet a changed invoice
+  const data = repo.getInvoiceData(invoiceId)!;
+  repo.updateInvoiceData(invoiceId, { ...data, items: [{ ...data.items[0], name: 'Морковь' }] });
+  await page.locator('.inline-save-btn').click();
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('.item-name-input')?.value === 'Морковь', undefined, { timeout: 5000 });
+  assert.match(questions[1], /Загрузить свежую версию/);
+});
+
+test('Playwright: a recognition that ended without an answer shows its lines', async t => {
+  const { repo, page, invoiceId, unlocked, message, url } = await openHangingInvoice(t, 180000);
+  await page.route(`**/api/invoice/${invoiceId}/reprocess`, () => {
+    const data = repo.getInvoiceData(invoiceId)!;
+    repo.updateInvoiceData(invoiceId, { ...data, items: [{ ...data.items[0], name: 'Морковь' }] });
+  });
+  await page.goto(url);
+  await page.locator('#item-card-0').waitFor();
+  await page.evaluate(() => { void (window as any).reprocessInvoicePhoto(); });
+  await message.filter({ hasText: 'накладная обновилась' }).waitFor({ timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('.item-name-input')?.value === 'Морковь', undefined, { timeout: 5000 });
+  await unlocked();
+});
+
+/** An invoice whose send iiko never confirmed, although its draft 0961 exists. */
+async function openUnconfirmedSend(t: import('node:test').TestContext) {
+  const opened = await openHangingInvoice(t, 90000);
+  const { repo, iiko, workflow, invoiceId } = opened;
+  const createDraft = iiko.createDraft.bind(iiko);
+  iiko.createDraft = async draft => {
+    iiko.documents.set('lost', { id: 'lost', number: '0961', status: 'DRAFT', editable: true, ...iiko.contentOf(draft) });
+    return { success: false, message: 'Нет ответа', requiresReview: true };
+  };
+  await workflow.confirmAndSync(invoiceId);
+  iiko.createDraft = createDraft;
+  return { ...opened, badge: opened.page.locator('#status-badge'), token: repo.getInvoice(invoiceId)!.invoice.iiko_attempt_token! };
+}
+
+test('Playwright: a hanging draft search releases the screen and can be repeated', async t => {
+  const { page, invoiceId, unlocked, message, url, badge } = await openUnconfirmedSend(t);
+  let hanging = true;
+  await page.route(`**/api/invoice/${invoiceId}/draft-check`, route => hanging ? undefined : route.fallback());
+  await page.goto(url);
+  await page.getByRole('button', { name: 'Найти черновик в iiko' }).click();
+  await message.filter({ hasText: 'Ответа пока нет' }).waitFor({ timeout: 5000 });
+  await unlocked();
+  assert.equal(await badge.textContent(), 'Проверьте в iikoWeb');
+  hanging = false;
+  await page.locator('#draft-find').click();
+  await page.getByRole('button', { name: 'Это он, №0961' }).waitFor({ timeout: 5000 });
+});
+
+test('Playwright: a draft check done without an answer says what the server has', async t => {
+  const { workflow, page, invoiceId, unlocked, message, url, badge, token } = await openUnconfirmedSend(t);
+  await page.route(`**/api/invoice/${invoiceId}/draft-check`, async route => {
+    const { action, number } = route.request().postDataJSON();
+    if (action === 'find') await workflow.draftSearch.run(invoiceId);
+    if (action === 'link') await workflow.linkFoundDraft(invoiceId, token, number);
+  });
+  await page.goto(url);
+  await page.getByRole('button', { name: 'Найти черновик в iiko' }).click();
+  const link = page.getByRole('button', { name: 'Это он, №0961' });
+  await link.waitFor({ timeout: 5000 });
+  await unlocked();
+  await link.click();
+  await message.filter({ hasText: 'черновик записан за накладной' }).waitFor({ timeout: 5000 });
+  assert.equal(await badge.textContent(), 'Создана в iiko');
+});
+
+test('Playwright: an invoice returned to work without an answer says so', async t => {
+  const { workflow, page, invoiceId, unlocked, message, url, badge, token } = await openUnconfirmedSend(t);
+  await page.route(`**/api/invoice/${invoiceId}/draft-check`, () => { workflow.allowIikoRetry(invoiceId, token); });
+  await page.goto(url);
+  await page.locator('#draft-absent').click();
+  await message.filter({ hasText: 'накладная снова в работе' }).waitFor({ timeout: 5000 });
+  await unlocked();
+  assert.equal(await badge.textContent(), 'Черновик');
+});
