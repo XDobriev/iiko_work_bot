@@ -1642,6 +1642,46 @@ test('Playwright: photo controls fit one row on the narrowest phone and suit a f
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
+test('Playwright: amounts accept a comma, and text that is not a number is not saved', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 390, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  const type = async (selector: string, text: string) => {
+    await page.locator(selector).click();
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.type(text);
+  };
+  await type('.stepper-input', '12,5');
+  await type('.price-input', '80,4');
+  assert.equal(await page.locator('.sum-input').inputValue(), '1005');
+  await type('#written-total-input', '1 005,00');
+  await page.evaluate(() => (window as any).saveInvoice());
+  const saved = () => {
+    const { total_written, items: [item] } = repo.getInvoiceData(invoiceId)!;
+    return [item.qty, item.price, item.sum, total_written];
+  };
+  assert.deepEqual(saved(), [12.5, 80.4, 1005, 1005]);
+  await page.locator('.stepper-btn').nth(1).click();
+  assert.equal(await page.locator('.stepper-input').inputValue(), '13.5');
+
+  for (const [selector, message] of [['.price-input', 'Строка №1. Введите число, например 2,5'], ['#written-total-input', 'Итог на документе. Введите число, например 2,5']]) {
+    await type(selector, '1.2.3');
+    await page.evaluate(() => (window as any).saveInvoice());
+    assert.equal(await page.locator('#toast-text').innerText(), message);
+    assert.equal(await page.evaluate(field => document.activeElement === document.querySelector(field), selector), true);
+    assert.deepEqual(saved(), [12.5, 80.4, 1005, 1005]);
+    await type(selector, '80,4');
+  }
+});
+
 test('Playwright: Enter on the phone keyboard puts it away in every field and keeps the value', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

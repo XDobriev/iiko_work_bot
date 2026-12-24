@@ -668,7 +668,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    .stepper-input::-webkit-inner-spin-button, .stepper-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 
     .unit-select {
       padding: 4px 6px;
@@ -743,7 +742,8 @@
     }
     .amount-field .price-input-wrapper { min-width: 0; }
     .sum-input { color: var(--btn-color); }
-    .sum-input:invalid { border-color: var(--accent-house); }
+    :is(.sum-input, .price-input, #written-total-input, .catalog-unit input):invalid { border-color: var(--accent-house); }
+    .stepper-container:has(input:invalid) { border-color: var(--accent-house); }
     .amount-conflict.rounding { color: var(--hint-color); font-size: 12px; }
 
     /* Add Item Button */
@@ -1705,7 +1705,7 @@
       <div id="unmatched-warning-container"></div>
       <div class="photo-total">
         <label class="form-label" for="written-total-input">Итог на документе, ₽</label>
-        <input type="number" id="written-total-input" enterkeyhint="done" inputmode="decimal" step="any" oninput="updateWrittenTotal(this.valueAsNumber)" disabled>
+        <input type="text" id="written-total-input" enterkeyhint="done" inputmode="decimal" autocomplete="off" oninput="updateWrittenTotal(readAmount(this))" disabled>
       </div>
       <div id="written-check-container"></div>
       <div class="readiness-box" id="readiness-checklist" hidden></div>
@@ -2495,8 +2495,8 @@
       const price = Number((sum / qty).toPrecision(15));
       if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(price) || roundMoney(price * qty) !== sum) return false;
       Object.assign(item, { qty, unit, price, sum });
-      card.querySelector('.stepper-input').value = qty;
-      card.querySelector('.price-input').value = displayPrice(price);
+      showAmount(card.querySelector('.stepper-input'), qty);
+      showAmount(card.querySelector('.price-input'), displayPrice(price));
       const sumInput = card.querySelector('.sum-input');
       sumInput.value = sum;
       sumInput.setCustomValidity('');
@@ -2569,7 +2569,7 @@
         const suggested = hint?.productId === product.id && hint.supplier === invoiceData.supplier && hint.targetUnit === unit
           && hint.sourceQty === item.qty && hint.sourceUnit === item.unit ? Number((item.qty * hint.unitsPerPackage).toPrecision(15)) : '';
         html += `<small>В накладной ${item.qty} ${escapeHtml(item.unit)}. ${canPack && containers.length ? 'Выберите тару или укажите' : 'Укажите'} итог в ${base}.</small>
-          <input type="number" enterkeyhint="done" step="any" min="0" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
+          <input type="text" enterkeyhint="done" inputmode="decimal" autocomplete="off" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
           <button type="button" onclick="applyCatalogTotal(${index})">Пересчитать в ${base}</button>`;
       }
       panel.innerHTML = html;
@@ -2578,7 +2578,7 @@
     function applyCatalogTotal(index) {
       const panel = document.getElementById(`catalog-unit-${index}`);
       const item = invoiceData.items[index];
-      const qty = panel.querySelector('input').valueAsNumber;
+      const qty = readAmount(panel.querySelector('input'));
       const product = catalogById.get(item.iiko_product_id);
       if (!product?.unit || !updateAmounts(index, qty, product.unit, item.sum)) {
         showToast('Укажите положительное количество в единицах iiko', '⚠️');
@@ -2992,8 +2992,8 @@
           <div class="item-card-body">
             <div class="stepper-container">
               <button type="button" class="stepper-btn" aria-label="Уменьшить количество" onclick="stepQty(${index}, -1)">−</button>
-              <input type="number" inputmode="decimal" step="any" min="0" enterkeyhint="done" class="stepper-input" aria-label="Количество" value="${qtyVal}"
-                oninput="onItemQtyInput(${index}, this.value)">
+              <input type="text" inputmode="decimal" enterkeyhint="done" autocomplete="off" class="stepper-input" aria-label="Количество" value="${qtyVal}"
+                oninput="onItemQtyInput(${index}, this)">
               <button type="button" class="stepper-btn" aria-label="Увеличить количество" onclick="stepQty(${index}, 1)">+</button>
             </div>
             <select class="unit-select" aria-label="Единица измерения" onchange="onItemUnitChange(${index}, this.value)">
@@ -3001,8 +3001,8 @@
             </select>
             <label class="amount-field">Цена за единицу
               <span class="price-input-wrapper">
-                <input type="number" inputmode="decimal" step="any" min="0" enterkeyhint="done" class="price-input" value="${displayPrice(priceVal)}"
-                  placeholder="Цена" oninput="onItemPriceInput(${index}, this.value)">
+                <input type="text" inputmode="decimal" enterkeyhint="done" autocomplete="off" class="price-input" value="${displayPrice(priceVal)}"
+                  placeholder="Цена" oninput="onItemPriceInput(${index}, this)">
                 <span class="currency-sign">₽</span>
               </span>
             </label>
@@ -3085,9 +3085,23 @@
       calculateTotals();
     }
 
-    function onItemQtyInput(index, val) {
+    // Text fields instead of type="number": there Chromium with an English interface drops
+    // the comma (85,5 becomes 855), and «1 085,5» with a space reads as empty
+    function readAmount(input) {
+      const text = input.value.replace(/\s/g, '').replace(',', '.');
+      const valid = /^(\d+\.?\d*|\.\d+)?$/.test(text);
+      input.setCustomValidity(valid ? '' : 'Введите число, например 2,5');
+      return valid && text ? Number(text) : NaN;
+    }
+
+    function showAmount(input, value) {
+      input.value = value;
+      input.setCustomValidity('');
+    }
+
+    function onItemQtyInput(index, input) {
       markDirty(index);
-      const num = parseFloat(val) || 0;
+      const num = readAmount(input) || 0;
       invoiceData.items[index].qty = num;
       delete invoiceData.items[index].package_conversion;
       if (invoiceData.items[index].amount_input === 'sum') updatePriceFromSum(index);
@@ -3099,9 +3113,9 @@
       const input = document.querySelector(`#item-card-${index} .stepper-input`);
       if (!input) return;
       haptic('light');
-      const quantity = Math.max(0, (input.valueAsNumber || 0) + delta);
+      const quantity = Math.max(0, (readAmount(input) || 0) + delta);
       input.value = String(Number(quantity.toPrecision(15)));
-      onItemQtyInput(index, input.value);
+      onItemQtyInput(index, input);
     }
 
     function onItemUnitChange(index, val) {
@@ -3112,9 +3126,9 @@
       calculateTotals();
     }
 
-    function onItemPriceInput(index, val) {
+    function onItemPriceInput(index, input) {
       markDirty(index);
-      const num = parseFloat(val) || 0;
+      const num = readAmount(input) || 0;
       invoiceData.items[index].price = num;
       if (invoiceData.items[index].supplier_price?.filled) invoiceData.items[index].supplier_price.filled = false;
       updateLineSum(index);
@@ -3139,7 +3153,7 @@
     function updatePriceFromSum(index) {
       const item = invoiceData.items[index];
       item.price = item.qty > 0 ? item.sum / item.qty : 0;
-      document.querySelector(`#item-card-${index} .price-input`).value = item.qty > 0 ? displayPrice(item.price) : '';
+      showAmount(document.querySelector(`#item-card-${index} .price-input`), item.qty > 0 ? displayPrice(item.price) : '');
       calculateTotals();
     }
 
@@ -3161,6 +3175,13 @@
         input.focus();
         input.scrollIntoView({ block: 'center' });
         showToast(`Строка №${index + 1}. ${input.validationMessage || 'Укажите количество больше нуля'}`, '⚠️');
+        return false;
+      }
+      const written = document.getElementById('written-total-input');
+      if (written.matches(':invalid')) {
+        written.focus();
+        written.scrollIntoView({ block: 'center' });
+        showToast(`Итог на документе. ${written.validationMessage}`, '⚠️');
         return false;
       }
       return true;
@@ -3662,7 +3683,7 @@
             document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
             document.getElementById('date-input').value = invoiceData.date || '';
             document.getElementById('notes-input').value = invoiceData.notes || '';
-            document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+            showAmount(document.getElementById('written-total-input'), invoiceData.total_written ?? '');
             renderSupplierStatus();
             renderWarehouse();
             renderItems();
@@ -5196,7 +5217,7 @@
           document.getElementById('supplier-number-input').value = invoiceData.supplier_invoice_number || '';
           document.getElementById('date-input').value = invoiceData.date || '';
           document.getElementById('notes-input').value = invoiceData.notes || '';
-          document.getElementById('written-total-input').value = invoiceData.total_written ?? '';
+          showAmount(document.getElementById('written-total-input'), invoiceData.total_written ?? '');
           const mergePanel = document.getElementById('merge-panel');
           if (mergePanel) mergePanel.hidden = true;
           renderSupplierStatus();
