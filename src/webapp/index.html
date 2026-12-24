@@ -1539,7 +1539,7 @@
         <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
         <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
       </div>
-      <input type="search" id="cabinet-search" aria-label="Поиск в кабинете" placeholder="Поиск по поставщику, № или дате…" autocomplete="off" oninput="onCabinetSearch(this.value)">
+      <input type="search" id="cabinet-search" aria-label="Поиск в кабинете" placeholder="Поиск: поставщик, № или дата" autocomplete="off" oninput="onCabinetSearch(this.value)">
       <div class="cabinet-actions-bar" id="cabinet-sent-actions" hidden>
         <button type="button" class="btn-back-cabinet" id="btn-check-sent-batch" onclick="checkSentStatusesInCabinet()">🔍 Сверить статусы с iiko</button>
       </div>
@@ -1632,7 +1632,7 @@
         </div>
         <div class="form-group" style="flex: 1;">
           <label class="form-label" for="date-input">Дата</label>
-          <input type="text" id="date-input" placeholder="ДД.ММ.ГГГГ" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
+          <input type="text" id="date-input" placeholder="дд.мм.гггг" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
         </div>
       </div>
       <p class="reference-status" id="date-status" role="status" hidden></p>
@@ -1650,7 +1650,7 @@
       </div>
       <div class="form-group" style="margin-bottom: 0;">
         <label class="form-label" for="notes-input">Комментарий для iiko</label>
-        <input type="text" id="notes-input" placeholder="Например: оплата наличными, без возврата тары" autocomplete="off" oninput="onNotesInput(this.value)">
+        <input type="text" id="notes-input" placeholder="Например: оплата наличными" autocomplete="off" oninput="onNotesInput(this.value)">
         <p class="notes-preview" id="notes-preview" hidden></p>
       </div>
     </div>
@@ -2239,7 +2239,7 @@
         <div id="mapping-editor-${index}" class="mapping-editor ${wasOpen ? 'open' : ''}">
           <div class="combobox-wrap">
             <input type="text" class="mapping-input" aria-label="Товар в iiko" autocomplete="off"
-              placeholder="Начните вводить товар, заготовку или услугу iiko"
+              placeholder="Товар, заготовка или услуга"
               value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}"
               onfocus="openMappingAutocomplete(${index})"
               oninput="applyIikoMapping(${index}, this.value); openMappingAutocomplete(${index})">
@@ -4497,8 +4497,8 @@
       const searchInput = document.getElementById('cabinet-search');
       if (searchInput) {
         searchInput.placeholder = filter === 'mappings'
-          ? 'Поиск по сопоставлениям и правилам…'
-          : 'Поиск по поставщику, № или дате…';
+          ? 'Поиск: товар или поставщик'
+          : 'Поиск: поставщик, № или дата';
       }
       if (filter === 'mappings') {
         void loadCabinetMappings();

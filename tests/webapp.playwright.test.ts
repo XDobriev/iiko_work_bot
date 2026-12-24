@@ -2730,6 +2730,35 @@ test('Playwright: cabinet numbers appear only when known and say when the list i
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
+test('Playwright: field hints are not cut on the narrowest phone', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }] }) });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: '', warehouse: 'kitchen', total_written: null,
+    items: [{ name: '', qty: 1, price: 0, sum: 0, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 320, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  const cut = () => page.evaluate(() => [...document.querySelectorAll<HTMLInputElement>('input[placeholder], textarea[placeholder]')]
+    .filter(el => el.offsetWidth).filter(el => {
+      const style = getComputedStyle(el);
+      const text = document.createElement('canvas').getContext('2d')!;
+      text.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+      // offsetWidth: Firefox leaves the padding out of clientWidth of a field
+      return text.measureText(el.placeholder).width > el.offsetWidth - 2 - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    }).map(el => el.placeholder));
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('.btn-toggle-mapping:not([disabled])').click();
+  await page.locator('.mapping-input').waitFor({ timeout: 5000 });
+  assert.deepEqual(await cut(), []);
+  await page.goto(`${webAppOrigin}/?view=cabinet`);
+  await page.locator('.cabinet-card').waitFor({ timeout: 5000 });
+  assert.deepEqual(await cut(), []);
+  await page.getByRole('button', { name: 'Сопоставления' }).click();
+  assert.deepEqual(await cut(), []);
+});
+
 test('Playwright: every cabinet tab is visible without scrolling sideways', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
