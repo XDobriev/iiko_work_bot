@@ -91,6 +91,9 @@ export const InvoiceDataSchema = z.object({
   notes: z.string().optional(),
   model_used: z.string().optional(),
   ocr_uncertain_fields: OcrInvoiceFields,
+  /** Names on the paper without a quantity: not delivered, shown on the card and never sent to iiko. */
+  blank_items: z.array(z.string().trim().min(1)).optional().catch(undefined)
+    .transform(names => names?.length ? [...new Set(names)] : undefined).optional(),
   supplier_guess: SupplierGuessSchema,
   /** Only for the current request: the supplier whose rules are already applied to the lines. Never persisted. */
   rules_supplier: z.string().optional()
