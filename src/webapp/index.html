@@ -3268,21 +3268,23 @@
         }
       }
 
-      // Check handwritten total discrepancy
+      // The total on the document may be printed, handwritten or typed in by the user
       const checkEl = document.getElementById('written-check-container');
       if (invoiceData.total_written != null && invoiceData.total_written > 0) {
         const written = roundMoney(invoiceData.total_written);
         const diff = roundMoney(Math.abs(totalVal - written));
         if (diff > 0) {
+          const more = totalVal > written;
+          const advice = isReadOnly ? '' : more ? ' Проверьте количество и цены или исправьте итог.' : ' Проверьте, все ли строки на месте, или исправьте итог.';
           checkEl.innerHTML = `
             <div class="written-warning">
-              ⚠️ На чеке от руки написано: <b>${written.toLocaleString('ru-RU')} ₽</b> (расхождение: ${diff.toLocaleString('ru-RU')} ₽)
+              ⚠️ Сумма позиций ${more ? 'больше' : 'меньше'} итога на документе на <b>${diff.toLocaleString('ru-RU')} ₽</b>.${advice}
             </div>
           `;
         } else {
           checkEl.innerHTML = `
             <div class="written-match">
-              ✅ Сумма совпадает с рукописной суммой чека (${written.toLocaleString('ru-RU')} ₽).
+              ✅ Сумма позиций совпадает с итогом на документе.
             </div>
           `;
         }
