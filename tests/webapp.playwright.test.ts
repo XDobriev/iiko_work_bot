@@ -1642,6 +1642,39 @@ test('Playwright: photo controls fit one row on the narrowest phone and suit a f
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
+test('Playwright: price and sum of a new line are empty and take the typed number as it is', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Подарок', qty: 1, price: 0, sum: 0, unit: 'шт' }] });
+  const context = await browser.newContext({ viewport: { width: 390, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  await page.locator('.btn-add-item').click();
+  await page.locator('#item-card-1 .item-name-input').fill('Лук');
+  const [price, sum] = ['.price-input', '.sum-input'].map(field => page.locator(`#item-card-1 ${field}`));
+  assert.deepEqual([await price.inputValue(), await sum.inputValue()], ['', '']);
+  // The caret in front of whatever the field already holds, as after a tap on its left part
+  await sum.focus();
+  await page.keyboard.press('Home');
+  await page.keyboard.type('500');
+  assert.deepEqual([await price.inputValue(), await sum.inputValue()], ['500', '500']);
+  await price.fill('');
+  assert.equal(await sum.inputValue(), '');
+  await price.fill('70');
+  assert.equal(await sum.inputValue(), '70');
+  await page.evaluate(() => (window as any).saveInvoice());
+  assert.deepEqual(repo.getInvoiceData(invoiceId)!.items.map(item => [item.name, item.price, item.sum]), [['Подарок', 0, 0], ['Лук', 70, 70]]);
+  assert.equal(workflow.rejectInvoice(invoiceId).success, true);
+  await page.reload();
+  await page.locator('#item-card-1').waitFor();
+  assert.equal(await page.locator('#item-card-0 .price-input').inputValue(), '0');
+});
+
 test('Playwright: rejecting warns about unsaved edits, an outdated session is explained in plain words', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

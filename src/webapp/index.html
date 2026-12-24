@@ -668,7 +668,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-
     .unit-select {
       padding: 4px 6px;
       font-size: 12px;
@@ -2040,7 +2039,8 @@
       });
       if (res.status !== 401) return res;
       // Telegram signs the session for a day, and a minimized window may live longer. The server's reason is technical.
-      return new Response(JSON.stringify({ success: false, message: 'Сеанс Telegram устарел. Закройте окно и откройте его заново из чата с ботом.' }), { status: 401 });
+      const reply = await res.json().catch(() => ({}));
+      return new Response(JSON.stringify({ ...reply, success: false, message: 'Сеанс Telegram устарел. Закройте окно и откройте его заново из чата с ботом.' }), { status: 401 });
     }
 
     // Auto-detect best iiko catalog match and suggestions for an item
@@ -2957,6 +2957,8 @@
         const qtyVal = Number(item.qty) || 0;
         const priceVal = Number(item.price) || 0;
         const sumVal = lineSum(item);
+        // An empty field to fill in: with a ready 0 the typed 500 became 0500 or 5000. A sent invoice shows its zero.
+        const noAmount = ['synced', 'rejected'].includes(status) ? 0 : '';
         const uncertain = status === 'synced' ? [] : (item.ocr_uncertain_fields || []).map(field => ocrItemLabels[field]).filter(Boolean);
         const suggestedPack = item.package_suggestion;
         const packageHint = suggestedPack && suggestedPack.productId === item.iiko_product_id && suggestedPack.supplier === invoiceData.supplier
@@ -3004,14 +3006,14 @@
             </select>
             <label class="amount-field">Цена за единицу
               <span class="price-input-wrapper">
-                <input type="text" inputmode="decimal" enterkeyhint="done" autocomplete="off" class="price-input" value="${displayPrice(priceVal)}"
+                <input type="text" inputmode="decimal" enterkeyhint="done" autocomplete="off" class="price-input" value="${displayPrice(priceVal) || noAmount}"
                   placeholder="Цена" oninput="onItemPriceInput(${index}, this)">
                 <span class="currency-sign">₽</span>
               </span>
             </label>
             <label class="amount-field">Сумма строки
               <span class="price-input-wrapper">
-                <input type="text" inputmode="decimal" enterkeyhint="done" class="sum-input" id="item-sum-${index}" value="${sumVal}"
+                <input type="text" inputmode="decimal" enterkeyhint="done" class="sum-input" id="item-sum-${index}" value="${sumVal || noAmount}"
                   placeholder="Сумма" oninput="onItemSumInput(${index}, this)">
                 <span class="currency-sign">₽</span>
               </span>
@@ -3202,8 +3204,7 @@
       const sum = roundMoney((Number(item.qty) || 0) * (Number(item.price) || 0));
       item.sum = sum;
       const sumEl = document.getElementById(`item-sum-${index}`);
-      sumEl.value = sum;
-      sumEl.setCustomValidity('');
+      showAmount(sumEl, sum || '');
       calculateTotals();
     }
 
