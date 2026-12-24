@@ -1079,8 +1079,9 @@ test('Playwright: cancelling an edit restores the invoice and a posted document 
   assert.equal(await page.locator('#status-badge').textContent(), 'Правка');
   assert.equal(await page.locator('#iiko-edit-hint').isVisible(), true);
   await page.getByRole('button', { name: 'Отменить правку' }).click();
+  // «совпадает» is still on the screen from before the edit, so wait for the status itself
+  await page.locator('#status-badge', { hasText: 'Создана в iiko' }).waitFor({ timeout: 5000 });
   await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor();
-  assert.equal(await page.locator('#status-badge').textContent(), 'Создана в iiko');
   assert.equal(await page.locator('#iiko-edit-hint').isVisible(), false);
   await page.getByRole('button', { name: 'Изменить накладную' }).click();
   await page.locator('#item-card-0 .stepper-input').fill('9');
