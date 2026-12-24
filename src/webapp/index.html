@@ -1977,6 +1977,9 @@
       return trimmed ? catalogByName.get(normalizeName(trimmed)) : undefined;
     }
 
+    // A read hanging on a bad connection ends as an ordinary failure instead of blocking the screen for good
+    const timeLimit = seconds => ({ signal: AbortSignal.timeout?.(seconds * 1000) });
+
     function apiFetch(url, options = {}) {
       return fetch(url, {
         ...options,
@@ -3955,7 +3958,7 @@
       renderReferencesRetry();
       renderSupplierStatus();
       try {
-        const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products');
+        const res = await apiFetch(forceRefresh ? '/api/products?refresh=1' : '/api/products', timeLimit(90)); // the server itself waits for iiko
         if (!res.ok) throw new Error('Справочники недоступны');
         const refs = await res.json();
         refreshIssue = refs.refreshIssue || (refs.refreshFailed ? 'Не все справочники iiko обновились' : '');
@@ -4135,7 +4138,7 @@
     // The answer to an action was lost: the server may have done it anyway. Null means there is still no connection.
     async function invoiceOnServer(id) {
       try {
-        const res = await apiFetch(`/api/invoice/${id}?includeReferences=0`);
+        const res = await apiFetch(`/api/invoice/${id}?includeReferences=0`, timeLimit(15));
         return res.ok ? await res.json() : null;
       } catch {
         return null;
@@ -4498,7 +4501,7 @@
       cabinetMappingsError = '';
       render();
       try {
-        const res = await apiFetch('/api/mappings', listTimeout());
+        const res = await apiFetch('/api/mappings', timeLimit(30));
         if (res.ok) cabinetMappingsData = await res.json();
         else cabinetMappingsError = res.status === 401 || res.status === 403
           ? 'Нет доступа к сопоставлениям. Закройте окно и откройте кабинет заново из чата с ботом.'
@@ -4987,9 +4990,6 @@
     }
     let refreshLabelTimer;
 
-    // A request hanging on a bad connection must not block the next ones for good
-    const listTimeout = () => ({ signal: AbortSignal.timeout?.(30000) });
-
     // Resolves to true when the fresh list has arrived
     function refreshRecentInvoices(force = false) {
       if ((!force && document.hidden) || isLoading || refreshingRecent) return Promise.resolve(false);
@@ -5003,7 +5003,7 @@
         if (currentView === 'cabinet') renderCabinet();
       }
       try {
-        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`, listTimeout());
+        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`, timeLimit(30));
         if (!response.ok) {
           showCabinetLoadError(force, response.status === 401 || response.status === 403
             ? 'Нет доступа к накладным. Закройте окно и откройте кабинет заново из чата с ботом.' : undefined);
@@ -5064,7 +5064,7 @@
       document.getElementById('load-retry').hidden = true;
       try {
         const url = id ? `/api/invoice/${id}` : '/api/invoice/latest';
-        const res = await apiFetch(url + '?includeReferences=0');
+        const res = await apiFetch(url + '?includeReferences=0', timeLimit(15));
         if (res.ok) {
           const json = await res.json();
           const anotherInvoice = invoiceId !== json.invoiceId;

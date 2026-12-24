@@ -1866,6 +1866,31 @@ test('Playwright: a tap on refresh is not lost behind a hanging request and says
   await page.locator('#cabinet-refresh-btn', { hasText: '↻ Обновить' }).waitFor({ timeout: 5000 });
 });
 
+test('Playwright: an invoice hanging while it opens leaves a way out', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const id = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: null, items: [] }).invoiceId;
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  // 15 seconds of patience become half a second
+  await page.addInitScript('{ const timeout = AbortSignal.timeout; AbortSignal.timeout = ms => timeout.call(AbortSignal, ms / 30); }');
+  let hanging = true;
+  await page.route(`**/api/invoice/${id}?*`, route => hanging ? undefined : route.fallback());
+  await page.goto(`${webAppOrigin}/`);
+  await page.locator('.cabinet-card').click();
+  await page.locator('#load-error-text', { hasText: 'не загрузилась' }).waitFor({ timeout: 5000 });
+  await page.locator('#load-error-cabinet').click();
+  await page.locator('.cabinet-card').click();
+  await page.locator('#load-retry').waitFor({ timeout: 5000 });
+  hanging = false;
+  await page.locator('#load-retry').click();
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('#supplier-input')?.value === 'ООО Ферма');
+  assert.equal(await page.locator('#load-error').isHidden(), true);
+});
+
 test('Playwright: deleting a mapping without an answer shows what the server really has', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
