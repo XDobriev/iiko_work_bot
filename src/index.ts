@@ -2,7 +2,7 @@ import { config, backupAdminId } from './config.js';
 import { getDatabase } from './db/database.js';
 import { createBot, createTelegramBackup, updateTelegramInvoiceCard } from './bot/bot.js';
 import { downloadTelegramFile, showMiniAppIikoResult, showMiniAppInvoiceRejected, showSendQueueEvent, showSentUpdate } from './bot/invoice-card.js';
-import { showDraftSearch } from './bot/card-delivery.js';
+import { showDraftCheck, showDraftSearch } from './bot/card-delivery.js';
 import { EveningReminder } from './bot/evening-reminder.js';
 import { InvoiceWorkflow } from './workflow/invoice-workflow.js';
 import { startWebAppServer, WebAppServerInstance } from './webapp/server.js';
@@ -138,6 +138,7 @@ async function main() {
         onInvoiceRejected: async (invoiceId) => {
           await showMiniAppInvoiceRejected(bot, workflow, invoiceId);
         },
+        onDraftCheck: invoiceId => showDraftCheck(bot, workflow, invoiceId),
         onInvoiceRestored: async (invoiceId) => {
           await updateTelegramInvoiceCard(bot, workflow, invoiceId);
         }

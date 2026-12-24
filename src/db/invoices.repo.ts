@@ -874,6 +874,10 @@ export class InvoicesRepository {
     document?: string;
     iikoKitchenDocument?: string;
     mergedInto?: number;
+    /** Number the supplier put on the paper. */
+    supplierNumber?: string;
+    /** Names of all lines, for the search. */
+    itemNames: string;
   }> {
     const rows = this.db.prepare(`
       SELECT
@@ -913,28 +917,28 @@ export class InvoicesRepository {
       unmatchedCount: number;
       rawJson: string;
     }>;
-    return rows.map(({ document, kitchenDocument, mergedInto, hasPhoto, rawJson, ...row }) => ({
-      ...row,
-      unmatchedCount: row.unmatchedCount && row.status !== 'synced' && row.status !== 'rejected'
-        ? Math.max(0, row.unmatchedCount - this.countLearnedMatches(rawJson)) : row.unmatchedCount,
-      ...(mergedInto ? { mergedInto } : {}),
-      hasPhoto: Boolean(hasPhoto),
-      ...(row.status === 'synced' && document ? { document } : {}),
-      ...(row.status !== 'synced' && kitchenDocument ? { iikoKitchenDocument: kitchenDocument } : {})
-    }));
+    return rows.map(({ document, kitchenDocument, mergedInto, hasPhoto, rawJson, ...row }) => {
+      const raw = readRawInvoice(rawJson);
+      const items = Array.isArray(raw?.items) ? raw.items as InvoiceItem[] : [];
+      return {
+        ...row,
+        unmatchedCount: row.unmatchedCount && row.status !== 'synced' && row.status !== 'rejected'
+          ? Math.max(0, row.unmatchedCount - this.countLearnedMatches(items)) : row.unmatchedCount,
+        ...(raw?.supplier_invoice_number ? { supplierNumber: String(raw.supplier_invoice_number) } : {}),
+        itemNames: items.map(item => item.name).join(' · '),
+        ...(mergedInto ? { mergedInto } : {}),
+        hasPhoto: Boolean(hasPhoto),
+        ...(row.status === 'synced' && document ? { document } : {}),
+        ...(row.status !== 'synced' && kitchenDocument ? { iikoKitchenDocument: kitchenDocument } : {})
+      };
+    });
   }
 
   /**
    * Lines saved without a product that a mapping learned later already resolves: the editor and
    * the sync match them by themselves. A doubtful name still has to be chosen by the user.
    */
-  private countLearnedMatches(rawJson: string): number {
-    let items: InvoiceItem[];
-    try {
-      items = (JSON.parse(rawJson) as InvoiceData).items ?? [];
-    } catch {
-      return 0;
-    }
+  private countLearnedMatches(items: InvoiceItem[]): number {
     return items.filter(item => {
       if (item.iiko_product_id && !isLocalStandInId(item.iiko_product_id)) return false;
       if (item.iiko_product_name || item.ocr_uncertain_fields?.includes('name')) return false;

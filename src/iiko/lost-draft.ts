@@ -93,7 +93,7 @@ export class LostDrafts {
   }
 
   /** The part of the invoice whose send was not confirmed. */
-  private pendingWarehouse(invoiceId: number): WarehouseType {
+  pendingWarehouse(invoiceId: number): WarehouseType {
     const { invoice, data } = this.repo.getInvoice(invoiceId)!;
     return invoice.iiko_kitchen_document || !partitionItemsByWarehouse(data.items, data.warehouse).kitchen.length ? 'household' : 'kitchen';
   }

@@ -22,7 +22,7 @@ import { InvoiceMutationEngine } from './mutation-engine.js';
 import { SendQueue } from './send-queue.js';
 import { isPdf, PdfError, renderPdf } from './pdf-preview.js';
 import { DraftSearchRunner } from './draft-search.js';
-import { LostDrafts, type TypedDraftCheck } from '../iiko/lost-draft.js';
+import { LostDrafts, type DraftSearchOutcome, type TypedDraftCheck } from '../iiko/lost-draft.js';
 import { SentCheckResult, SentInvoices, SentUpdateResult } from '../iiko/sent-invoices.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
@@ -108,6 +108,8 @@ export interface EditorInvoice {
   version: string;
   /** Confirmed and waiting for iiko to become reachable. */
   queued?: true;
+  /** iiko did not confirm the last send: the draft has to be looked for before anything else. */
+  review?: { token: string; warehouse: WarehouseType; outcome?: DraftSearchOutcome };
 }
 
 export interface EditorView extends EditorInvoice, EditorReferences {
@@ -891,8 +893,17 @@ export class InvoiceWorkflow {
       ...(this.repo.getMergedSheets(id).length ? { merged: true as const } : {}),
       ...(invoice.merged_into ? { mergedInto: invoice.merged_into } : {}),
       version: invoiceVersion(domain.invoice.raw_json),
-      ...(this.sendQueue.has(id) ? { queued: true as const } : {})
+      ...(this.sendQueue.has(id) ? { queued: true as const } : {}),
+      ...this.pendingReview(id)
     };
+  }
+
+  private pendingReview(invoiceId: number): Pick<EditorInvoice, 'review'> {
+    const invoice = this.repo.getInvoice(invoiceId)?.invoice;
+    if (invoice?.status !== 'needs_review' || !invoice.iiko_attempt_token) return {};
+    const token = invoice.iiko_attempt_token;
+    const outcome = this.draftSearch.last(invoiceId, token)?.outcome;
+    return { review: { token, warehouse: this.lostDrafts.pendingWarehouse(invoiceId), ...(outcome ? { outcome } : {}) } };
   }
 
   private householdEditorData(data: InvoiceData): InvoiceData {
