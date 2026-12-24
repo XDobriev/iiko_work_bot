@@ -4508,6 +4508,9 @@
 
     const mappingKey = rawName => ({ kind: 'product_mapping', rawName });
     const ruleKey = (supplier, item, sourceUnit) => ({ kind: 'supplier_rule', supplier, item, sourceUnit });
+    const hasCabinetEntry = key => key.kind === 'product_mapping'
+      ? (cabinetMappingsData?.mappings || []).some(m => m.raw_name === key.rawName)
+      : (cabinetMappingsData?.supplierRules || []).some(r => r.supplier === key.supplier && r.item === key.item && (r.sourceUnit || '') === key.sourceUnit);
     const isDeletingEntry = key => deletingEntries.has(JSON.stringify(key));
 
     async function deleteCabinetMapping(rawName) {
@@ -4540,8 +4543,12 @@
         await loadCabinetMappings();
         return res.ok;
       } catch {
-        showToast('Ошибка сети', '❌');
-        return false;
+        // The answer was lost: the server may have deleted the entry anyway, so look at the fresh list
+        await loadCabinetMappings();
+        const deleted = !cabinetMappingsError && !hasCabinetEntry(key);
+        showToast(cabinetMappingsError ? 'Нет связи с сервером. Проверьте интернет и повторите.'
+          : deleted ? 'Связь прервалась, но запись удалена.' : 'Связь прервалась, запись не удалена. Попробуйте ещё раз.', deleted ? '🗑' : '⚠️');
+        return deleted;
       } finally {
         deletingEntries.delete(id);
         renderCabinet();

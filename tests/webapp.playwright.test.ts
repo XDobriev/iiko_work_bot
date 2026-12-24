@@ -1814,6 +1814,43 @@ test('Playwright: a mapping or rule being deleted ignores a second tap', async t
   assert.equal(await page.locator('#toast-text').innerText(), 'Сопоставление удалено');
 });
 
+test('Playwright: deleting a mapping without an answer shows what the server really has', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const workflow = new InvoiceWorkflow({ repo: new InvoicesRepository(db), iiko: new InMemoryIikoTransport() });
+  workflow.saveProductMapping('Лук крупный', 'Лук репчатый', 'onion');
+  workflow.saveProductMapping('Соль мелкая', 'Соль', 'salt');
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-lost-delete';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  page.on('dialog', dialog => dialog.accept());
+  let mode: 'before the server' | 'after the server' | 'offline' = 'before the server';
+  await page.route('**/api/mappings', async route => {
+    if (mode === 'offline') return route.abort();
+    if (route.request().method() !== 'DELETE') return route.fallback();
+    if (mode === 'after the server') assert.equal(workflow.deleteProductMapping(route.request().postDataJSON().rawName), true);
+    return route.abort();
+  });
+  await page.goto(`${webAppOrigin}/`);
+  await page.getByRole('button', { name: 'Сопоставления' }).click();
+  const rows = page.locator('.mapping-row-card');
+  const remove = async (text: string) => {
+    await page.locator('[data-del-mapping="Лук крупный"]').click();
+    await page.locator('#toast.show', { hasText: text }).waitFor({ timeout: 5000 });
+  };
+  await rows.first().waitFor({ timeout: 5000 });
+  await remove('запись не удалена');
+  assert.equal(await rows.count(), 2);
+  mode = 'offline';
+  await remove('Нет связи с сервером');
+  assert.equal(await rows.count(), 2, 'the loaded list stays without a connection');
+  mode = 'after the server';
+  await remove('но запись удалена');
+  assert.equal(await rows.count(), 1);
+});
+
 test('Playwright: an invoice that fails to load never leaves the previous one on screen', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
