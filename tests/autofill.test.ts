@@ -64,7 +64,8 @@ test('the only iiko container converts packages, a box never applies to pieces',
 test('a single weight or volume in the line name is used in the iiko unit', () => {
   assert.deepEqual(guessPackage('Рис 20 кг', 'шт', kg()), { unitsPerPackage: 20, guess: 'name' });
   assert.equal(guessPackage('Сода 500г', 'шт', kg())?.unitsPerPackage, 0.5);
-  assert.equal(guessPackage('Сметана ведро 2,5кг 20%', 'ведро', kg())?.unitsPerPackage, undefined, 'unknown source unit');
+  assert.equal(guessPackage('Сметана ведро 2,5кг 20%', 'ведро', kg())?.unitsPerPackage, 2.5);
+  assert.equal(guessPackage('Сметана 2,5кг 20%', 'метр', kg())?.unitsPerPackage, undefined, 'unknown source unit');
   assert.equal(guessPackage('Молоко 0.9 л', 'шт', { id: 'm', name: 'Молоко', unit: 'л' })?.unitsPerPackage, 0.9);
   for (const name of ['Молоко', 'Креветки 2х1,8 кг', 'Креветки 6*0,9 кг', 'Рыба 5-7 кг', 'Чай 0,5 л', 'Рис 20 кг и 5 кг', 'Форель за 1 кг', 'Рис 0 кг']) {
     assert.equal(guessPackage(name, 'шт', kg()), undefined, name);

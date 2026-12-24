@@ -83,7 +83,7 @@ const PACKAGE = /^(?:уп|пач|ящ|кор)/i;
 /** A number with a unit that is not part of «2х1,8 кг», «5-7 кг», «1/5 кг» or «за 1 кг». */
 const NAME_AMOUNT = /(\d+(?:[.,]\d+)?)\s*(кг|гр|г|мл|л)(?![а-яёa-z])/gi;
 
-function amountInName(name: string, unit: string): number | undefined {
+export function amountInName(name: string, unit: string): number | undefined {
   const found = only([...name.matchAll(NAME_AMOUNT)]);
   if (!found || /(?:[\d.,\-–—xх×*/]|(?:^|\s)за)\s*$/i.test(name.slice(0, found.index))) return undefined;
   if (getUnitCategory(found[2]) !== getUnitCategory(unit)) return undefined;

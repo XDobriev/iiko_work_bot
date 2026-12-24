@@ -25,6 +25,12 @@ export function currentPackageSuggestion(item: InvoiceItem, supplier: string) {
     && suggestion.sourceUnit === item.unit && suggestion.sourceQty === item.qty ? suggestion : undefined;
 }
 
+export function currentPackageOptions(item: InvoiceItem, supplier: string) {
+  const options = item.package_options;
+  return options && options.supplier === supplier && options.productId === item.iiko_product_id
+    && options.sourceUnit === item.unit ? options : undefined;
+}
+
 /** The bot chose this supplier and nobody has confirmed it. A repeated approved correction counts as checked. */
 export function hasUncheckedSupplier(data: InvoiceData): boolean {
   return Boolean(data.supplier_guess && data.supplier_guess.name === data.supplier && data.supplier_guess.source !== 'correction');
@@ -88,7 +94,8 @@ export function normalizeInvoiceData(data: InvoiceData, previous?: InvoiceData):
       supplier_price: item.supplier_price?.productId === item.iiko_product_id && item.supplier_price?.supplier === data.supplier
         ? item.supplier_price : undefined,
       package_conversion: currentPackageConversion(item, data.supplier),
-      package_suggestion: currentPackageSuggestion(item, data.supplier)
+      package_suggestion: currentPackageSuggestion(item, data.supplier),
+      package_options: currentPackageOptions(item, data.supplier)
     };
   });
 

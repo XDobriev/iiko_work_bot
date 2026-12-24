@@ -26,11 +26,11 @@ import { LostDrafts, type DraftSearchOutcome, type TypedDraftCheck } from '../ii
 import { SentCheckResult, SentInvoices, SentUpdateResult } from '../iiko/sent-invoices.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
-import { guessPackage, resolveSupplier } from './autofill.js';
+import { amountInName, guessPackage, resolveSupplier } from './autofill.js';
 import { classifyItemWarehouse, HOUSEHOLD_KEYWORD_ROOTS, partitionItemsByWarehouse } from './warehouse-classifier.js';
-import { currentPackageConversion, lineSum, normalizeInvoiceData, priceFromPrintedSum, removePreviousSupplierRules, roundMoney } from './invoice-rules.js';
+import { currentPackageConversion, hasUncheckedSupplier, lineSum, normalizeInvoiceData, priceFromPrintedSum, removePreviousSupplierRules, roundMoney } from './invoice-rules.js';
 import { normalizeInvoiceDate } from './invoice-date.js';
-import { applySupplierPrice, approvedGloves, collectSupplierObservations, isSizedGlove, learnedSupplierRule } from './supplier-learning.js';
+import { applySupplierPrice, approvedGloves, choosePackage, collectSupplierObservations, isSizedGlove, learnedSupplierRule, packageVariants } from './supplier-learning.js';
 import {
   InvoicePresentationAdapter,
   TelegramPresentationAdapter
@@ -144,6 +144,13 @@ export type InvoiceReports = Pick<
  *  - iiko: confirmAndSync (IikoInvoiceSync behind an IikoTransport seam)
  *  - cards and reports for the bot
  */
+/** What approved invoices of the supplier teach; read from the database once per invoice. */
+interface SupplierMemory {
+  data: InvoiceData;
+  knowsSupplier: boolean;
+  observations?: ReturnType<typeof collectSupplierObservations>;
+}
+
 export class InvoiceWorkflow {
   private repo: InvoicesRepository;
   private recognizer: InvoiceRecognizer;
@@ -340,6 +347,7 @@ export class InvoiceWorkflow {
     for (const item of data.items) {
       delete item.package_conversion;
       delete item.package_suggestion;
+      delete item.package_options;
       delete item.supplier_price;
       delete item.all_glove_sizes;
     }
@@ -404,7 +412,7 @@ export class InvoiceWorkflow {
         const product = byId.get(item.iiko_product_id || '');
         if (product && !item.package_conversion) {
           if (!item.ocr_uncertain_fields?.length || !item.unit) this.useCatalogUnit(item, product);
-          if (mayGuess && (isPhoto || edit)) this.applyPackageGuess(data.supplier, item, product);
+          if (mayGuess && this.applyPackageMemory(item, product, context) && (isPhoto || edit)) this.applyPackageGuess(data.supplier, item, product);
         }
         // A rule of a supplier nobody confirmed is itself a guess.
         if (unconfirmedSupplier && item.package_conversion) item.package_conversion.guess ??= 'history';
@@ -423,7 +431,7 @@ export class InvoiceWorkflow {
     return original?.warehouse || classifyItemWarehouse(name, undefined, source?.warehouse || 'kitchen');
   }
 
-  /** Applies what is known about one line. Returns false when approved data forbids guessing its package. */
+  /** Applies what is known about one line. Returns false when its package is settled and must not be guessed. */
   private applyLineRules(item: InvoiceItem, context: {
     data: InvoiceData; products: CatalogProduct[]; matcher: ProductCatalogMatcher; knowsSupplier: boolean;
     edit?: { only?: number }; observations?: ReturnType<typeof collectSupplierObservations>;
@@ -446,7 +454,6 @@ export class InvoiceWorkflow {
     const learned = knowsSupplier
       ? learnedSupplierRule(key, context.observations ??= collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(key.supplier)), reset, data.date)
       : undefined;
-    const mayGuess = !learned?.packageConflict;
     const approval = knowsSupplier && !remembered && !reset && isSizedGlove(item.name)
       ? approvedGloves.find(r => normalizeIikoName(r.supplier) === normalizeIikoName(key.supplier) && r.sourceUnit === item.unit)
       : undefined;
@@ -455,7 +462,7 @@ export class InvoiceWorkflow {
       if (gloves && (!chosenId || chosenId === gloves.id)) {
         if (learned?.productId === gloves.id) applySupplierPrice(item, learned);
         if (gloves.unit === approval.unit && (!learned || learned.productId === gloves.id)
-          && (!learned?.unitsPerPackage || learned.unitsPerPackage === 1)
+          && this.packagesOf(context, gloves.id, key).every(pack => pack.unitsPerPackage === 1)
           && roundMoney(item.qty * item.price) === lineSum(item)
           && this.convertPackageLine(key.supplier, item, gloves, item.qty, approval.sourceUnit, 1, 'шт')) {
           item.iiko_mapping_scope = 'supplier';
@@ -468,37 +475,73 @@ export class InvoiceWorkflow {
     const selected = remembered ?? learned;
     if (selected && (!chosenId || chosenId === selected.productId)) {
       const product = products.find(entry => entry.id === selected.productId && !entry.isDeleted);
-      if (!product) return mayGuess;
+      if (!product) return true;
       item.iiko_product_name = product.name;
       item.iiko_product_id = product.id;
       item.iiko_mapping_scope = 'supplier';
-      const packing = remembered?.unitsPerPackage ? remembered : learned?.productId === product.id ? learned : undefined;
-      const containerId = remembered?.unitsPerPackage ? undefined : learned?.containerId;
-      const container = product.containers?.find(c => c.id === containerId && c.count === packing?.unitsPerPackage);
-      // The approved container was changed in iiko: the user has to choose again.
-      if (containerId && !container) return false;
       if (learned?.productId === product.id) {
         if (learned.warehouse) item.warehouse = learned.warehouse;
-        if (!remembered?.unitsPerPackage || (remembered.unitsPerPackage === learned.unitsPerPackage
-          && remembered.targetUnit === learned.targetUnit)) applySupplierPrice(item, learned);
+        applySupplierPrice(item, learned);
       }
-      if (item.unit && packing?.unitsPerPackage && packing.targetUnit && !item.ocr_uncertain_fields?.some(f => f !== 'price' && f !== 'sum')
-        && getUnitCategory(item.unit) === 'piece' && roundMoney(item.qty * item.price) === lineSum(item)
-        && this.convertPackageLine(data.supplier, item, product, item.qty, item.unit, packing.unitsPerPackage, packing.targetUnit)
-        && item.package_conversion) {
-        const confirmedPieces = isSizedGlove(item.name) && packing.targetUnit === 'шт' && packing.unitsPerPackage === 1;
-        if (container) Object.assign(item.package_conversion, { containerId, containerName: container.name });
-        else if (!confirmedPieces && !remembered?.unitsPerPackage && learned?.confirmationDates === 1) item.package_conversion.guess = 'history';
-      }
-      return mayGuess;
+      if (remembered?.unitsPerPackage && remembered.targetUnit && this.isReadablePackage(item)
+        && this.convertPackageLine(data.supplier, item, product, item.qty, item.unit!, remembered.unitsPerPackage, remembered.targetUnit)) return false;
+      return true;
     }
-    if (chosenId || (item.iiko_product_name && !isLocalStandInId(item.iiko_product_id))) return mayGuess;
+    if (chosenId || (item.iiko_product_name && !isLocalStandInId(item.iiko_product_id))) return true;
     const product = matchByName();
     if (product) {
       item.iiko_product_name = product.name;
       item.iiko_product_id = product.id;
     }
-    return mayGuess;
+    return true;
+  }
+
+  private observationsOf(context: SupplierMemory) {
+    return context.observations ??= collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(context.data.supplier));
+  }
+
+  private packagesOf(context: SupplierMemory, productId: string, key: SupplierItemKey) {
+    const through = Math.max(this.repo.getSupplierLearningReset(key)?.packageThrough ?? 0, this.repo.getPackageReset(key.supplier, productId));
+    return packageVariants(this.observationsOf(context), productId, through);
+  }
+
+  /** A whole number of packages whose count, unit and sum are all clear on the photo. */
+  private isReadablePackage(item: InvoiceItem): boolean {
+    return getUnitCategory(item.unit) === 'piece' && !item.ocr_uncertain_fields?.some(f => f !== 'price' && f !== 'sum')
+      && roundMoney(item.qty * item.price) === lineSum(item);
+  }
+
+  /** Converts a line by the packages this supplier brought the product in. Returns false when nothing is left to guess. */
+  private applyPackageMemory(item: InvoiceItem, product: CatalogProduct, context: SupplierMemory): boolean {
+    delete item.package_options;
+    if (!context.knowsSupplier || !item.unit || !product.unit || !this.isReadablePackage(item)) return true;
+    const { supplier } = context.data;
+    const variants = this.packagesOf(context, product.id, { supplier, item: item.name, sourceUnit: item.unit })
+      .filter(pack => getUnitCategory(pack.targetUnit) === getUnitCategory(product.unit) && metricUnitFactor(pack.targetUnit, product.unit) === 1);
+    if (!variants.length) return true;
+    const convert = (units: number, target: typeof variants[number]['targetUnit']) =>
+      this.convertPackageLine(supplier, item, product, item.qty, item.unit!, units, target);
+
+    const amount = amountInName(item.name, product.unit);
+    const choice = choosePackage(variants, { qty: item.qty, sum: lineSum(item), amount });
+    if (!choice) {
+      if (amount && convert(amount, variants[0].targetUnit)) item.package_conversion!.guess = 'name';
+      return false;
+    }
+    if (choice.kind === 'choose') {
+      item.package_options = { supplier, productId: product.id, sourceUnit: item.unit, targetUnit: variants[0].targetUnit,
+        units: choice.variants.map(pack => pack.unitsPerPackage) };
+      return false;
+    }
+    const { variant, sure, priceDiffers } = choice;
+    const container = product.containers?.find(c => c.id === variant.containerId && c.count === variant.unitsPerPackage);
+    // The approved container was changed in iiko: the user has to choose again.
+    if (variant.containerId && !container) return false;
+    if (!convert(variant.unitsPerPackage, variant.targetUnit)) return true;
+    const countedPieces = isSizedGlove(item.name) && variant.targetUnit === 'шт' && variant.unitsPerPackage === 1;
+    if (container) Object.assign(item.package_conversion!, { containerId: container.id, containerName: container.name });
+    if (!sure && !countedPieces) item.package_conversion!.guess = priceDiffers ? 'price' : 'history';
+    return false;
   }
 
   /** Converts a package by the product's only container or the weight in the line name, marked for review. */
@@ -631,25 +674,34 @@ export class InvoiceWorkflow {
     return { key: { supplier: data.supplier, item: item.name, sourceUnit: source.unit || '' }, sourceQty: source.qty };
   }
 
+  /** What approved invoices say about a saved line: its own rule and the packages of its product. */
+  private supplierMemory(data: InvoiceData, item: InvoiceItem, key: SupplierItemKey, invoiceDate?: string) {
+    const context: SupplierMemory = { data: { ...data, supplier: key.supplier }, knowsSupplier: true };
+    const stored = this.repo.findSupplierRule(key);
+    const learned = learnedSupplierRule(key, this.observationsOf(context), this.repo.getSupplierLearningReset(key), invoiceDate);
+    const productId = stored?.productId ?? learned?.productId ?? item.iiko_product_id;
+    return { stored, learned, productId, packages: productId ? this.packagesOf(context, productId, key) : [] };
+  }
+
   async describeSupplierRule(invoiceId: number, index: number, version: string): Promise<string> {
     const domain = this.repo.getInvoice(invoiceId);
     const item = domain?.data.items[index];
     if (!domain || !item || !isCurrentVersion(domain.invoice.raw_json, version)) return 'Откройте свежую карточку и выберите строку заново.';
     const { key } = this.supplierLine(invoiceId, domain.data, item);
-    const stored = this.repo.findSupplierRule(key);
-    const learned = learnedSupplierRule(key, collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(key.supplier)), this.repo.getSupplierLearningReset(key), domain.data.date);
-    const rule = stored ?? learned;
-    if (!rule) return `Для строки №${index + 1} пока нет правила.`;
-    const product = (await this.iikoSync.getProducts()).find(entry => entry.id === rule.productId && !entry.isDeleted);
+    const { stored, learned, productId, packages } = this.supplierMemory(domain.data, item, key, domain.data.date);
+    if (!stored && !learned && !packages.length) return `Для строки №${index + 1} пока нет правила.`;
+    const product = (await this.iikoSync.getProducts()).find(entry => entry.id === productId && !entry.isDeleted);
     const name = product?.name || 'Товар сейчас не найден в каталоге iiko';
-    const pack = stored?.unitsPerPackage ? stored : learned?.productId === rule.productId ? learned : undefined;
-    const evidence = !stored?.unitsPerPackage && learned?.confirmationDates
-      ? ` Проверено дат: ${learned.confirmationDates}.` : '';
-    const packing = pack?.unitsPerPackage && pack.targetUnit ? `\nФасовка: 1 ${key.sourceUnit} = ${pack.unitsPerPackage} ${pack.targetUnit}.${evidence}` : '';
-    const prior = learned?.productId === rule.productId && learned.prior
+    const amount = (units: number, unit?: string) => `${units.toLocaleString('ru-RU', { maximumFractionDigits: 10 })} ${unit}`;
+    const packing = stored?.unitsPerPackage ? [`1 ${key.sourceUnit} = ${amount(stored.unitsPerPackage, stored.targetUnit)}.`]
+      : packages.map(pack => {
+        const container = product?.containers?.find(c => c.id === pack.containerId && c.count === pack.unitsPerPackage);
+        return `1 ${key.sourceUnit} = ${amount(pack.unitsPerPackage, pack.targetUnit)}. Проверено дат: ${pack.dates}. `
+          + `Последняя цена ${roundMoney(pack.unitPrice)} ₽/${pack.targetUnit}.${container ? ' Тара iiko — ' + container.name : ''}`;
+      });
+    const prior = learned?.productId === productId && learned?.prior
       ? `\nЦена за ${key.sourceUnit} от ${learned.prior.date} — ${roundMoney(learned.prior.price)} ₽.` : '';
-    const container = product?.containers?.find(c => c.id === learned?.containerId && c.count === pack?.unitsPerPackage);
-    return `Поставщик: ${key.supplier}\nСтрока: ${key.item}\nТовар: ${name}${packing}${container ? ' Тара iiko — ' + container.name : ''}${prior}`;
+    return `Поставщик: ${key.supplier}\nСтрока: ${key.item}\nТовар: ${name}${packing.map(text => `\nФасовка: ${text}`).join('')}${prior}`;
   }
 
   async catalogProduct(id?: string): Promise<CatalogProduct | undefined> {
@@ -669,13 +721,12 @@ export class InvoiceWorkflow {
     }
     const { key, sourceQty } = this.supplierLine(invoiceId, domain.data, current);
     if ('forget' in edit) {
-      const rule = this.repo.findSupplierRule(key);
-      const learned = learnedSupplierRule(key, collectSupplierObservations(this.repo.getConfirmedSupplierPhotos(key.supplier)), this.repo.getSupplierLearningReset(key));
-      if ((!rule && !learned) || (edit.packageOnly && !rule?.unitsPerPackage && !learned?.unitsPerPackage)) {
+      const { stored, learned, productId, packages } = this.supplierMemory(domain.data, current, key);
+      if (!packages.length && !stored?.unitsPerPackage && (edit.packageOnly || (!stored && !learned))) {
         return { success: false, message: 'Для этой строки и поставщика нет такого правила.' };
       }
       const message = edit.packageOnly ? 'Фасовка забыта. Связь с товаром iiko сохранена.' : 'Правило для следующих накладных удалено.';
-      return this.mutationEngine.applyCatalogEdit(invoiceId, version, domain.data, message, { forget: key, packageOnly: edit.packageOnly });
+      return this.mutationEngine.applyCatalogEdit(invoiceId, version, domain.data, message, { forget: key, packageOnly: edit.packageOnly, productId });
     }
     if (edit.remember && (!key.supplier.trim() || normalizeIikoName(key.supplier) === 'не указан')) {
       return { success: false, message: 'Укажите поставщика перед сохранением правила.' };
@@ -718,9 +769,13 @@ export class InvoiceWorkflow {
         delete item.package_conversion;
       }
       this.useCatalogUnit(item, product);
-      if (!item.package_conversion && this.applyPackageGuess(key.supplier, item, product)) {
-        const { sourceQty: packs, sourceUnit, unitsPerPackage } = item.package_conversion!;
-        message += ` Подставлено, проверьте: ${packs} ${sourceUnit} × ${unitsPerPackage} ${item.unit} = ${item.qty} ${item.unit}.`;
+      if (!item.package_conversion) {
+        const knowsSupplier = Boolean(this.repo.getRecognitionSource(invoiceId)) && !hasUncheckedSupplier(domain.data);
+        if (this.applyPackageMemory(item, product, { data: domain.data, knowsSupplier })) this.applyPackageGuess(key.supplier, item, product);
+      }
+      if (item.package_conversion && item.package_conversion !== current.package_conversion) {
+        const { sourceQty: packs, sourceUnit, unitsPerPackage, guess } = item.package_conversion;
+        message += ` ${guess ? 'Подставлено, проверьте' : 'Пересчитано по прошлым поставкам'}: ${packs} ${sourceUnit} × ${unitsPerPackage} ${item.unit} = ${item.qty} ${item.unit}.`;
       } else if (product.containers?.length) message += ` Выбрать тару iiko — «тара ${index + 1}».`;
       else if (product.unit && item.unit !== product.unit) message += ` В документе ${item.qty} ${item.unit}. Уточните количество в ${product.unit}.`;
     }

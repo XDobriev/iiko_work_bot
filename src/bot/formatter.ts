@@ -5,7 +5,7 @@ import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { checkUnitMismatch, getUnitCategory, normalizeIikoName, type CatalogProduct } from '../iiko/matcher.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
 import { invoiceDateIssue } from '../workflow/invoice-date.js';
-import { currentPackageConversion, currentPackageSuggestion, hasAmountConflict, invoiceTotal, lineSum, openBlankItems } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, currentPackageOptions, currentPackageSuggestion, hasAmountConflict, invoiceTotal, lineSum, openBlankItems } from '../workflow/invoice-rules.js';
 
 const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', supplier_invoice_number: 'номер накладной поставщика', total_written: 'итог на фото' };
 const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
@@ -122,6 +122,12 @@ function cardChecks(
     if (!product?.unit || product.isDeleted || currentPackageConversion(item, data.supplier)) return;
     if (!checkUnitMismatch(item.unit, product.unit).mismatch) return;
     const unit = escapeHtml(product.unit);
+    const options = currentPackageOptions(item, data.supplier);
+    if (options) {
+      const sizes = options.units.map(units => `${quantity(units)} ${options.targetUnit}`);
+      checks.push(`№${index + 1}: у поставщика были разные фасовки: ${sizes.join(' или ')}. Ответьте «фасовка ${index + 1}: ${sizes[0]}»`);
+      return;
+    }
     const tare = (product.containers || []).slice(0, 3)
       .map(c => `${escapeHtml(c.name)} · ${quantity(c.count)} ${unit}`);
     if ((product.containers?.length || 0) > 3) tare.push(`ещё ${product.containers!.length - 3}`);
@@ -140,7 +146,7 @@ function cardChecks(
   data.items.forEach((item, index) => {
     const pack = currentPackageConversion(item, data.supplier);
     if (!pack?.guess) return;
-    const source = { history: 'по прошлой накладной', container: 'тара iiko', name: 'из названия' }[pack.guess];
+    const source = { history: 'по прошлой накладной', price: `цена за ${pack.targetUnit} не похожа на прошлую`, container: 'тара iiko', name: 'из названия' }[pack.guess];
     checks.push(`№${index + 1}: подставлено 1 ${escapeHtml(pack.sourceUnit)} = ${quantity(pack.unitsPerPackage)} ${pack.targetUnit}, проверьте (${source})`);
   });
 

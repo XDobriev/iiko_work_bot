@@ -2502,6 +2502,16 @@
       calculateTotals();
     }
 
+    function choosePackageOption(index, option) {
+      const item = invoiceData.items[index];
+      const { supplier, productId, sourceUnit, targetUnit, units } = item.package_options;
+      const sourceQty = item.qty;
+      if (!updateAmounts(index, Number((sourceQty * units[option]).toPrecision(15)), targetUnit, item.sum)) return;
+      item.package_conversion = { supplier, productId, sourceQty, sourceUnit, unitsPerPackage: units[option], targetUnit, manual: true };
+      renderCatalogUnit(index);
+      calculateTotals();
+    }
+
     function revertPackage(index) {
       const item = invoiceData.items[index];
       const pack = item?.package_conversion;
@@ -2609,7 +2619,7 @@
       }
       if (source) html += `<small>${escapeHtml(source.containerName || 'Фасовка поставщика')} · ${sourceQty} ${escapeHtml(sourceUnit)} × ${source.unitsPerPackage} ${base} = ${item.qty} ${base}</small>`;
       if (source?.guess) {
-        const origin = { history: 'по прошлой накладной', container: 'единственная тара iiko', name: 'из названия' }[source.guess];
+        const origin = { history: 'по прошлой накладной', price: `цена за ${base} не похожа на прошлую`, container: 'единственная тара iiko', name: 'из названия' }[source.guess];
         html += `<small>Подставлено, проверьте · ${origin}</small>` + (isReadOnly ? '' : `<button type="button" onclick="acceptPackage(${index})">Верно</button>
           <button type="button" onclick="revertPackage(${index})">Вернуть ${sourceQty} ${escapeHtml(sourceUnit)}</button>`);
       }
@@ -2617,6 +2627,11 @@
         const hint = item.package_suggestion;
         const suggested = hint?.productId === product.id && hint.supplier === invoiceData.supplier && hint.targetUnit === unit
           && hint.sourceQty === item.qty && hint.sourceUnit === item.unit ? Number((item.qty * hint.unitsPerPackage).toPrecision(15)) : '';
+        const known = item.package_options;
+        if (known && known.productId === product.id && known.supplier === invoiceData.supplier && known.sourceUnit === item.unit && canPack) {
+          html += '<small>У поставщика были разные фасовки, выберите</small>' + known.units.map((units, i) =>
+            `<button type="button" onclick="choosePackageOption(${index}, ${i})">1 ${escapeHtml(item.unit)} = ${units.toLocaleString('ru-RU', { maximumFractionDigits: 10 })} ${base}</button>`).join('');
+        }
         html += `<small>В накладной ${item.qty} ${escapeHtml(item.unit)}. ${canPack && containers.length ? 'Выберите тару или укажите' : 'Укажите'} итог в ${base}.</small>
           <input type="text" enterkeyhint="done" inputmode="decimal" autocomplete="off" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
           <button type="button" onclick="applyCatalogTotal(${index})">Пересчитать в ${base}</button>`;

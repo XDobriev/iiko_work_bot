@@ -22,7 +22,13 @@ export const PackageConversionSchema = z.object({
   containerName: z.string().optional(),
   manual: z.boolean().optional(),
   /** Filled by the bot without a confirmed rule; shown for review until the user accepts or changes it. */
-  guess: z.enum(['history', 'container', 'name']).optional()
+  guess: z.enum(['history', 'price', 'container', 'name']).optional()
+}).optional().catch(undefined);
+
+/** Packages the supplier has brought this product in, when the price cannot tell which one it is now. */
+export const PackageOptionsSchema = z.object({
+  supplier: z.string(), productId: z.string(), sourceUnit: z.string(),
+  targetUnit: z.enum(PACKAGE_TARGET_UNITS), units: z.array(z.number().finite().positive()).min(2)
 }).optional().catch(undefined);
 
 export const BlankItems = z.array(z.string().trim().min(1)).optional().catch(undefined)
@@ -68,6 +74,7 @@ export const InvoiceItemSchema = z.object({
   iikoMapping: z.string().optional(),
   package_conversion: PackageConversionSchema,
   package_suggestion: PackageConversionSchema,
+  package_options: PackageOptionsSchema,
   ocr_uncertain_fields: OcrItemFields
 }).refine(item => item.amount_input !== 'sum' || (
   item.qty > 0 && Number.isFinite(item.sum / item.qty) &&
