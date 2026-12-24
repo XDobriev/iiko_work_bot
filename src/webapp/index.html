@@ -597,10 +597,14 @@
     /* Stepper & Inputs */
     .item-card-body {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: repeat(10, minmax(0, 1fr));
       gap: 8px;
       align-items: center;
     }
+    /* Quantity gets more room than the unit, so − and + fit a finger at 320px */
+    .item-card-body > * { grid-column: span 5; }
+    .item-card-body > .stepper-container { grid-column: span 6; }
+    .item-card-body > .unit-select { grid-column: span 4; }
 
     .stepper-container {
       display: flex;
@@ -617,7 +621,7 @@
       color: var(--btn-color);
       font-size: 15px;
       font-weight: 700;
-      flex: 0 1 40px;
+      flex: 0 1 48px;
       min-width: 0;
       height: 42px;
       cursor: pointer;
@@ -632,7 +636,7 @@
     }
 
     .stepper-input {
-      flex: 1 0 66px;
+      flex: 1 0 64px;
       min-width: 0;
       appearance: textfield; /* − and + are already there */
       -moz-appearance: textfield;

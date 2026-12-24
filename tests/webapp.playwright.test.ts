@@ -1417,6 +1417,9 @@ test('Playwright: item card controls are large enough for a finger on the narrow
     const box = await page.locator(`#item-card-0 ${selector}`).boundingBox();
     assert.ok(box && box.height >= 43.5, `${selector} is ${box?.height}px high`);
   }
+  for (const width of await page.locator('#item-card-0 .stepper-btn').evaluateAll(els => els.map(el => el.getBoundingClientRect().width))) {
+    assert.ok(width >= 43.5, `− or + is ${width}px wide`);
+  }
   assert.equal(await page.locator('.stepper-input').evaluate(el => el.scrollWidth <= el.clientWidth), true, 'quantity is cut');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
   await page.locator('#item-wh-btn-0').evaluate(el => el.scrollIntoView({ block: 'center' }));
