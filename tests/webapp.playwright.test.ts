@@ -1814,6 +1814,30 @@ test('Playwright: a mapping or rule being deleted ignores a second tap', async t
   assert.equal(await page.locator('#toast-text').innerText(), 'Сопоставление удалено');
 });
 
+test('Playwright: the mappings tab has its own title and is refreshed by the button', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const workflow = new InvoiceWorkflow({ repo: new InvoicesRepository(db), iiko: new InMemoryIikoTransport() });
+  workflow.saveProductMapping('Лук крупный', 'Лук репчатый', 'onion');
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/`);
+  await page.getByRole('button', { name: 'Сопоставления' }).click();
+  const title = (text: string) => page.locator('#cabinet-title', { hasText: text }).waitFor({ timeout: 5000 });
+  await title('Сопоставления (1)');
+  workflow.saveProductMapping('Соль мелкая', 'Соль', 'salt'); // saved from the chat meanwhile
+  await page.locator('#cabinet-refresh-btn').click();
+  await title('Сопоставления (2)');
+  assert.equal(await page.locator('.mapping-row-card').count(), 2);
+  await page.route('**/api/mappings', route => route.abort());
+  await page.locator('#cabinet-refresh-btn').click();
+  await page.locator('#toast.show', { hasText: 'Не удалось загрузить сопоставления' }).waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('.mapping-row-card').count(), 2, 'the loaded list stays');
+  await page.locator('.cabinet-tab[data-filter="all"]').click();
+  await title('Накладные (0)');
+});
+
 test('Playwright: deleting a mapping without an answer shows what the server really has', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

@@ -1511,7 +1511,7 @@
     <div class="cabinet-header">
       <div class="brand-bar">
         <span class="brand-title">БЕЙНИ • ЛИЧНЫЙ КАБИНЕТ</span>
-        <button type="button" class="btn-back-cabinet" id="cabinet-refresh-btn" onclick="refreshRecentInvoices(true)" aria-label="Обновить список">↻ Обновить</button>
+        <button type="button" class="btn-back-cabinet" id="cabinet-refresh-btn" onclick="refreshCabinet()" aria-label="Обновить список">↻ Обновить</button>
       </div>
       <div class="cabinet-title-row">
         <h1 class="cabinet-title" id="cabinet-title">Накладные</h1>
@@ -4762,7 +4762,9 @@
       // No numbers before the list is loaded: a zero would read as "nothing here"
       const known = cabinetLoaded;
       const limited = all.length >= CABINET_LIMIT;
-      titleEl.textContent = !known ? 'Накладные' : limited ? `Последние накладные (${all.length})` : `Накладные (${all.length})`;
+      const entries = cabinetMappingsData && (cabinetMappingsData.mappings || []).length + (cabinetMappingsData.supplierRules || []).length;
+      titleEl.textContent = cabinetFilter === 'mappings' ? `Сопоставления${cabinetMappingsData ? ` (${entries})` : ''}`
+        : !known ? 'Накладные' : limited ? `Последние накладные (${all.length})` : `Накладные (${all.length})`;
 
       const tabLabels = { all: 'Все', work: 'В работе', synced: 'Отправленные', rejected: 'Отклонённые' };
       document.querySelectorAll('#cabinet-tabs .cabinet-tab').forEach(btn => {
@@ -4959,6 +4961,14 @@
     }
 
     let refreshingRecent = false;
+    // The button refreshes what is on screen: the mappings tab has its own list
+    async function refreshCabinet() {
+      const invoices = refreshRecentInvoices(true);
+      if (cabinetFilter !== 'mappings') return invoices;
+      await Promise.all([invoices, loadCabinetMappings()]);
+      if (cabinetMappingsError && cabinetMappingsData) showToast(cabinetMappingsError, '⚠️'); // the loaded list stays visible
+    }
+
     async function refreshRecentInvoices(force = false) {
       if ((!force && document.hidden) || isLoading || refreshingRecent) return;
       refreshingRecent = true;
