@@ -1039,6 +1039,9 @@
       white-space: nowrap;
     }
 
+    #cabinet-refresh-btn { min-width: 106px; } /* its label changes, the button must not jump */
+    #cabinet-refresh-btn[aria-busy] { opacity: 0.65; }
+
     .btn-back-cabinet:active {
       background: rgba(212, 163, 115, 0.16);
       border-color: rgba(212, 163, 115, 0.4);
@@ -4495,7 +4498,7 @@
       cabinetMappingsError = '';
       render();
       try {
-        const res = await apiFetch('/api/mappings');
+        const res = await apiFetch('/api/mappings', listTimeout());
         if (res.ok) cabinetMappingsData = await res.json();
         else cabinetMappingsError = res.status === 401 || res.status === 403
           ? 'Нет доступа к сопоставлениям. Закройте окно и откройте кабинет заново из чата с ботом.'
@@ -4960,32 +4963,55 @@
       if (requested && cabinetLoaded) showToast('Не удалось обновить список. Показаны прежние данные.', '⚠️');
     }
 
-    let refreshingRecent = false;
+    let refreshingRecent = null; // the running request, so that a tap can wait for it
     // The button refreshes what is on screen: the mappings tab has its own list
     async function refreshCabinet() {
-      const invoices = refreshRecentInvoices(true);
-      if (cabinetFilter !== 'mappings') return invoices;
-      await Promise.all([invoices, loadCabinetMappings()]);
-      if (cabinetMappingsError && cabinetMappingsData) showToast(cabinetMappingsError, '⚠️'); // the loaded list stays visible
+      const btn = document.getElementById('cabinet-refresh-btn');
+      if (btn.getAttribute('aria-busy') === 'true') return;
+      const withMappings = cabinetFilter === 'mappings';
+      clearTimeout(refreshLabelTimer);
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'Обновляем…';
+      let updated = false;
+      try {
+        await refreshingRecent; // the automatic refresh would swallow this tap
+        const [invoices] = await Promise.all([refreshRecentInvoices(true), withMappings && loadCabinetMappings()]);
+        const mappingsFailed = withMappings && Boolean(cabinetMappingsError);
+        if (mappingsFailed && cabinetMappingsData) showToast(cabinetMappingsError, '⚠️'); // the loaded list stays visible
+        updated = invoices === true && !mappingsFailed;
+      } finally {
+        btn.removeAttribute('aria-busy');
+        btn.textContent = updated ? '✓ Обновлено' : '↻ Обновить';
+        if (updated) refreshLabelTimer = setTimeout(() => { btn.textContent = '↻ Обновить'; }, 2000);
+      }
+    }
+    let refreshLabelTimer;
+
+    // A request hanging on a bad connection must not block the next ones for good
+    const listTimeout = () => ({ signal: AbortSignal.timeout?.(30000) });
+
+    // Resolves to true when the fresh list has arrived
+    function refreshRecentInvoices(force = false) {
+      if ((!force && document.hidden) || isLoading || refreshingRecent) return Promise.resolve(false);
+      refreshingRecent = loadRecentInvoices(force).finally(() => { refreshingRecent = null; });
+      return refreshingRecent;
     }
 
-    async function refreshRecentInvoices(force = false) {
-      if ((!force && document.hidden) || isLoading || refreshingRecent) return;
-      refreshingRecent = true;
+    async function loadRecentInvoices(force) {
       if (force && cabinetLoadError) {
         cabinetLoadError = '';
         if (currentView === 'cabinet') renderCabinet();
       }
       try {
-        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`);
+        const response = await apiFetch(`/api/invoices/recent?limit=${CABINET_LIMIT}`, listTimeout());
         if (!response.ok) {
           showCabinetLoadError(force, response.status === 401 || response.status === 403
             ? 'Нет доступа к накладным. Закройте окно и откройте кабинет заново из чата с ботом.' : undefined);
-          return;
+          return false;
         }
-        if (isLoading) return;
+        if (isLoading) return false;
         const payload = await response.json();
-        if (isLoading) return;
+        if (isLoading) return false;
         const invoices = payload.invoices || [];
         recognitionQueueCount = Number(payload.recognitionQueueCount) || 0;
         cabinetLoaded = true;
@@ -4993,11 +5019,11 @@
         cabinetInvoices = invoices;
         if (currentView === 'cabinet') renderCabinet();
         if (invoiceId) renderRecentInvoices(invoices);
+        return true;
       } catch {
         // A temporary connection failure leaves the current list and edits visible.
         showCabinetLoadError(force);
-      } finally {
-        refreshingRecent = false;
+        return false;
       }
     }
 

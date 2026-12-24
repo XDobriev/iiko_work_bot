@@ -1838,6 +1838,34 @@ test('Playwright: the mappings tab has its own title and is refreshed by the but
   await title('Накладные (0)');
 });
 
+test('Playwright: a tap on refresh is not lost behind a hanging request and says when it is done', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (supplier: string) => repo.saveInvoice({ date: '16.11.2026', supplier, warehouse: 'kitchen', total_written: null, items: [] });
+  save('ООО Ферма');
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  // 30 seconds of patience become one
+  await page.addInitScript('{ const timeout = AbortSignal.timeout; AbortSignal.timeout = ms => timeout.call(AbortSignal, ms / 30); }');
+  await page.goto(`${webAppOrigin}/`);
+  await page.locator('.cabinet-card').waitFor({ timeout: 5000 });
+  let hanging = 0;
+  await page.route('**/api/invoices/recent*', route => hanging++ ? route.fallback() : undefined);
+  const started = page.waitForRequest('**/api/invoices/recent*');
+  await page.evaluate('void refreshRecentInvoices()');
+  await started;
+  save('Рыбный мир');
+  const button = page.locator('#cabinet-refresh-btn');
+  await button.click();
+  assert.equal(await button.innerText(), 'Обновляем…');
+  await page.locator('#cabinet-refresh-btn', { hasText: 'Обновлено' }).waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('.cabinet-card').count(), 2);
+  await page.locator('#cabinet-refresh-btn', { hasText: '↻ Обновить' }).waitFor({ timeout: 5000 });
+});
+
 test('Playwright: deleting a mapping without an answer shows what the server really has', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
