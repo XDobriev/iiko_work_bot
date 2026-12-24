@@ -4259,9 +4259,9 @@
         showToast(action === 'link' ? 'Черновик найден и записан за накладной' : 'Накладная снова в работе. Сверьте её и отправьте заново.', '✅');
       }
       if (reply.lost && invoiceId === id) { // otherwise the loading error is already on screen
-        const status = statusArgs[0];
+        const status = statusArgs[0]; // back to work: 'pending', or 'confirmed' when the kitchen part is already sent
         if (action === 'link' && status !== 'needs_review') showToast('Ответ не дошёл, но черновик записан за накладной.', '✅');
-        else if (action === 'absent' && (status === 'pending' || status === 'confirmed')) /* confirmed: the kitchen part is sent */ showToast('Ответ не дошёл, но накладная снова в работе. Сверьте её и отправьте заново.', '✅');
+        else if (action === 'absent' && (status === 'pending' || status === 'confirmed')) showToast('Ответ не дошёл, но накладная снова в работе. Сверьте её и отправьте заново.', '✅');
         else showToast('Ответа пока нет. Показано то, что известно серверу. Повторите через минуту.', '⚠️');
       }
     }
