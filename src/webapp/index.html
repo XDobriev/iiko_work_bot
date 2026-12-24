@@ -2030,14 +2030,17 @@
     // A read hanging on a bad connection ends as an ordinary failure instead of blocking the screen for good
     const timeLimit = seconds => ({ signal: AbortSignal.timeout?.(seconds * 1000) });
 
-    function apiFetch(url, options = {}) {
-      return fetch(url, {
+    async function apiFetch(url, options = {}) {
+      const res = await fetch(url, {
         ...options,
         headers: {
           ...(tg?.initData ? { Authorization: 'tma ' + tg.initData } : {}),
           ...options.headers
         }
       });
+      if (res.status !== 401) return res;
+      // Telegram signs the session for a day, and a minimized window may live longer. The server's reason is technical.
+      return new Response(JSON.stringify({ success: false, message: 'Сеанс Telegram устарел. Закройте окно и откройте его заново из чата с ботом.' }), { status: 401 });
     }
 
     // Auto-detect best iiko catalog match and suggestions for an item
@@ -4238,7 +4241,7 @@
 
     async function rejectCurrentInvoice() {
       if (!invoiceId || isLoading || isSaving || isSending || isReadOnly) return;
-      if (!await askConfirm(`Отклонить накладную #${invoiceId}?`)) return;
+      if (!await askConfirm(`Отклонить накладную #${invoiceId}?${isDirty ? ' Несохранённые правки пропадут.' : ''}`)) return;
       const id = invoiceId;
       isSending = true;
       const container = document.querySelector('.container');

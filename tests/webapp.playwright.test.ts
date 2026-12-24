@@ -1642,6 +1642,33 @@ test('Playwright: photo controls fit one row on the narrowest phone and suit a f
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
+test('Playwright: rejecting warns about unsaved edits, an outdated session is explained in plain words', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 390, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  const questions: string[] = [];
+  page.on('dialog', dialog => { questions.push(dialog.message()); return dialog.dismiss(); });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  await page.locator('#btn-reject-invoice').click();
+  await page.locator('#notes-input').fill('оплата наличными');
+  await page.locator('#btn-reject-invoice').click();
+  assert.deepEqual(questions, [`Отклонить накладную #${invoiceId}?`, `Отклонить накладную #${invoiceId}? Несохранённые правки пропадут.`]);
+  assert.equal(await page.locator('#notes-input').inputValue(), 'оплата наличными');
+
+  await page.route(`**/api/invoice/${invoiceId}`, route => route.fulfill({ status: 401,
+    body: JSON.stringify({ success: false, message: 'Ошибка авторизации Telegram WebApp: initData has expired' }) }));
+  await page.evaluate(() => (window as any).saveInvoice());
+  assert.equal(await page.locator('#toast-text').innerText(), 'Сеанс Telegram устарел. Закройте окно и откройте его заново из чата с ботом.');
+  assert.equal(await page.locator('#notes-input').inputValue(), 'оплата наличными');
+});
+
 test('Playwright: amounts accept a comma, and text that is not a number is not saved', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
