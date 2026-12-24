@@ -237,10 +237,12 @@ test('Telegram saves a found draft number from the review reply', async () => {
   assert.ok(token);
   workflow.updateInvoiceTelegramMessage(invoiceId, chat.id, 49);
   let promptText = '';
+  let asked: any;
   bot.api.config.use(async (_prev, method, payload) => {
     if (method === 'sendMessage' && 'text' in payload && /Ответьте на это сообщение/.test(String(payload.text))) {
       promptText = String(payload.text);
     }
+    if (method === 'sendMessage') asked = payload;
     return { ok: true, result: { message_id: 50 } } as any;
   });
   await bot.handleUpdate({
@@ -255,6 +257,15 @@ test('Telegram saves a found draft number from the review reply', async () => {
     update_id: 2,
     message: { message_id: 51, date: 0, from, chat, text: '№ 0009',
       reply_to_message: { message_id: 50, date: 0, from: botInfo, chat, text: promptText, reply_to_message: undefined } }
+  });
+  // iiko has no such document, so the number is saved only after a second look.
+  assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'needs_review');
+  await bot.handleUpdate({
+    update_id: 3,
+    callback_query: {
+      id: 'anyway', from, chat_instance: 'private', data: asked.reply_markup.inline_keyboard[0][0].callback_data,
+      message: { message_id: 52, date: 0, chat, text: asked.text, from: botInfo }
+    }
   });
   assert.equal(repo.getInvoice(invoiceId)?.invoice.iiko_document_id, '0009');
   assert.equal(repo.getInvoice(invoiceId)?.invoice.status, 'synced');

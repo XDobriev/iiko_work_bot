@@ -293,3 +293,73 @@ test('an invoice opened again still shows what was found', async t => {
     entities: [{ type: 'bot_command', offset: 0, length: `/invoice_${id}`.length }] } });
   assert.ok(button(last('sendMessage'), 'link_draft'));
 });
+
+// --- A number typed by hand ------------------------------------------------------
+
+const PROMPT = (id: number) => `Ответьте на это сообщение номером черновика из iikoWeb для накладной #${id}.`;
+/** The prompt may be older than the running bot: only its text is known. */
+const typeNumber = (bot: ReturnType<typeof setup>['bot'], id: number, text: string, chatOfReply: object = chat) => bot.handleUpdate({
+  update_id: 700 + Math.floor(Math.random() * 1e6),
+  message: { message_id: 700, date: 0, from, chat: chatOfReply, text,
+    reply_to_message: { message_id: 99, date: 0, from: botInfo, chat: chatOfReply, text: PROMPT(id) } }
+} as any);
+
+test('a typed number is linked at once when iiko has the same document', async t => {
+  const { repo, lose, invoice, bot } = setup(t);
+  const id = await lose('whole');
+  await typeNumber(bot, id, '№ 0961');
+  assert.equal(invoice(id).status, 'synced');
+  assert.equal(invoice(id).iiko_document_id, '0961');
+  assert.equal(repo.getIikoDocuments(id)[0].documentId, 'lost-1');
+});
+
+test('a typed number of another document shows the differences and waits for a decision', async t => {
+  const { iiko, lose, invoice, bot, tap, last } = setup(t);
+  const id = await lose('whole');
+  iiko.documents.get('lost-1')!.lines[0].qty = 3;
+  await typeNumber(bot, id, '0961');
+  assert.equal(invoice(id).status, 'needs_review');
+  const question = last('sendMessage');
+  assert.match(question.text, /0961[\s\S]*отличается[\s\S]*«Лук»: в iiko 3/);
+  await tap(button(question, 'typed_draft')!);
+  assert.equal(invoice(id).status, 'synced');
+  assert.equal(invoice(id).iiko_document_id, '0961');
+});
+
+test('a mistyped number does not close the invoice', async t => {
+  const { iiko, lose, invoice, bot, last } = setup(t);
+  const id = await lose('whole');
+  await typeNumber(bot, id, '99999999');
+  assert.equal(invoice(id).status, 'needs_review');
+  assert.match(last('sendMessage').text, /99999999[\s\S]*не нашёл/);
+  assert.ok(button(last('sendMessage'), 'typed_draft'));
+
+  iiko.getDocument = async () => { throw new Error('ECONNRESET'); };
+  await typeNumber(bot, id, '0961');
+  assert.equal(invoice(id).status, 'needs_review');
+  assert.match(last('sendMessage').text, /[Нн]е удалось сверить/);
+});
+
+test('a number that belongs to another invoice cannot be typed in', async t => {
+  const { lose, invoice, bot, last } = setup(t);
+  const first = await lose('whole');
+  await typeNumber(bot, first, '0961');
+  const second = await lose('nothing', { date: '22.12.2026' });
+  await typeNumber(bot, second, '0961');
+  assert.equal(invoice(second).status, 'needs_review');
+  assert.match(last('sendMessage').text, /уже записан за другой накладной/);
+  assert.equal(button(last('sendMessage'), 'typed_draft'), undefined);
+});
+
+test('a number is not accepted for a finished check, from another chat or as a sentence', async t => {
+  const { workflow, lose, invoice, bot, last } = setup(t);
+  const id = await lose('whole');
+  await typeNumber(bot, id, '0961', { id: -900, type: 'group', title: 'Другой чат' });
+  assert.equal(invoice(id).status, 'needs_review');
+  await typeNumber(bot, id, 'не нашёл там ничего похожего на эту накладную, посмотрите сами пожалуйста');
+  assert.match(last('sendMessage').text, /только номер/);
+  workflow.allowIikoRetry(id, invoice(id).iiko_attempt_token!);
+  await typeNumber(bot, id, '0961');
+  assert.equal(invoice(id).status, 'pending');
+  assert.match(last('sendMessage').text, /проверка устарела/i);
+});

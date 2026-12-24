@@ -1,6 +1,6 @@
 import { GrammyError } from 'grammy';
 import { InvoiceWorkflow, ProcessInvoiceResult } from '../workflow/invoice-workflow.js';
-import { RecognizerProgress } from '../gemini/recognizer.js';
+import { detectAudioMimeType, type RecognizerProgress } from '../gemini/recognizer.js';
 import { escapeHtml } from './formatter.js';
 
 export type InvoiceQueueTaskType = 'photo' | 'voice';
@@ -196,7 +196,7 @@ export class InvoiceQueue {
 
   private async processSingleTask(task: InvoiceQueueTask): Promise<void> {
     const isPhoto = task.type === 'photo';
-    const actionText = isPhoto ? 'Разбираю рукописный текст нейросетью' : 'Слушаю голосовую накладную через нейросеть';
+    const actionText = isPhoto ? 'Разбираю накладную нейросетью' : 'Слушаю голосовую накладную через нейросеть';
 
     if (task.statusMessagePromise && !task.statusMessageId) {
       task.statusMessageId = await task.statusMessagePromise;
@@ -249,7 +249,7 @@ export class InvoiceQueue {
       } else {
         result = await this.workflow.processVoiceInvoice({
           audioBuffer: buffer,
-          mimeType: task.audioMimeType,
+          mimeType: task.audioMimeType ?? detectAudioMimeType(buffer),
           userId: task.userId,
           chatId: task.chatId,
           messageId: task.messageId,
