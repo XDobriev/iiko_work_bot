@@ -1916,6 +1916,31 @@ test('Playwright: a slow switch to another invoice says that it is opening', asy
   assert.equal(await page.locator('#editor-view.opening').count(), 0);
 });
 
+test('Playwright: changing the iiko product starts a new search with the first letter', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук репчатый', unit: 'кг' }, { id: 'salt', name: 'Соль', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const id = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук репчатый', iiko_product_id: 'onion', qty: 1, price: 100, sum: 100, unit: 'кг' }] }).invoiceId;
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${id}`);
+  const change = page.locator('.btn-toggle-mapping:not([disabled])');
+  await change.click();
+  assert.equal(await page.locator('.autocomplete-list:visible').count(), 0, 'the list does not cover the checkbox');
+  assert.equal(await page.evaluate('isDirty'), false, 'looking changes nothing');
+  await page.keyboard.type('сол');
+  assert.equal(await page.locator('.mapping-input').inputValue(), 'сол');
+  await page.locator('.autocomplete-item').click();
+  assert.match(await page.locator('.iiko-match-badge').innerText(), /Соль/);
+  await change.click(); // the picker is still open: this closes it
+  assert.equal(await page.locator('.mapping-editor.open').count(), 0);
+  assert.equal(await page.locator('.autocomplete-list:visible').count(), 0);
+});
+
 test('Playwright: deleting a mapping without an answer shows what the server really has', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

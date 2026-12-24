@@ -1928,6 +1928,18 @@
         }).join('') + moreHint;
       }
       list.hidden = false;
+      revealUnderField(list, input);
+    }
+
+    // Lifts a list from under the save bar, but never so far that its field leaves the screen or goes under the photo
+    function revealUnderField(list, input) {
+      const bar = document.getElementById('fallback-bottom-bar');
+      const photo = document.getElementById('photo-review');
+      const bottom = bar.offsetHeight ? bar.getBoundingClientRect().top : window.innerHeight;
+      const top = window.innerWidth < 850 && photo.offsetHeight ? Math.max(0, photo.getBoundingClientRect().bottom) : 0;
+      const hidden = list.getBoundingClientRect().bottom + 8 - bottom;
+      const room = input.getBoundingClientRect().top - 8 - top;
+      if (hidden > 0 && room > 0) window.scrollBy(0, Math.min(hidden, room));
     }
 
     function normalizeName(str) {
@@ -2868,9 +2880,13 @@
     function toggleMappingEditor(index) {
       haptic('light');
       const box = document.getElementById(`mapping-editor-${index}`);
-      if (box) {
-        box.classList.toggle('open');
-      }
+      if (!box?.classList.toggle('open')) return closeAllAutocompletes();
+      // Ready to search at once: the first letter replaces the old product
+      const input = box.querySelector('.mapping-input');
+      input.focus(); // opens the list
+      input.select();
+      // With a product chosen the list holds only that product and covers the checkbox under the field
+      if (input.value) closeAllAutocompletes();
     }
 
     // Render items list
@@ -3851,7 +3867,7 @@
         return;
       }
 
-      if (!e.target.closest('.combobox-wrap')) {
+      if (!e.target.closest('.combobox-wrap, .btn-toggle-mapping')) {
         closeAllAutocompletes();
       }
     });
