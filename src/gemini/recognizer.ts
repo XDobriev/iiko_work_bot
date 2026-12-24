@@ -147,7 +147,26 @@ export function detectImageMimeType(buffer: Buffer): string {
   if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
     return 'image/webp';
   }
+  const brand = isoBrand(buffer);
+  if (brand) return /^(?:mif1|msf1)$/.test(brand) ? 'image/heif' : 'image/heic';
   return 'image/jpeg';
+}
+
+/** HEIC photos and M4A recordings share one container and differ in the brand. */
+function isoBrand(buffer: Buffer): string | undefined {
+  return buffer.length >= 12 && buffer.toString('latin1', 4, 8) === 'ftyp' ? buffer.toString('latin1', 8, 12) : undefined;
+}
+
+/** Telegram voice messages are OGG; files from phones and recorders come in other formats. */
+export function detectAudioMimeType(buffer: Buffer): string {
+  if (isoBrand(buffer)) return 'audio/mp4';
+  const head = buffer.toString('latin1', 0, 12);
+  if (head.startsWith('ID3')) return 'audio/mp3';
+  if (head.startsWith('fLaC')) return 'audio/flac';
+  if (head.startsWith('RIFF') && head.endsWith('WAVE')) return 'audio/wav';
+  // The layer bits after the MPEG sync word are zero only for AAC.
+  if (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0) return (buffer[1] & 0x06) === 0 ? 'audio/aac' : 'audio/mp3';
+  return 'audio/ogg';
 }
 
 /**

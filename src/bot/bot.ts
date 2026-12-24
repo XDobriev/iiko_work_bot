@@ -8,6 +8,7 @@ import { isCurrentVersion } from '../workflow/invoice-version.js';
 import type { TelegramInvoiceInput, TelegramInvoiceQueueEntry } from '../db/telegram-inputs.store.js';
 import { DailyBackup } from '../db/backup.js';
 import { InvoiceWorkflow, InvoiceReports } from '../workflow/invoice-workflow.js';
+import { detectAudioMimeType } from '../gemini/recognizer.js';
 import { invoiceDateInMoscow } from '../workflow/invoice-date.js';
 import { clampTelegramHtml, formatDailyStats, formatQualityReport, escapeHtml } from './formatter.js';
 import type { InvoiceRecord, ModelUsageStat, WarehouseType } from '../types/index.js';
@@ -24,6 +25,7 @@ import {
   createWarehouseKeyboard,
   downloadTelegramFile,
   editAppliedText,
+  chatEditBlock,
   editPromptText,
   privateWebAppUrl,
   updateTelegramInvoiceCard,
@@ -123,7 +125,18 @@ function resolveEditTarget(workflow: InvoiceWorkflow, ctx: Context): number | nu
   });
 }
 
+/** Answers an edit the invoice no longer accepts. The model is not asked for nothing. */
+async function refuseChatEdit(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number): Promise<boolean> {
+  const block = chatEditBlock(workflow, invoiceId, ctx.chat?.id);
+  if (!block) return false;
+  await ctx.reply(`⚠️ ${block.text}`, { reply_markup: block.keyboard });
+  return true;
+}
+
 const WORK_PAGE_SIZE = 8;
+
+/** Telegram gives a bot files up to 20 MB, and the model takes 20 MB with the encoding overhead. */
+const MAX_AUDIO_BYTES = 14 * 1024 * 1024;
 
 /** Pauses before automatic attempts to process a file again after a temporary failure. */
 const INTAKE_RETRY_MINUTES = [1, 5, 15];
@@ -150,7 +163,7 @@ async function showInvoiceWork(ctx: Context, workflow: InvoiceWorkflow, canRetry
   if (invoices.length > 0) lines.push('Откройте карточку, чтобы продолжить.');
   else if (index > 0) lines.push('На этой странице больше нет накладных.');
   else if (queuedCount > 0) lines.push('Карточки появятся после распознавания.');
-  else lines.push('В этом чате нет незавершённых накладных. Отправьте фото или голосовое сообщение.');
+  else lines.push('В этом чате нет незавершённых накладных. Отправьте фото, PDF или голосовое сообщение.');
   const options = { parse_mode: 'HTML' as const, reply_markup: keyboard };
   const text = lines.join('\n\n');
   if (page === undefined) {
@@ -453,14 +466,56 @@ async function handleLinkDraft(
   if (search) await showDraftSearch(bot, workflow, { invoiceId, search, notify: false });
 }
 
-async function requestIikoDocumentNumber(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, token: string) {
+/** The question is known by its text, so an answer works after a restart of the bot too. */
+const NUMBER_REQUEST = /^Ответьте на это сообщение номером черновика .* для накладной #(\d+)/;
+
+async function handleTypedDraft(
+  ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, token: string | undefined, number: string, anyway = false
+): Promise<void> {
+  const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
+  const here = invoice && (!invoice.telegram_chat_id || invoice.telegram_chat_id === ctx.chat?.id);
+  const result = here && token && number ? await workflow.linkTypedDraft(invoiceId, token, number, anyway) : undefined;
+  if (!result || (!result.linked && !result.check)) {
+    await ctx.reply(OUTDATED_CHECK);
+    return;
+  }
+  if (result.linked) {
+    if (invoice?.card_message_id && ctx.chat) {
+      await ctx.api.editMessageReplyMarkup(ctx.chat.id, invoice.card_message_id, { reply_markup: new InlineKeyboard() }).catch(() => {});
+    }
+    await openSavedInvoice(ctx, workflow, String(invoiceId));
+    return;
+  }
+
+  const check = result.check!;
+  const shown = `№<code>${escapeHtml(number)}</code>`;
+  if (check.status === 'taken') {
+    await ctx.reply(`⚠️ Документ ${shown} уже записан за другой накладной. Проверьте номер в iikoWeb и ответьте ещё раз.`, { parse_mode: 'HTML' });
+    return;
+  }
+  const reason = check.status === 'different'
+    ? `Документ ${shown} отличается от накладной #${invoiceId}:\n`
+      + check.differences.slice(0, 6).map(line => `• ${escapeHtml(line)}`).join('\n')
+      + (check.differences.length > 6 ? `\n• и ещё ${check.differences.length - 6}` : '')
+    : check.status === 'absent'
+      ? `Среди документов, созданных ботом, ${shown} не нашёл. Проверьте номер в iikoWeb и ответьте ещё раз.`
+      : `Не удалось сверить ${shown} с iiko: ${check.status === 'unavailable' ? escapeHtml(check.reason) : ''}`;
+  const data = `typed_draft:${invoiceId}:${token}:${number}`;
+  const canSave = !number.includes(':') && Buffer.byteLength(data) <= 64;
+  await ctx.reply(`⚠️ ${reason}\n\nНомер пока не записан.${canSave ? ' Если он верный, запишите его кнопкой: накладная станет отправленной.' : ''}`, {
+    parse_mode: 'HTML',
+    reply_markup: canSave ? new InlineKeyboard().text(`Записать №${number}`, data) : undefined
+  });
+}
+
+async function requestIikoDocumentNumber(ctx: Context, workflow: InvoiceWorkflow, invoiceId: number, token: string): Promise<void> {
   const invoice = workflow.getInvoiceCard(invoiceId)?.domain.invoice;
   if (invoice?.status !== 'needs_review' || token !== invoice.iiko_attempt_token || workflow.isSyncInProgress(invoiceId)) {
     await ctx.answerCallbackQuery({ text: 'Эта проверка устарела. Откройте актуальную карточку.' });
     return;
   }
   await ctx.answerCallbackQuery();
-  return ctx.reply(`Ответьте на это сообщение номером черновика из iikoWeb для накладной #${invoiceId}.`, {
+  await ctx.reply(`Ответьте на это сообщение номером черновика из iikoWeb для накладной #${invoiceId}.`, {
     reply_markup: { force_reply: true, input_field_placeholder: invoice.iiko_document_id || 'Номер черновика' }
   });
 }
@@ -514,8 +569,9 @@ async function handleEditStart(
     return;
   }
 
-  if (['rejected', 'synced', 'needs_review'].includes(card.domain.invoice.status)) {
-    await ctx.answerCallbackQuery({ text: 'Редактирование этой накладной недоступно.' });
+  const block = chatEditBlock(workflow, invoiceId, ctx.chat?.id);
+  if (block) {
+    await ctx.answerCallbackQuery({ text: block.text, show_alert: true });
     return;
   }
 
@@ -837,7 +893,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
           if (type === 'photo') {
             await invoiceQueue.enqueuePhoto({ ...source, photoBuffer: media, photoFileId: fileId, caption: input.caption ?? undefined });
           } else {
-            await invoiceQueue.enqueueVoice({ ...source, audioBuffer: media, audioMimeType: 'audio/ogg' });
+            await invoiceQueue.enqueueVoice({ ...source, audioBuffer: media });
           }
         } catch (err) {
           if (err instanceof InvoiceProcessingError && err.statusMessageId) statusMessages.set(input.id, err.statusMessageId);
@@ -1266,7 +1322,10 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
   // A photo forwarded or sent "as a file" arrives as a document, not as a photo
   bot.on('message:document', ctx => receiveOnce(ctx, async () => {
     const document = ctx.message.document;
-    const isImage = document.mime_type?.startsWith('image/') || /\.(jpe?g|png|webp|heic)$/i.test(document.file_name ?? '');
+    const isImage = document.mime_type?.startsWith('image/') || /\.(jpe?g|png|webp|hei[cf])$/i.test(document.file_name ?? '');
+    if (document.mime_type?.startsWith('audio/') || /\.(m4a|mp3|ogg|oga|opus|wav|aac|flac)$/i.test(document.file_name ?? '')) {
+      return acceptAudio(ctx, document);
+    }
     const isPdfFile = document.mime_type === 'application/pdf' || /\.pdf$/i.test(document.file_name ?? '');
     if (isPdfFile && (document.file_size ?? 0) > MAX_PDF_BYTES) {
       await ctx.reply(`Этот PDF больше ${MAX_PDF_BYTES / 1024 / 1024} МБ, бот его не прочитает. Пришлите файл с одной накладной или её фото.`);
@@ -1286,11 +1345,20 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     });
   }));
 
-  // Voice handler
-  bot.on('message:voice', ctx => receiveOnce(ctx, async () => {
+  // Voice messages and audio files: an edit of the chosen invoice or a new dictated one
+  bot.on('message:voice', ctx => receiveOnce(ctx, () => acceptAudio(ctx, ctx.message.voice)));
+  bot.on('message:audio', ctx => receiveOnce(ctx, () => acceptAudio(ctx, ctx.message.audio)));
+
+  async function acceptAudio(ctx: Context, file: { file_id: string; file_size?: number }): Promise<void> {
+    if (!ctx.chat || !ctx.message) return;
+    if ((file.file_size ?? 0) > MAX_AUDIO_BYTES) {
+      await ctx.reply(`Эта запись больше ${MAX_AUDIO_BYTES / 1024 / 1024} МБ, бот её не прослушает. Пришлите запись покороче или голосовое сообщение.`);
+      return;
+    }
     const editInvoiceId = resolveEditTarget(workflow, ctx);
 
     if (editInvoiceId) {
+      if (await refuseChatEdit(ctx, workflow, editInvoiceId)) return;
       await safeReact(ctx, '👂');
       await safeAction(ctx, 'record_voice');
 
@@ -1299,8 +1367,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       });
 
       try {
-        const audioBuf = await downloadTelegramFile(ctx.api, ctx.message.voice.file_id, 'аудио');
-        const res = await workflow.applyVoiceEdit(editInvoiceId, audioBuf, 'audio/ogg');
+        const audioBuf = await downloadTelegramFile(ctx.api, file.file_id, 'аудио');
+        const res = await workflow.applyVoiceEdit(editInvoiceId, audioBuf, detectAudioMimeType(audioBuf));
 
         await ctx.api.deleteMessage(ctx.chat.id, statusMsg.message_id).catch(() => {});
 
@@ -1349,12 +1417,11 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       chatId: ctx.chat.id,
       userId: ctx.from?.id,
       messageId: ctx.message.message_id,
-      fileId: ctx.message.voice.file_id
+      fileId: file.file_id
     });
-  }));
+  }
 
   const inFlightCallbacks = new Set<string>();
-  const reviewReplies = new Map<number, { invoiceId: number; token: string; chatId: number; promptId: number }>();
   const catalogChoices = new Map<number, {
     token: string; chatId: number; messageId: number; invoiceId: number; version: string;
     index: number; expiresAt: number;
@@ -1447,13 +1514,12 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
           return await handleFindDraft(ctx, bot, workflow, invoiceId, extra);
         case 'link_draft':
           return await handleLinkDraft(ctx, bot, workflow, invoiceId, extra, version);
-        case 'review_found': {
-          const prompt = await requestIikoDocumentNumber(ctx, workflow, invoiceId, extra || '');
-          if (prompt && ctx.chat) {
-            reviewReplies.set(ctx.from.id, { invoiceId, token: extra, chatId: ctx.chat.id, promptId: prompt.message_id });
-          }
-          return;
-        }
+        case 'typed_draft':
+          await ctx.answerCallbackQuery({ text: 'Записываю номер...' });
+          await ctx.editMessageReplyMarkup({ reply_markup: new InlineKeyboard() }).catch(() => {});
+          return await handleTypedDraft(ctx, workflow, invoiceId, extra, version, true);
+        case 'review_found':
+          return await requestIikoDocumentNumber(ctx, workflow, invoiceId, extra || '');
         case 'cancel_send':
           return await handleCancelSend(ctx, bot, workflow, invoiceId);
         case 'reject':
@@ -1487,20 +1553,18 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
 
   // Text message handler for active edit sessions or direct replies
   bot.on('message:text', async (ctx, next) => {
-    const pendingReview = reviewReplies.get(ctx.from.id);
-    if (pendingReview?.chatId === ctx.chat.id && ctx.message.reply_to_message?.message_id === pendingReview.promptId) {
+    const question = ctx.message.reply_to_message;
+    const requested = question?.from?.id === ctx.me.id ? question.text?.match(NUMBER_REQUEST) : undefined;
+    if (requested) {
+      const invoiceId = Number(requested[1]);
       const number = ctx.message.text.trim().replace(/^№\s*/, '');
-      if (!number || number.length > 64 || /[\x00-\x1f]/.test(number)
-        || !workflow.confirmIikoDraftFound(pendingReview.invoiceId, pendingReview.token, number)) {
-        await ctx.reply('Не удалось записать номер. Сверьте его с iikoWeb и проверьте статус в актуальной карточке.');
+      if (!number || number.length > 32 || /\s/.test(number)) {
+        await ctx.reply('Нужен только номер документа из iikoWeb, например 0123. Ответьте им на то же сообщение.');
         return;
       }
-      reviewReplies.delete(ctx.from.id);
-      const previousCard = workflow.getInvoiceCard(pendingReview.invoiceId)?.domain.invoice.card_message_id;
-      if (previousCard) {
-        await ctx.api.editMessageReplyMarkup(ctx.chat.id, previousCard, { reply_markup: new InlineKeyboard() }).catch(() => {});
-      }
-      await openSavedInvoice(ctx, workflow, String(pendingReview.invoiceId));
+      await safeAction(ctx, 'typing');
+      await handleTypedDraft(ctx, workflow, invoiceId,
+        workflow.getInvoiceCard(invoiceId)?.domain.invoice.iiko_attempt_token ?? undefined, number);
       return;
     }
 
@@ -1536,6 +1600,8 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       }
       return next();
     }
+
+    if (await refuseChatEdit(ctx, workflow, invoiceId)) return;
 
     if (catalogEdit) {
       if (catalogEdit.kind === 'invalid') {
@@ -1634,6 +1700,19 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     );
   });
 
+  // Telegram sends a corrected message again. Applying it would repeat the edit, so the bot only explains.
+  bot.on('edited_message:text', async ctx => {
+    const reply = ctx.editedMessage.reply_to_message;
+    const invoiceId = workflow.resolveEditTarget({
+      userId: ctx.from?.id || 0, chatId: ctx.chat.id,
+      replyTo: reply ? { messageId: reply.message_id, text: reply.from?.id === ctx.me.id ? reply.text || reply.caption : undefined } : undefined
+    });
+    if (!invoiceId || ctx.editedMessage.text.startsWith('/')) return;
+    await ctx.reply(`Исправленное сообщение бот заново не читает. Отправьте правку накладной #${invoiceId} новым сообщением.`, {
+      reply_parameters: { message_id: ctx.editedMessage.message_id, allow_sending_without_reply: true }
+    });
+  });
+
   // Whatever no handler took: say so in a private chat, stay quiet in groups
   bot.on('message', async ctx => {
     if (ctx.chat.type !== 'private') return;
@@ -1646,8 +1725,21 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     await ctx.reply(answer);
   });
 
-  bot.catch((err) => {
+  bot.catch(async err => {
     console.error('Неперехваченная ошибка в боте:', err);
+    const { ctx } = err;
+    const text = 'Не получилось выполнить действие. Попробуйте ещё раз. Если не поможет, откройте накладную заново из /work.';
+    try {
+      if (ctx.callbackQuery) {
+        // A press answered before the failure or too long ago cannot show the alert.
+        const shown = await ctx.answerCallbackQuery({ text, show_alert: true }).catch(() => false);
+        if (!shown) await ctx.reply(text);
+      } else if (ctx.message && (ctx.chat?.type === 'private' || ctx.message.text?.startsWith('/'))) {
+        await ctx.reply(text);
+      }
+    } catch (failure) {
+      console.error('Не удалось сообщить об ошибке:', failure instanceof Error ? failure.message : failure);
+    }
   });
 
   return Object.assign(bot, { resumePendingInvoices });

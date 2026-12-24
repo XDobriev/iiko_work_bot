@@ -129,6 +129,40 @@ export function createRejectedKeyboard(
   return kb.inline_keyboard.flat().length ? kb : undefined;
 }
 
+/** Why the invoice cannot be edited in the chat and what to do instead; undefined while it can be. */
+export function chatEditBlock(
+  workflow: InvoiceWorkflow, invoiceId: number, chatId?: number
+): { text: string; keyboard?: InlineKeyboard } | undefined {
+  const card = workflow.getInvoiceCard(invoiceId);
+  if (!card) return undefined;
+  const { invoice } = card.domain;
+  const name = `Накладная #${invoiceId}`;
+  if (invoice.status === 'synced') {
+    return {
+      text: `${name} уже в iiko, правки из чата на неё не действуют. Пока черновик не проведён, его можно изменить в Mini App: откройте накладную и сверьте её с iiko.`,
+      keyboard: createInvoiceEditorKeyboard(invoiceId, chatId, false)
+    };
+  }
+  if (invoice.status === 'rejected') {
+    return invoice.merged_into
+      ? { text: `${name} объединена с накладной #${invoice.merged_into}. Исправляйте позиции там.` }
+      : { text: `${name} отклонена. Чтобы исправить её, верните накладную в работу.`, keyboard: createRejectedKeyboard(invoice) };
+  }
+  if (invoice.status === 'needs_review') {
+    return {
+      text: `${name} ждёт проверки в iikoWeb. Выберите результат проверки на карточке, после этого её можно будет исправить.`,
+      keyboard: new InlineKeyboard().text('Открыть карточку', `work_invoice:${invoiceId}`)
+    };
+  }
+  if (invoice.iiko_kitchen_document) {
+    return {
+      text: `${name}: черновик кухни уже в iiko, остался хозсклад. Его позиции меняются в Mini App, а не в чате.`,
+      keyboard: createIikoResumeKeyboard(invoiceId, card.version, false, chatId)
+    };
+  }
+  return undefined;
+}
+
 /** Status line of a closed invoice: a sheet merged into another one was not rejected. */
 export function closedStatusText(invoice: { merged_into?: number | null }): string {
   return invoice.merged_into

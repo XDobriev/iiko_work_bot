@@ -22,7 +22,7 @@ import { InvoiceMutationEngine } from './mutation-engine.js';
 import { SendQueue } from './send-queue.js';
 import { isPdf, PdfError, renderPdf } from './pdf-preview.js';
 import { DraftSearchRunner } from './draft-search.js';
-import { LostDrafts } from '../iiko/lost-draft.js';
+import { LostDrafts, type TypedDraftCheck } from '../iiko/lost-draft.js';
 import { SentCheckResult, SentInvoices, SentUpdateResult } from '../iiko/sent-invoices.js';
 import type { EditInvoiceResult, DeleteItemResult, ToggleWarehouseResult } from './mutation-engine.js';
 import { applyCaptionOverrides, parseCaptionOverrides } from './edit-commands.js';
@@ -149,6 +149,7 @@ export class InvoiceWorkflow {
   readonly sendQueue: SendQueue;
   readonly draftSearch: DraftSearchRunner;
   private sentInvoices: SentInvoices;
+  private lostDrafts: LostDrafts;
   private mutationEngine: InvoiceMutationEngine;
   private presenter: InvoicePresentationAdapter;
   private photosDir: string;
@@ -162,8 +163,8 @@ export class InvoiceWorkflow {
     const iiko = deps.iiko || defaultIikoTransport();
     this.iikoSync = new IikoInvoiceSync(iiko, this.repo);
     this.sentInvoices = new SentInvoices(this.repo, iiko, this.iikoSync);
-    const lostDrafts = new LostDrafts(this.repo, iiko, this.iikoSync);
-    this.draftSearch = new DraftSearchRunner(id => lostDrafts.find(id), () => this.repo.getUnconfirmedSends());
+    this.lostDrafts = new LostDrafts(this.repo, iiko, this.iikoSync);
+    this.draftSearch = new DraftSearchRunner(id => this.lostDrafts.find(id), () => this.repo.getUnconfirmedSends());
     this.sendQueue = new SendQueue(
       this.repo,
       (id, version) => this.send(id, version),
@@ -1259,6 +1260,25 @@ export class InvoiceWorkflow {
     if (!this.confirmIikoDraftFound(invoiceId, token, number)) return false;
     this.repo.saveIikoDocument(invoiceId, { warehouse: search.warehouse, number, documentId: search.outcome.document.id });
     return true;
+  }
+
+  /**
+   * Records a number the user typed in. Without `anyway` only a document that matches the invoice is taken;
+   * otherwise the answer says what is wrong, so the user can decide.
+   */
+  async linkTypedDraft(
+    invoiceId: number, token: string, number: string, anyway = false
+  ): Promise<{ linked: true } | { linked: false; check?: TypedDraftCheck }> {
+    const waits = () => {
+      const invoice = this.repo.getInvoice(invoiceId)?.invoice;
+      return invoice?.status === 'needs_review' && invoice.iiko_attempt_token === token && !this.isSyncInProgress(invoiceId);
+    };
+    if (!waits()) return { linked: false };
+    const check = await this.lostDrafts.checkNumber(invoiceId, number);
+    if (check.status === 'taken' || (check.status !== 'match' && !anyway)) return { linked: false, ...(waits() ? { check } : {}) };
+    if (!this.confirmIikoDraftFound(invoiceId, token, number)) return { linked: false };
+    if ('documentId' in check) this.repo.saveIikoDocument(invoiceId, { warehouse: check.warehouse, number, documentId: check.documentId });
+    return { linked: true };
   }
 
   rejectInvoice(invoiceId: number): { success: boolean; error?: string } {
