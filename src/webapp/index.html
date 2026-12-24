@@ -765,6 +765,8 @@
 
     .summary-row {
       display: flex;
+      flex-wrap: wrap; /* a long total goes under its label as a whole */
+      column-gap: 10px;
       justify-content: space-between;
       align-items: center;
       margin-bottom: 4px;
@@ -782,7 +784,11 @@
       color: var(--btn-color);
       font-family: var(--mono-font);
       font-variant-numeric: tabular-nums;
+      margin-left: auto;
     }
+
+    /* A sum is never torn between lines, neither its thousands nor the ruble sign */
+    .summary-total-val, .summary-card b { white-space: nowrap; }
 
     .written-warning {
       background: rgba(251, 191, 36, 0.12);
