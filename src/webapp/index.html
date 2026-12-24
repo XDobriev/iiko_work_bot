@@ -1560,7 +1560,7 @@
         <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
         <button type="button" class="cabinet-tab" aria-pressed="false" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
       </div>
-      <input type="search" id="cabinet-search" aria-label="Поиск в кабинете" placeholder="Поиск: поставщик, № или дата" autocomplete="off" oninput="onCabinetSearch(this.value)">
+      <input type="search" id="cabinet-search" enterkeyhint="search" aria-label="Поиск в кабинете" placeholder="Поиск: поставщик, № или дата" autocomplete="off" oninput="onCabinetSearch(this.value)">
       <div class="cabinet-actions-bar" id="cabinet-sent-actions" hidden>
         <button type="button" class="btn-back-cabinet" id="btn-check-sent-batch" onclick="checkSentStatusesInCabinet()">🔍 Сверить статусы с iiko</button>
       </div>
@@ -1639,7 +1639,7 @@
         <div class="form-group" style="flex: 1.4;">
           <label class="form-label" for="supplier-input">Поставщик</label>
           <div class="combobox-wrap">
-            <input type="text" id="supplier-input" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" onfocus="openSupplierAutocomplete()" oninput="markDirty(); renderSupplierStatus(); openSupplierAutocomplete()" onchange="onSupplierChosen()">
+            <input type="text" id="supplier-input" enterkeyhint="done" placeholder="Название поставщика" autocomplete="off" aria-describedby="supplier-status" onfocus="openSupplierAutocomplete()" oninput="markDirty(); renderSupplierStatus(); openSupplierAutocomplete()" onchange="onSupplierChosen()">
             <div class="autocomplete-list" id="supplier-autocomplete" role="listbox" hidden></div>
           </div>
           <datalist id="suppliers-list"></datalist>
@@ -1649,11 +1649,11 @@
       <div class="input-row">
         <div class="form-group" style="flex: 1.4;">
           <label class="form-label" for="supplier-number-input">№ накладной поставщика</label>
-          <input type="text" id="supplier-number-input" placeholder="Без номера" autocomplete="off" oninput="markDirty()">
+          <input type="text" id="supplier-number-input" enterkeyhint="done" placeholder="Без номера" autocomplete="off" oninput="markDirty()">
         </div>
         <div class="form-group" style="flex: 1;">
           <label class="form-label" for="date-input">Дата</label>
-          <input type="text" id="date-input" placeholder="дд.мм.гггг" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
+          <input type="text" id="date-input" enterkeyhint="done" placeholder="дд.мм.гггг" autocomplete="off" aria-describedby="date-status" oninput="markDirty()" onblur="normalizeDateField()">
         </div>
       </div>
       <p class="reference-status" id="date-status" role="status" hidden></p>
@@ -1671,7 +1671,7 @@
       </div>
       <div class="form-group" style="margin-bottom: 0;">
         <label class="form-label" for="notes-input">Комментарий для iiko</label>
-        <input type="text" id="notes-input" placeholder="Например: оплата наличными" autocomplete="off" oninput="onNotesInput(this.value)">
+        <input type="text" id="notes-input" enterkeyhint="done" placeholder="Например: оплата наличными" autocomplete="off" oninput="onNotesInput(this.value)">
         <p class="notes-preview" id="notes-preview" hidden></p>
       </div>
     </div>
@@ -1705,7 +1705,7 @@
       <div id="unmatched-warning-container"></div>
       <div class="photo-total">
         <label class="form-label" for="written-total-input">Итог на документе, ₽</label>
-        <input type="number" id="written-total-input" inputmode="decimal" step="any" oninput="updateWrittenTotal(this.valueAsNumber)" disabled>
+        <input type="number" id="written-total-input" enterkeyhint="done" inputmode="decimal" step="any" oninput="updateWrittenTotal(this.valueAsNumber)" disabled>
       </div>
       <div id="written-check-container"></div>
       <div class="readiness-box" id="readiness-checklist" hidden></div>
@@ -2261,7 +2261,7 @@
         <div id="chips-container-${index}">${chipsHtml}</div>
         <div id="mapping-editor-${index}" class="mapping-editor ${wasOpen ? 'open' : ''}">
           <div class="combobox-wrap">
-            <input type="text" class="mapping-input" aria-label="Товар в iiko" autocomplete="off"
+            <input type="text" class="mapping-input" enterkeyhint="done" aria-label="Товар в iiko" autocomplete="off"
               placeholder="Товар, заготовка или услуга"
               value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}"
               onfocus="openMappingAutocomplete(${index})" onclick="openMappingAutocomplete(${index})"
@@ -2569,7 +2569,7 @@
         const suggested = hint?.productId === product.id && hint.supplier === invoiceData.supplier && hint.targetUnit === unit
           && hint.sourceQty === item.qty && hint.sourceUnit === item.unit ? Number((item.qty * hint.unitsPerPackage).toPrecision(15)) : '';
         html += `<small>В накладной ${item.qty} ${escapeHtml(item.unit)}. ${canPack && containers.length ? 'Выберите тару или укажите' : 'Укажите'} итог в ${base}.</small>
-          <input type="number" step="any" min="0" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
+          <input type="number" enterkeyhint="done" step="any" min="0" value="${suggested}" placeholder="Всего, ${base}" aria-label="Всего в ${base}">
           <button type="button" onclick="applyCatalogTotal(${index})">Пересчитать в ${base}</button>`;
       }
       panel.innerHTML = html;
@@ -2992,7 +2992,7 @@
           <div class="item-card-body">
             <div class="stepper-container">
               <button type="button" class="stepper-btn" aria-label="Уменьшить количество" onclick="stepQty(${index}, -1)">−</button>
-              <input type="number" inputmode="decimal" step="any" min="0" class="stepper-input" aria-label="Количество" value="${qtyVal}"
+              <input type="number" inputmode="decimal" step="any" min="0" enterkeyhint="done" class="stepper-input" aria-label="Количество" value="${qtyVal}"
                 oninput="onItemQtyInput(${index}, this.value)">
               <button type="button" class="stepper-btn" aria-label="Увеличить количество" onclick="stepQty(${index}, 1)">+</button>
             </div>
@@ -3001,14 +3001,14 @@
             </select>
             <label class="amount-field">Цена за единицу
               <span class="price-input-wrapper">
-                <input type="number" inputmode="decimal" step="any" min="0" class="price-input" value="${displayPrice(priceVal)}"
+                <input type="number" inputmode="decimal" step="any" min="0" enterkeyhint="done" class="price-input" value="${displayPrice(priceVal)}"
                   placeholder="Цена" oninput="onItemPriceInput(${index}, this.value)">
                 <span class="currency-sign">₽</span>
               </span>
             </label>
             <label class="amount-field">Сумма строки
               <span class="price-input-wrapper">
-                <input type="text" inputmode="decimal" class="sum-input" id="item-sum-${index}" value="${sumVal}"
+                <input type="text" inputmode="decimal" enterkeyhint="done" class="sum-input" id="item-sum-${index}" value="${sumVal}"
                   placeholder="Сумма" oninput="onItemSumInput(${index}, this)">
                 <span class="currency-sign">₽</span>
               </span>
@@ -3920,6 +3920,8 @@
 
     document.addEventListener('keydown', function(e) {
       if (e.key === 'Escape') closeAllAutocompletes();
+      // The phone keyboard covers half the screen: «Готово» puts it away, an open list stays for choosing
+      if (e.key === 'Enter' && !e.isComposing && e.target.matches?.('input:not([type="checkbox"])')) e.target.blur();
     });
 
     // Switch invoice from header dropdown

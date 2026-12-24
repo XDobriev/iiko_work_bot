@@ -1642,6 +1642,48 @@ test('Playwright: photo controls fit one row on the narrowest phone and suit a f
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
+test('Playwright: Enter on the phone keyboard puts it away in every field and keeps the value', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }] }) });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', iiko_product_id: 'onion', qty: 1, price: 100, sum: 100, unit: 'кг' }] });
+  const context = await browser.newContext({ viewport: { width: 390, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  const enter = async (selector: string, value: string, kept = value) => {
+    const field = page.locator(selector);
+    await field.fill(value);
+    await field.press('Enter');
+    assert.equal(await page.evaluate(() => document.activeElement === document.body), true, `${selector} lets the keyboard go`);
+    assert.equal(await field.inputValue(), kept);
+    assert.ok(await field.getAttribute('enterkeyhint'), `${selector} names the key`);
+  };
+  await page.goto(`${webAppOrigin}/?view=cabinet`);
+  await page.locator('.cabinet-card').waitFor();
+  await enter('#cabinet-search', 'ферма');
+  assert.equal(await page.locator('.cabinet-card').count(), 1);
+
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0').waitFor();
+  await enter('#supplier-input', 'Рыбный мир');
+  await enter('#supplier-number-input', '77');
+  await enter('#date-input', '5.12.26', '05.12.2026');
+  await enter('#notes-input', 'наличные');
+  await enter('.stepper-input', '2');
+  await enter('.price-input', '60');
+  await enter('.sum-input', '120');
+  await enter('#written-total-input', '120');
+  await page.locator('.btn-toggle-mapping').click();
+  await enter('.mapping-input', 'лу');
+  await page.locator('#mapping-autocomplete-0 .autocomplete-item').click();
+  await page.evaluate(() => (window as any).saveInvoice());
+  const saved = repo.getInvoiceData(invoiceId)!;
+  assert.deepEqual([saved.supplier, saved.supplier_invoice_number, saved.date, saved.total_written, saved.items[0].qty, saved.items[0].sum],
+    ['Рыбный мир', '77', '05.12.2026', 120, 2, 120]);
+});
+
 test('Playwright: in fullscreen nothing hides behind the buttons of Telegram', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
