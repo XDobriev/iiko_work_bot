@@ -1602,9 +1602,11 @@
         <p class="form-label" id="iiko-state" role="status"></p>
         <ul id="iiko-differences"></ul>
         <p class="form-label" id="iiko-error" role="alert" hidden></p>
+        <p class="ocr-review-note" id="iiko-edit-hint" role="status" hidden>Исправьте накладную и нажмите «Обновить черновик в iiko» внизу. До этого в iiko ничего не изменится.</p>
         <div class="iiko-actions">
           <button type="button" class="btn-secondary" id="iiko-check" onclick="checkSentInvoice()">Проверить в iiko</button>
           <button type="button" class="btn-secondary" id="iiko-edit" onclick="startIikoEdit()" hidden>Изменить накладную</button>
+          <button type="button" class="btn-secondary" id="iiko-edit-stop" onclick="cancelIikoEdit()" hidden>Отменить правку</button>
         </div>
       </div>
 
@@ -3677,6 +3679,7 @@
 
     function renderIikoControls() {
       document.getElementById('iiko-check').hidden = iikoEditing;
+      document.getElementById('iiko-edit-hint').hidden = document.getElementById('iiko-edit-stop').hidden = !iikoEditing;
       document.getElementById('iiko-edit').hidden = iikoEditing || !sentCheck?.canEdit;
       document.getElementById('iiko-apply-panel').hidden = !iikoEditing;
       document.getElementById('iiko-apply').disabled = !sentCheck?.canEdit;
@@ -3905,7 +3908,7 @@
       };
       isReadOnly = !iikoEditing && (Object.hasOwn(labels, status) || (Boolean(iikoKitchenDocument) && !householdOnly));
       document.getElementById('editor-view').classList.toggle('read-only', isReadOnly);
-      document.getElementById('status-badge').innerText = labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
+      document.getElementById('status-badge').innerText = iikoEditing ? 'Правка' : labels[status] || (iikoKitchenDocument ? 'Частично отправлена' : 'Черновик');
       const documentStatus = document.getElementById('iiko-document-status');
       documentStatus.textContent = householdOnly ? `Кухня: ${iikoKitchenDocument}. Здесь показаны только неотправленные позиции хозсклада.`
         : iikoKitchenDocument ? `Кухня: ${iikoKitchenDocument}. Продолжите работу с хозскладом в карточке Telegram.`

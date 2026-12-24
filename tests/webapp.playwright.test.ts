@@ -1072,6 +1072,13 @@ test('Playwright: cancelling an edit restores the invoice and a posted document 
   const { repo, iiko, page, invoiceId, url } = await openSentInvoice(t, 'playwright-posted');
   await page.goto(url);
   await page.getByRole('button', { name: 'Изменить накладную' }).click();
+  assert.equal(await page.locator('#status-badge').textContent(), 'Правка');
+  assert.equal(await page.locator('#iiko-edit-hint').isVisible(), true);
+  await page.getByRole('button', { name: 'Отменить правку' }).click();
+  await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor();
+  assert.equal(await page.locator('#status-badge').textContent(), 'Создана в iiko');
+  assert.equal(await page.locator('#iiko-edit-hint').isVisible(), false);
+  await page.getByRole('button', { name: 'Изменить накладную' }).click();
   await page.locator('#item-card-0 .stepper-input').fill('9');
   page.once('dialog', dialog => void dialog.accept());
   await page.getByRole('button', { name: 'Отмена' }).click();
