@@ -1214,6 +1214,60 @@ test('Playwright: Mini App opens Personal Cabinet without invoiceId, rotates pho
   await page.locator('#cabinet-view:not([hidden])').waitFor({ timeout: 5000 });
 });
 
+test('Playwright: a service is found by everyday wording and gets its iiko unit on a new line', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  // The real catalog lists goods and prepared items first, and its services are counted in pieces.
+  const iiko = new InMemoryIikoTransport({
+    suppliers: ['ООО Ферма'],
+    products: [
+      ...Array.from({ length: 45 }, (_, i): CatalogProduct => ({ id: `goods-${i}`, name: `|Т| Товар ${i}`, type: 'GOODS', unit: 'кг' })),
+      { id: 'svc-repair', name: '|У| Ремонт', type: 'SERVICE', unit: 'шт' },
+      { id: 'svc-transport', name: '|У| Транспортный расход', type: 'SERVICE', unit: 'шт' }
+    ]
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Товар 1', qty: 1, price: 500, sum: 500, unit: 'кг', warehouse: 'kitchen' }]
+  });
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  await page.locator('#item-card-0 .iiko-match-badge.matched').waitFor({ timeout: 5000 });
+
+  await page.locator('.btn-add-item').click();
+  await page.locator('#item-card-1 .item-name-input').fill('Газель');
+  await page.locator('#item-card-1 .btn-toggle-mapping').click();
+  const search = page.locator('#mapping-editor-1 .mapping-input');
+  const list = page.locator('#mapping-autocomplete-1');
+  await search.click();
+  assert.match(await list.innerText(), /Транспортный расход/, 'services are visible before typing');
+  for (const query of ['услуга', 'услуги', 'Транспортные расходы', 'транспортные услуги', 'транспорт']) {
+    await search.fill(query);
+    assert.match(await list.innerText(), /Транспортный расход/, query);
+  }
+  await search.fill('услуги');
+  assert.doesNotMatch(await list.innerText(), /Товар/);
+  await search.fill('вертолёт');
+  assert.match(await list.innerText(), /Ничего не найдено/);
+
+  await search.fill('Транспортные расходы');
+  await list.locator('.autocomplete-item').first().click();
+  assert.match(await page.locator('#iiko-badge-1').innerText(), /Транспортный расход/);
+  assert.equal(await page.locator('#item-card-1 .unit-select').inputValue(), 'шт');
+  await page.locator('#item-card-1 .price-input').fill('700');
+  await page.evaluate(() => (window as any).saveInvoice());
+
+  const saved = repo.getInvoiceData(invoiceId)!.items[1];
+  assert.equal(saved.iiko_product_id, 'svc-transport');
+  assert.deepEqual([saved.qty, saved.unit, saved.price, saved.sum], [1, 'шт', 700, 700]);
+  const sent = await workflow.confirmAndSync(invoiceId);
+  assert.equal(sent.success, true, sent.message);
+});
+
 test('Playwright: a merged invoice lets the user switch between the photos of its sheets', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
