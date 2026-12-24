@@ -18,6 +18,7 @@ import {
   WarehouseType,
   ModelUsageStat,
   OcrInvoiceFields,
+  BlankItems,
   SupplierGuessSchema,
   OcrItemFields,
   PackageConversionSchema
@@ -123,7 +124,7 @@ function recoverWriteFailed(err: unknown): EditFailure | undefined {
   return err instanceof WriteFailed ? { ok: false, reason: 'write_failed' } : undefined;
 }
 
-function readRawInvoice(rawJson?: string | null): { date?: unknown; notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; supplier_guess?: unknown; items?: unknown } | undefined {
+function readRawInvoice(rawJson?: string | null): { date?: unknown; notes?: unknown; supplier_invoice_number?: unknown; ocr_uncertain_fields?: unknown; supplier_guess?: unknown; blank_items?: unknown; items?: unknown } | undefined {
   if (!rawJson) return undefined;
   try {
     const parsed = JSON.parse(rawJson);
@@ -258,6 +259,7 @@ export class InvoicesRepository {
     const rawItems = Array.isArray(raw?.items) ? raw.items : [];
     const headerFields = OcrInvoiceFields.parse(raw?.ocr_uncertain_fields);
     const supplierGuess = SupplierGuessSchema.parse(raw?.supplier_guess);
+    const blankItems = BlankItems.parse(raw?.blank_items);
 
     const data: InvoiceData = {
       // The column stores today's date when the invoice has none (sorting, reports). The card must not pass it off as read.
@@ -293,7 +295,8 @@ export class InvoicesRepository {
       total_written: invoice.total_written ?? null,
       model_used: invoice.model_used || undefined,
       ...(headerFields ? { ocr_uncertain_fields: headerFields } : {}),
-      ...(supplierGuess ? { supplier_guess: supplierGuess } : {})
+      ...(supplierGuess ? { supplier_guess: supplierGuess } : {}),
+      ...(blankItems ? { blank_items: blankItems } : {})
     };
     if (typeof raw?.notes === 'string' && raw.notes) data.notes = raw.notes;
     if (typeof raw?.supplier_invoice_number === 'string' && raw.supplier_invoice_number.trim()) {

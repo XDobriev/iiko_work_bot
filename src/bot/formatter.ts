@@ -5,9 +5,9 @@ import { isLocalStandInId } from '../iiko/stand-in-ids.js';
 import { checkUnitMismatch, getUnitCategory, normalizeIikoName, type CatalogProduct } from '../iiko/matcher.js';
 import { classifyItemWarehouse } from '../workflow/warehouse-classifier.js';
 import { invoiceDateIssue } from '../workflow/invoice-date.js';
-import { currentPackageConversion, currentPackageSuggestion, hasAmountConflict, invoiceTotal, lineSum } from '../workflow/invoice-rules.js';
+import { currentPackageConversion, currentPackageSuggestion, hasAmountConflict, invoiceTotal, lineSum, openBlankItems } from '../workflow/invoice-rules.js';
 
-const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', supplier_invoice_number: 'номер накладной поставщика', total_written: 'итог на фото', items: 'полнота списка позиций' };
+const ocrInvoiceLabels = { date: 'дата', supplier: 'поставщик', supplier_invoice_number: 'номер накладной поставщика', total_written: 'итог на фото' };
 const ocrItemLabels = { name: 'наименование', qty: 'количество', unit: 'единица', price: 'цена', sum: 'сумма' };
 
 export function escapeHtml(str: any): string {
@@ -89,6 +89,8 @@ function boundName(item: InvoiceItem): string | undefined {
   return name && item.iiko_product_id && !isLocalStandInId(item.iiko_product_id) ? name : undefined;
 }
 
+const MAX_BLANK_NAMES = 10;
+
 /** Everything the user should look at before sending, most serious first. */
 function cardChecks(
   data: InvoiceData, comparison: HistoricalComparison, products: readonly CatalogProduct[], total: number, now?: Date
@@ -101,6 +103,12 @@ function cardChecks(
   }
   if (comparison.mathDiscrepancy && data.total_written != null) {
     checks.push(`На чеке ${money(data.total_written)} ₽, по строкам ${money(total)} ₽ (разница ${money(comparison.discrepancyDiff)} ₽)`);
+  }
+  if (data.ocr_uncertain_fields?.includes('items')) checks.push('Возможно, пропущена строка, сверьте список с фото');
+  const blank = openBlankItems(data);
+  if (blank.length) {
+    const more = blank.length > MAX_BLANK_NAMES ? ` и ещё ${blank.length - MAX_BLANK_NAMES}` : '';
+    checks.push(`Без количества, не добавлены: ${escapeHtml(blank.slice(0, MAX_BLANK_NAMES).join(', '))}${more}`);
   }
   data.items.forEach((item, index) => {
     if (hasAmountConflict(item)) {
@@ -149,7 +157,8 @@ function cardChecks(
     }
   });
 
-  const photo: string[] = (data.ocr_uncertain_fields ?? []).filter(field => field !== 'supplier' || !guess).map(field => ocrInvoiceLabels[field]);
+  const photo: string[] = (data.ocr_uncertain_fields ?? []).flatMap(field =>
+    field === 'items' || (field === 'supplier' && guess) ? [] : [ocrInvoiceLabels[field]]);
   const photoRows = data.items.flatMap((item, index) => item.ocr_uncertain_fields?.length
     ? [`№${index + 1} — ${item.ocr_uncertain_fields.map(field => ocrItemLabels[field]).join(', ')}`] : []);
   photo.push(...photoRows.slice(0, 6));
