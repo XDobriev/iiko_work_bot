@@ -2061,14 +2061,8 @@
       const exactRaw = trimmed ? catalogByExactName.get(trimmed.toLowerCase()) : undefined;
       if (id && !isStandInId(id)) {
         const byId = catalogById.get(id);
-        if (byId) {
-          if (!trimmed || byId.name.trim().toLowerCase() === trimmed.toLowerCase()) {
-            return byId;
-          }
-          if (!exactRaw && normalizeName(byId.name) === normalizeName(trimmed)) {
-            return byId;
-          }
-        }
+        // Typing a name drops the id, so an unknown name with a live id means the product was renamed in iiko.
+        if (byId && (!exactRaw || byId.name.trim().toLowerCase() === trimmed.toLowerCase())) return byId;
       }
       if (exactRaw) return exactRaw;
       return trimmed ? catalogByName.get(normalizeName(trimmed)) : undefined;

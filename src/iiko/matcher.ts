@@ -167,20 +167,16 @@ export class ProductCatalogMatcher {
     }
   }
 
-  /** Resolves an explicit product by id/raw name/normalized name; if id conflicts with a new name, asks to re-select. */
+  /**
+   * Resolves an explicit product by raw name, id, then normalized name. The name and id are always saved as a pair,
+   * so an unknown name with a live id means the product was renamed in iiko.
+   */
   private resolveProduct(name?: string, id?: string): CatalogProduct | undefined {
     const trimmed = name?.trim() || '';
     const exactRaw = trimmed ? this.byExactRawName.get(trimmed.toLowerCase()) : undefined;
     if (id && !isLocalStandInId(id)) {
       const byId = this.byId.get(id);
-      if (byId) {
-        if (!trimmed || byId.name.trim().toLowerCase() === trimmed.toLowerCase()) {
-          return byId;
-        }
-        if (!exactRaw && normalizeIikoName(byId.name) === normalizeIikoName(trimmed)) {
-          return byId;
-        }
-      }
+      if (byId && (!exactRaw || byId.name.trim().toLowerCase() === trimmed.toLowerCase())) return byId;
     }
     if (exactRaw) return exactRaw;
     return trimmed ? this.byName.get(normalizeIikoName(trimmed)) : undefined;

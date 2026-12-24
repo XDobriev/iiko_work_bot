@@ -4019,3 +4019,39 @@ test('Playwright: an invoice returned to work without an answer says so', async 
   await unlocked();
   assert.equal(await badge.textContent(), 'Черновик');
 });
+
+test('Playwright: a line bound to a product renamed in iiko stays matched and takes the new name', async () => {
+  const repo = new InvoicesRepository(getDatabase(':memory:'));
+  const iiko = new InMemoryIikoTransport({
+    products: [
+      { id: 'goods-hoz', name: '|Т| Хоз нужды', type: 'GOODS', unit: 'шт' },
+      { id: 'goods-tom', name: '|Т| Помидор', type: 'GOODS', unit: 'кг' }
+    ]
+  });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({
+    date: '29.11.2026', supplier: 'ИП Оздоев (Пчелка)', warehouse: 'household', total_written: 300,
+    items: [{ name: 'Губки металлические', qty: 3, price: 100, sum: 300, unit: 'шт', warehouse: 'household',
+      iiko_product_name: '|Т| Хоз нужны', iiko_product_id: 'goods-hoz' }]
+  });
+
+  const context = await browser.newContext();
+  try {
+    const page = await openLocalPage(context, workflow);
+    await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#iiko-badge-0.matched');
+    assert.match(await page.locator('#iiko-badge-0').innerText(), /Хоз нужды/);
+
+    await page.evaluate(() => (window as any).saveInvoice());
+    await page.waitForFunction(() => document.getElementById('toast')?.classList.contains('show'));
+    const saved = repo.getInvoiceData(invoiceId)?.items[0];
+    assert.equal(saved?.iiko_product_id, 'goods-hoz');
+    assert.equal(saved?.iiko_product_name, '|Т| Хоз нужды');
+
+    // Typing another name must never fall back to the product the line had before
+    await page.evaluate(() => (window as any).applyIikoMapping(0, 'Чего нет в iiko'));
+    assert.equal(await page.locator('#iiko-badge-0.matched').count(), 0);
+  } finally {
+    await context.close();
+  }
+});

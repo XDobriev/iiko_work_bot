@@ -358,3 +358,33 @@ test('ProductCatalogMatcher ignores legacy stand-in self-mappings (known-*) and 
   assert.equal(analysis.status, 'matched');
   assert.equal(analysis.match?.product.id, 'goods-tomato');
 });
+
+test('ProductCatalogMatcher keeps a remembered product after it was renamed in iiko', () => {
+  const catalog: CatalogProduct[] = [
+    { id: 'prep-hoz', name: '|ПФ| Хоз нужны', type: 'PREPARED', unit: 'шт' },
+    { id: 'goods-hoz', name: '|Т| Хоз нужды', type: 'GOODS', unit: 'шт' }
+  ];
+  const store: ProductMappingStore = {
+    findProductMapping: () => ({ iikoProductName: '|Т| Хоз нужны', iikoProductId: 'goods-hoz' }),
+    saveProductMapping: () => {}
+  };
+  const matcher = new ProductCatalogMatcher(catalog, store);
+
+  const remembered = matcher.analyzeItem('Губки металлические', 'шт', undefined, false);
+  assert.equal(remembered.status, 'matched');
+  assert.equal(remembered.match?.product.id, 'goods-hoz');
+
+  const boundLine = matcher.analyzeItem('Губки металлические', 'шт', '|Т| Хоз нужны', false, 'goods-hoz');
+  assert.equal(boundLine.status, 'matched');
+  assert.equal(boundLine.match?.product.name, '|Т| Хоз нужды');
+});
+
+test('ProductCatalogMatcher still asks again when the remembered product is gone from iiko', () => {
+  const matcher = new ProductCatalogMatcher([
+    { id: 'goods-hoz', name: '|Т| Хоз нужны', type: 'GOODS', unit: 'шт', isDeleted: true },
+    { id: 'goods-tom', name: '|Т| Помидор', type: 'GOODS', unit: 'кг' }
+  ]);
+  const gone = matcher.analyzeItem('Губки металлические', 'шт', '|Т| Хоз нужны', false, 'goods-hoz');
+  assert.notEqual(gone.status, 'matched');
+  assert.equal(gone.match, null);
+});
