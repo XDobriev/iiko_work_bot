@@ -1578,6 +1578,44 @@ test('Playwright: a failed photo load can be retried, a missing photo is explain
   assert.equal(await retry.isVisible(), false);
 });
 
+test('Playwright: a hanging photo offers a retry, a slow one still appears by itself', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const { invoiceId } = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 100,
+    items: [{ name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }, { photoFileId: 'photo' });
+  const context = await browser.newContext({ viewport: { width: 360, height: 700 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  });
+  // 15 seconds of patience become 0.3 s
+  await page.addInitScript('{ const wait = window.setTimeout; window.setTimeout = (f, ms, ...a) => wait(f, ms === 15000 ? 300 : ms, ...a); }');
+  let calls = 0;
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/invoice/*/photo', async route => {
+    if (++calls === 1) return; // hangs for good
+    await held;
+    return route.fallback();
+  });
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const retry = page.locator('#photo-retry button');
+  await retry.waitFor({ timeout: 5000 });
+  assert.match(await page.locator('#photo-status').innerText(), /дольше обычного/);
+  await retry.click();
+  assert.match(await page.locator('#photo-status').innerText(), /Загружаем фото/);
+  assert.equal(await retry.isVisible(), false);
+  await retry.waitFor({ timeout: 5000 });
+  release();
+  await page.locator('#invoice-photo:not([hidden])').waitFor({ timeout: 5000 });
+  assert.equal(calls, 2, 'a slow photo is not requested again');
+  assert.equal(await retry.isVisible(), false);
+  assert.equal(await page.locator('#photo-status').isVisible(), false);
+});
+
 test('Playwright: photo controls fit one row on the narrowest phone and suit a finger', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

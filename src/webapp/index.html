@@ -4467,10 +4467,18 @@
 
       status.hidden = false;
       status.textContent = 'Загружаем фото…';
+      // A big photo may honestly take a minute on a bad connection: offer a retry but do not cut the request
+      const slow = setTimeout(() => {
+        if (request.signal.aborted) return;
+        status.textContent = 'Фото грузится дольше обычного. Подождите ещё или повторите.';
+        retry.hidden = false;
+      }, 15000);
       try {
         const response = await apiFetch(`/api/invoice/${id}/photo`, { signal: request.signal });
         if (response.status === 404) {
-          if (!request.signal.aborted) status.textContent = 'Фото этой накладной не сохранилось. Его можно открыть в карточке Telegram.';
+          if (request.signal.aborted) return;
+          status.textContent = 'Фото этой накладной не сохранилось. Его можно открыть в карточке Telegram.';
+          retry.hidden = true;
           return;
         }
         if (!response.ok) throw new Error('Фото недоступно');
@@ -4480,7 +4488,7 @@
         image.src = photoUrl;
         await image.decode();
         if (request.signal.aborted) return;
-        status.hidden = true;
+        status.hidden = retry.hidden = true;
         viewport.hidden = toolbar.hidden = image.hidden = false;
         zoomPhoto(100);
         viewport.scrollTo(0, 0);
@@ -4488,6 +4496,8 @@
         if (request.signal.aborted) return;
         status.textContent = 'Фото не удалось загрузить. Повторите или откройте его в карточке Telegram.';
         retry.hidden = false;
+      } finally {
+        clearTimeout(slow);
       }
     }
 
