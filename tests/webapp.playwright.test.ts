@@ -3660,3 +3660,191 @@ test('Playwright: checking sent invoices tells when iiko did not answer', async 
     await page.locator('#btn-check-sent-batch').filter({ hasText: label }).waitFor({ timeout: 5000 });
   }
 });
+
+/** An invoice whose requests can hang; waiting for exactly `patience` ms is cut to half a second. */
+async function openHangingInvoice(t: import('node:test').TestContext, patience: number) {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'onion', name: 'Лук', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const save = (qty = 1) => repo.saveInvoice({
+    date: '16.11.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', qty, price: 100, sum: qty * 100, unit: 'кг', warehouse: 'kitchen', iiko_product_id: 'onion', iiko_product_name: 'Лук' }]
+  }, { userId: 123, chatId: 123 }).invoiceId;
+  const invoiceId = save();
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-hanging';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.addInitScript(`{ const timeout = AbortSignal.timeout; AbortSignal.timeout = ms => timeout.call(AbortSignal, ms === ${patience} ? 500 : ms); }`);
+  const questions: string[] = [];
+  page.on('dialog', dialog => { questions.push(dialog.message()); void dialog.accept(); });
+  const unlocked = () => page.waitForFunction(() => !(document.querySelector('.container') as HTMLElement).inert, undefined, { timeout: 5000 });
+  return { repo, iiko, workflow, page, invoiceId, save, questions, unlocked,
+    message: page.locator('#toast.show #toast-text'), url: `${webAppOrigin}/?invoiceId=${invoiceId}` };
+}
+
+test('Playwright: a hanging save releases the screen, keeps the edits and can be repeated', async t => {
+  const { repo, page, invoiceId, questions, unlocked, message, url } = await openHangingInvoice(t, 30000);
+  let hanging = true;
+  await page.route(`**/api/invoice/${invoiceId}`, route =>
+    route.request().method() === 'POST' && hanging ? undefined : route.fallback());
+  await page.goto(url);
+  await page.locator('#item-card-0').waitFor();
+  await page.locator('#item-card-0 .price-input').fill('120');
+  await page.locator('.inline-save-btn').click();
+  await message.filter({ hasText: 'накладная не сохранена' }).waitFor({ timeout: 5000 });
+  await unlocked();
+  assert.equal(await page.locator('#item-card-0 .price-input').inputValue(), '120');
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].price, 100);
+  hanging = false;
+  await page.locator('#toast-action').click();
+  await message.filter({ hasText: 'Сохранено в базу' }).waitFor({ timeout: 5000 });
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].price, 120);
+  assert.deepEqual(questions, []);
+});
+
+test('Playwright: a save that reached the server without an answer counts as saved', async t => {
+  const { repo, workflow, page, invoiceId, questions, message, url } = await openHangingInvoice(t, 30000);
+  let hanging = true;
+  await page.route(`**/api/invoice/${invoiceId}`, route => {
+    if (route.request().method() !== 'POST' || !hanging) return route.fallback();
+    assert.equal(workflow.saveFromEditor(invoiceId, route.request().postDataJSON()).success, true);
+  });
+  await page.goto(url);
+  await page.locator('#item-card-0').waitFor();
+  await page.locator('#item-card-0 .price-input').fill('120');
+  await page.locator('#notes-input').fill('оплата наличными');
+  await page.locator('.inline-save-btn').click();
+  await message.filter({ hasText: 'правки сохранены' }).waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('.inline-save-btn').isHidden(), true);
+  assert.equal(await page.locator('#notes-input').inputValue(), 'оплата наличными');
+  // The next save continues from the saved version
+  hanging = false;
+  await page.locator('#item-card-0 .price-input').fill('130');
+  await page.locator('.inline-save-btn').click();
+  await message.filter({ hasText: 'Сохранено в базу' }).waitFor({ timeout: 5000 });
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].price, 130);
+  assert.deepEqual(questions, []);
+});
+
+test('Playwright: repeating a save after the connection returns does not mistake the own save for a foreign change', async t => {
+  const { repo, workflow, page, invoiceId, questions, message, url } = await openHangingInvoice(t, 30000);
+  let offline = false;
+  await page.route(`**/api/invoice/${invoiceId}*`, route => {
+    if (!offline) return route.fallback();
+    if (route.request().method() === 'POST') workflow.saveFromEditor(invoiceId, route.request().postDataJSON());
+    return route.abort();
+  });
+  await page.goto(url);
+  await page.locator('#item-card-0').waitFor();
+  offline = true;
+  await page.locator('#item-card-0 .price-input').fill('120');
+  await page.locator('.inline-save-btn').click();
+  await message.filter({ hasText: 'Нет связи с сервером' }).waitFor({ timeout: 5000 });
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].price, 120);
+  offline = false;
+  await page.locator('#item-card-0 .price-input').fill('130');
+  await page.locator('.inline-save-btn').click();
+  await message.filter({ hasText: 'Сохранено в базу' }).waitFor({ timeout: 5000 });
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].price, 130);
+  assert.deepEqual(questions, []);
+});
+
+test('Playwright: a save without an answer never overwrites a change made elsewhere', async t => {
+  const { repo, workflow, page, invoiceId, questions, unlocked, url } = await openHangingInvoice(t, 30000);
+  await page.route(`**/api/invoice/${invoiceId}`, route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const data = repo.getInvoiceData(invoiceId)!;
+    workflow.applyDataEdit(invoiceId, { ...data, items: [{ ...data.items[0], price: 777, sum: 777 }] });
+  });
+  await page.goto(url);
+  await page.locator('#item-card-0').waitFor();
+  await page.locator('#item-card-0 .price-input').fill('120');
+  await page.locator('.inline-save-btn').click();
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('#item-card-0 .price-input')?.value === '777', undefined, { timeout: 5000 });
+  await unlocked();
+  assert.equal(questions.length, 1);
+  assert.match(questions[0], /на сервере уже другая/);
+  assert.equal(repo.getInvoiceData(invoiceId)!.items[0].price, 777);
+});
+
+test('Playwright: hanging merge, decline and restore release the screen and show the real state', async t => {
+  const { workflow, page, invoiceId, save, unlocked, message, url } = await openHangingInvoice(t, 30000);
+  const source = save(2);
+  await page.route(/\/(merge|reject|restore)$/, route => {
+    const action = route.request().url().split('/').at(-1);
+    if (action === 'merge') workflow.mergeInvoices(invoiceId, source);
+    if (action === 'reject') workflow.rejectInvoice(invoiceId);
+    if (action === 'restore') workflow.restoreInvoice(invoiceId);
+  });
+  await page.goto(url);
+  await page.locator('#btn-merge-toggle').click();
+  await page.evaluate(() => { void (window as any).applyMergeInvoice(); });
+  await message.filter({ hasText: 'накладная обновилась' }).waitFor({ timeout: 5000 });
+  await unlocked();
+  const badge = page.locator('#status-badge');
+  await page.evaluate(() => { void (window as any).rejectCurrentInvoice(); });
+  await badge.filter({ hasText: 'Отклонена' }).waitFor({ timeout: 5000 });
+  await unlocked();
+  await page.evaluate(() => { void (window as any).restoreCurrentInvoice(); });
+  await badge.filter({ hasText: 'Черновик' }).waitFor({ timeout: 5000 });
+  await unlocked();
+});
+
+test('Playwright: a hanging send to iiko releases the screen, tells the status and never makes a second draft', async t => {
+  const { repo, iiko, workflow, page, invoiceId, unlocked, message, url } = await openHangingInvoice(t, 180000);
+  let finish = () => {};
+  const slow = new Promise<void>(resolve => { finish = resolve; });
+  const createDraft = iiko.createDraft.bind(iiko);
+  iiko.createDraft = async draft => { await slow; return createDraft(draft); };
+  let sending: Promise<unknown> | undefined;
+  await page.route(`**/api/invoice/${invoiceId}/confirm`, route => {
+    if (sending) return route.fallback();
+    sending = workflow.confirmAndSync(invoiceId);
+  });
+  await page.goto(url);
+  await page.locator('#review-all:not([disabled])').click();
+  await page.locator('#send-iiko:not([disabled])').click();
+  await message.filter({ hasText: 'отправка может ещё идти' }).waitFor({ timeout: 5000 });
+  await unlocked();
+  const badge = page.locator('#status-badge');
+  assert.match((await badge.textContent())!, /iiko/);
+  assert.equal(await page.locator('#send-iiko').isEnabled(), false);
+
+  finish();
+  await sending;
+  await page.reload();
+  await badge.filter({ hasText: 'Создана в iiko' }).waitFor({ timeout: 5000 });
+  assert.equal(iiko.drafts.length, 1);
+  assert.equal(repo.getInvoice(invoiceId)!.invoice.status, 'synced');
+});
+
+test('Playwright: a send whose answer is lost after the draft was made says that the draft exists', async t => {
+  const { iiko, workflow, page, invoiceId, message, url } = await openHangingInvoice(t, 180000);
+  await page.route(`**/api/invoice/${invoiceId}/confirm`, async () => { await workflow.confirmAndSync(invoiceId); });
+  await page.goto(url);
+  await page.locator('#review-all:not([disabled])').click();
+  await page.locator('#send-iiko:not([disabled])').click();
+  await message.filter({ hasText: 'черновик в iiko создан' }).waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('#status-badge').textContent(), 'Создана в iiko');
+  assert.equal(iiko.drafts.length, 1);
+});
+
+test('Playwright: a hanging rewrite of a sent draft releases the screen and keeps the edits', async t => {
+  const { iiko, page, invoiceId, url } = await openSentInvoice(t, 'playwright-rewrite-hangs');
+  await page.addInitScript('{ const timeout = AbortSignal.timeout; AbortSignal.timeout = ms => timeout.call(AbortSignal, ms === 180000 ? 500 : ms); }');
+  page.on('dialog', dialog => dialog.accept());
+  await page.route(`**/api/invoice/${invoiceId}/iiko`, route => route.request().method() === 'POST' ? undefined : route.fallback());
+  await page.goto(url);
+  await page.locator('#iiko-state', { hasText: 'совпадает' }).waitFor({ timeout: 5000 });
+  await page.getByRole('button', { name: 'Изменить накладную' }).click();
+  await page.locator('#item-card-0 .stepper-input').fill('3');
+  await page.getByRole('button', { name: 'Обновить черновик в iiko' }).click();
+  await page.locator('#iiko-error', { hasText: 'Не удалось получить ответ' }).waitFor({ timeout: 5000 });
+  await page.waitForFunction(() => !(document.querySelector('.container') as HTMLElement).inert, undefined, { timeout: 5000 });
+  assert.equal(await page.locator('#item-card-0 .stepper-input').inputValue(), '3');
+  assert.equal([...iiko.documents.values()][0].lines[0].qty, 2);
+});
