@@ -1642,6 +1642,49 @@ test('Playwright: photo controls fit one row on the narrowest phone and suit a f
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
 });
 
+test('Playwright: in fullscreen nothing hides behind the buttons of Telegram', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (photoFileId?: string) => repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: 850,
+    items: ['Лук', 'Соль', 'Мука', 'Рис', 'Чай'].map(name => ({ name, qty: 2, price: 50, sum: 170, unit: 'кг' })) }, { photoFileId }).invoiceId;
+  const [plain, withPhoto] = [save(), save('photo')];
+  const context = await browser.newContext({ viewport: { width: 390, height: 780 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow, {
+    downloadInvoicePhoto: async () => Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR42mP8z8BQDwAFhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64')
+  });
+  // What telegram-web-app.js does when Telegram reports the insets, possibly after the page is ready
+  const fullscreen = () => page.evaluate(() => {
+    document.documentElement.style.setProperty('--tg-safe-area-inset-top', '40px');
+    document.documentElement.style.setProperty('--tg-content-safe-area-inset-top', '46px');
+  });
+  const top = (selector: string) => page.locator(selector).first().evaluate(element => element.getBoundingClientRect().top);
+
+  await page.goto(`${webAppOrigin}/?view=cabinet`);
+  await page.locator('.cabinet-card').first().waitFor();
+  assert.equal(await top('.cabinet-header'), 12, 'without Telegram insets nothing moves');
+  await fullscreen();
+  assert.equal(await top('.cabinet-header'), 98);
+  await page.evaluate(() => (window as any).showToast('Сохранено в базу!'));
+  await page.waitForFunction(() => document.querySelector('#toast')!.getBoundingClientRect().top >= 86);
+
+  await page.goto(`${webAppOrigin}/?invoiceId=${plain}`);
+  await page.locator('#item-card-4').waitFor();
+  await fullscreen();
+  await page.locator('#item-card-2').evaluate(card => card.scrollIntoView({ block: 'start', behavior: 'instant' }));
+  assert.ok(await top('#item-card-2') >= 86);
+
+  await page.goto(`${webAppOrigin}/?invoiceId=${withPhoto}`);
+  await page.locator('#invoice-photo:not([hidden])').waitFor();
+  await fullscreen();
+  await page.locator('#item-card-2').evaluate(card => card.scrollIntoView({ block: 'start', behavior: 'instant' }));
+  assert.equal(await top('#photo-review'), 86);
+  assert.ok(await top('#item-card-2') >= await page.locator('#photo-review').evaluate(panel => panel.getBoundingClientRect().bottom));
+});
+
 test('Playwright: jumping to a problem line stops below the pinned photo', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());
@@ -1670,7 +1713,7 @@ test('Playwright: jumping to a problem line stops below the pinned photo', async
   await settled();
 
   await page.setViewportSize({ width: 1000, height: 780 });
-  await page.waitForFunction(() => document.documentElement.style.scrollPaddingTop === '12px');
+  await page.waitForFunction(() => getComputedStyle(document.documentElement).scrollPaddingTop === '12px');
 });
 
 test('Playwright: buttons that lead to a problem are easy to hit and do not overlap', async t => {

@@ -31,6 +31,9 @@
       --chip-bg: rgba(255, 255, 255, 0.04);
       --mono-font: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
       --font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      /* Fullscreen: the phone's status bar plus Telegram's own buttons over the page; Telegram sets and updates --tg-* */
+      --inset-top: calc(max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px)) + var(--tg-content-safe-area-inset-top, 0px));
+      scroll-padding-top: calc(12px + var(--inset-top));
     }
 
     * {
@@ -44,10 +47,21 @@
       font-family: var(--font-family);
       background-color: var(--bg-color);
       color: var(--text-color);
-      padding: calc(12px + env(safe-area-inset-top, 0px)) 14px calc(90px + env(safe-area-inset-bottom, 14px)) 14px;
+      padding: calc(12px + var(--inset-top)) 14px calc(90px + env(safe-area-inset-bottom, 14px)) 14px;
       line-height: 1.4;
       min-height: 100vh;
       -webkit-font-smoothing: antialiased;
+    }
+
+    /* Lines scrolled up do not show through behind Telegram's buttons */
+    body::before {
+      content: '';
+      position: fixed;
+      inset: 0 0 auto;
+      height: var(--inset-top);
+      background: var(--bg-color);
+      box-shadow: 0 -4px 0 var(--bg-color); /* no hairline at the very edge */
+      z-index: 90;
     }
 
     .container {
@@ -57,7 +71,7 @@
 
     .photo-review {
       position: sticky;
-      top: env(safe-area-inset-top, 0px);
+      top: var(--inset-top);
       z-index: 3;
       min-width: 0;
       margin-bottom: 12px;
@@ -152,7 +166,7 @@
         align-items: start;
       }
 
-      .photo-review { top: calc(12px + env(safe-area-inset-top, 0px)); }
+      .photo-review { top: calc(12px + var(--inset-top)); }
       .photo-viewport { max-height: min(74dvh, calc(100dvh - 200px)); }
       .editor-fields { min-width: 0; }
     }
@@ -922,9 +936,9 @@
     /* Toast Notification */
     .toast {
       position: fixed;
-      top: calc(20px + env(safe-area-inset-top, 0px));
+      top: calc(20px + var(--inset-top));
       left: 50%;
-      transform: translate(-50%, calc(-100% - 24px - env(safe-area-inset-top, 0px)));
+      transform: translate(-50%, calc(-100% - 24px - var(--inset-top)));
       width: max-content;
       background: #17171a;
       border: 1px solid var(--border-color);
@@ -1953,7 +1967,8 @@
       const bar = document.getElementById('fallback-bottom-bar');
       const photo = document.getElementById('photo-review');
       const bottom = bar.offsetHeight ? bar.getBoundingClientRect().top : window.innerHeight;
-      const top = window.innerWidth < 850 && photo.offsetHeight ? Math.max(0, photo.getBoundingClientRect().bottom) : 0;
+      const top = window.innerWidth < 850 && photo.offsetHeight ? Math.max(0, photo.getBoundingClientRect().bottom)
+        : parseFloat(getComputedStyle(document.body, '::before').height) || 0; // Telegram's buttons
       const hidden = list.getBoundingClientRect().bottom + 8 - bottom;
       const room = input.getBoundingClientRect().top - 8 - top;
       if (hidden > 0 && room > 0) window.scrollBy(0, Math.min(hidden, room));
@@ -4424,7 +4439,7 @@
         const panel = entry.target;
         const covers = panel.offsetHeight > 0 && !matchMedia('(min-width: 850px)').matches;
         document.documentElement.style.scrollPaddingTop = covers
-          ? `${panel.offsetHeight + (parseFloat(getComputedStyle(panel).top) || 0) + 10}px` : '12px';
+          ? `calc(${panel.offsetHeight + 10}px + var(--inset-top))` : '';
       }).observe(document.getElementById('photo-review'));
     }
 
