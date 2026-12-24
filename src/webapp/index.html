@@ -2248,7 +2248,7 @@
             <input type="text" class="mapping-input" aria-label="Товар в iiko" autocomplete="off"
               placeholder="Товар, заготовка или услуга"
               value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}"
-              onfocus="openMappingAutocomplete(${index})"
+              onfocus="openMappingAutocomplete(${index})" onclick="openMappingAutocomplete(${index})"
               oninput="applyIikoMapping(${index}, this.value); openMappingAutocomplete(${index})">
             <div class="autocomplete-list" id="mapping-autocomplete-${index}" role="listbox" hidden></div>
           </div>
@@ -2852,7 +2852,7 @@
       syncItemsFromDom();
       const total = invoiceData.items.length;
       const moved = invoiceData.items.filter(item => (item.warehouse || 'kitchen') !== wh).length;
-      if (!moved && invoiceData.warehouse === wh) return;
+      if (!moved && (total || invoiceData.warehouse === wh)) return; // every line is already there
       const wasMixed = moved > 0 && moved < total;
       if (wasMixed) {
         // The split between warehouses was made line by line and cannot be restored afterwards
@@ -2872,6 +2872,12 @@
         const label = wh === 'household' ? 'Хоз склад' : 'Кухня';
         showToast(`${moved} позиц. перенесено на «${label}». Накладная уйдёт в iiko одним документом.`, 'ℹ️');
       }
+    }
+
+    // The warehouse of the lines when they all share one, else the one chosen for the invoice
+    function commonWarehouse() {
+      const used = [...new Set(invoiceData.items.map(item => item.warehouse))];
+      return (used.length === 1 && used[0]) || invoiceData.warehouse || 'kitchen';
     }
 
     // iiko takes the warehouse of every line, so the switch shows where the lines really go
@@ -2908,7 +2914,7 @@
       input.focus(); // opens the list
       input.select();
       // With a product chosen the list holds only that product and covers the checkbox under the field
-      if (input.value) closeAllAutocompletes();
+      if (findCatalogProduct(input.value)) closeAllAutocompletes();
     }
 
     // Render items list
@@ -3190,7 +3196,7 @@
       haptic('light');
       markDirty();
       syncItemsFromDom();
-      const defaultWh = invoiceData.warehouse || 'kitchen';
+      const defaultWh = commonWarehouse();
       invoiceData.items.push({
         name: '',
         qty: 1,
@@ -5093,7 +5099,6 @@
       document.getElementById('editor-view').classList.toggle('load-failed', failed);
     }
 
-    // Load invoice data
     // Until the answer comes the screen still shows the previous invoice or an empty form
     function showOpening(name) {
       const note = document.getElementById('opening-note');
@@ -5105,6 +5110,7 @@
       document.getElementById('editor-view').classList.toggle('opening', Boolean(name));
     }
 
+    // Load invoice data
     async function loadInvoiceData(id) {
       if (isLoading || isSaving || isSending) return;
       isLoading = true;

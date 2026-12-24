@@ -1748,6 +1748,14 @@ test('Playwright: a stray tap on the warehouse switch keeps the split and the re
   await page.locator('#item-wh-btn-0').click();
   await page.locator('#item-wh-btn-1').click();
   assert.deepEqual(await active(), ['🍽 Склад Кухня'], 'moving every line by hand moves the switch too');
+
+  await page.evaluate('saveInvoice()');
+  await page.waitForFunction('!isDirty && !isSaving');
+  await page.locator('#wh-kitchen').click();
+  assert.equal(await dirty(), false, 'the lines are already there, though the invoice was once set to the other warehouse');
+  await page.locator('.btn-add-item').click();
+  assert.match((await badges())[2], /Кухня/, 'a new line goes where the switch points');
+  assert.deepEqual(await active(), ['🍽 Склад Кухня']);
 });
 
 test('Playwright: warehouse switch, add line and reject buttons suit a finger', async t => {
@@ -1960,6 +1968,30 @@ test('Playwright: changing the iiko product starts a new search with the first l
   assert.deepEqual(await button(), ['Изменить ▾', 'false']);
   assert.equal(await page.locator('.mapping-editor.open').count(), 0);
   assert.equal(await page.locator('.autocomplete-list:visible').count(), 0);
+});
+
+test('Playwright: choosing a product for an unknown name shows the list at once', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'yellow', name: 'Лук репчатый', unit: 'кг' }, { id: 'red', name: 'Лук красный', unit: 'кг' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const id = repo.saveInvoice({ date: '16.11.2026', supplier: 'ООО Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Лук', iiko_product_name: 'Лук', qty: 1, price: 100, sum: 100, unit: 'кг' }] }).invoiceId;
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  await page.goto(`${webAppOrigin}/?invoiceId=${id}`);
+  const options = page.locator('.autocomplete-item:visible');
+  await page.locator('.btn-toggle-mapping:not([disabled])').click();
+  assert.equal(await page.locator('.mapping-input').inputValue(), 'Лук', 'the field holds a name iiko does not have');
+  assert.equal(await options.count(), 2);
+  await page.keyboard.press('Escape');
+  assert.equal(await options.count(), 0);
+  await page.locator('.mapping-input').click();
+  assert.equal(await options.count(), 2, 'a tap on the field that is already focused opens the list again');
+  await options.filter({ hasText: 'Лук красный' }).click();
+  assert.match(await page.locator('.iiko-match-badge').innerText(), /Лук красный/);
 });
 
 test('Playwright: deleting a mapping without an answer shows what the server really has', async t => {
