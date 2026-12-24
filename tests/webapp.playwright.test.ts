@@ -1939,14 +1939,20 @@ test('Playwright: changing the iiko product starts a new search with the first l
   const page = await openLocalPage(context, workflow);
   await page.goto(`${webAppOrigin}/?invoiceId=${id}`);
   const change = page.locator('.btn-toggle-mapping:not([disabled])');
+  const button = async () => [await change.innerText(), await change.getAttribute('aria-expanded')];
+  assert.deepEqual(await button(), ['Изменить ▾', 'false']);
   await change.click();
+  assert.deepEqual(await button(), ['Свернуть ▴', 'true']);
   assert.equal(await page.locator('.autocomplete-list:visible').count(), 0, 'the list does not cover the checkbox');
   assert.equal(await page.evaluate('isDirty'), false, 'looking changes nothing');
   await page.keyboard.type('сол');
   assert.equal(await page.locator('.mapping-input').inputValue(), 'сол');
+  assert.deepEqual(await button(), ['Свернуть ▴', 'true']);
   await page.locator('.autocomplete-item').click();
   assert.match(await page.locator('.iiko-match-badge').innerText(), /Соль/);
+  assert.deepEqual(await button(), ['Свернуть ▴', 'true']);
   await change.click(); // the picker is still open: this closes it
+  assert.deepEqual(await button(), ['Изменить ▾', 'false']);
   assert.equal(await page.locator('.mapping-editor.open').count(), 0);
   assert.equal(await page.locator('.autocomplete-list:visible').count(), 0);
 });

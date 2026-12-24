@@ -2221,7 +2221,7 @@
       }
 
       const chipsHtml = analysis.status === 'needs_selection' ? renderChipsHtml(index, analysis.suggestions) : '';
-      const wasOpen = document.getElementById(`mapping-editor-${index}`)?.classList.contains('open');
+      const wasOpen = Boolean(document.getElementById(`mapping-editor-${index}`)?.classList.contains('open'));
       const hozCommentHint = analysis.status === 'matched' && isHouseholdNeedsName(analysis.matchedName) && item.name?.trim() && !isHouseholdNeedsName(item.name)
         ? `<div class="hoz-comment-hint" id="hoz-hint-${index}">💬 «${escapeHtml(item.name.trim())}» пойдёт в комментарий накладной</div>`
         : `<div class="hoz-comment-hint" id="hoz-hint-${index}" hidden></div>`;
@@ -2229,8 +2229,9 @@
       return `
         <div class="iiko-matcher-row">
           <span id="iiko-badge-${index}" class="${badgeClass}">${badgeHtml}</span>
-          <button type="button" class="btn-toggle-mapping" onclick="toggleMappingEditor(${index})" ${catalogProducts.length && !isReadOnly ? '' : 'disabled'}>
-            ${toggleBtnText}
+          <button type="button" class="btn-toggle-mapping" aria-expanded="${wasOpen}" aria-controls="mapping-editor-${index}" data-closed-text="${toggleBtnText}"
+            onclick="toggleMappingEditor(${index})" ${catalogProducts.length && !isReadOnly ? '' : 'disabled'}>
+            ${wasOpen ? 'Свернуть ▴' : toggleBtnText}
           </button>
         </div>
         ${hozCommentHint}
@@ -2338,7 +2339,7 @@
           badge.innerHTML = badgeHtml;
         }
         if (toggleBtn) {
-          toggleBtn.innerText = toggleBtnText;
+          toggleBtn.dataset.closedText = toggleBtnText; // the search is open now, so the button says «Свернуть»
         }
         if (chipsContainer) {
           chipsContainer.innerHTML = analysis.status === 'needs_selection' ? renderChipsHtml(index, analysis.suggestions) : '';
@@ -2889,7 +2890,12 @@
     function toggleMappingEditor(index) {
       haptic('light');
       const box = document.getElementById(`mapping-editor-${index}`);
-      if (!box?.classList.toggle('open')) return closeAllAutocompletes();
+      if (!box) return;
+      const open = box.classList.toggle('open');
+      const button = document.querySelector(`#iiko-matcher-box-${index} .btn-toggle-mapping`);
+      button.setAttribute('aria-expanded', String(open));
+      button.textContent = open ? 'Свернуть ▴' : button.dataset.closedText;
+      if (!open) return closeAllAutocompletes();
       // Ready to search at once: the first letter replaces the old product
       const input = box.querySelector('.mapping-input');
       input.focus(); // opens the list
