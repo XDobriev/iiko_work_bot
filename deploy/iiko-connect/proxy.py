@@ -6,7 +6,7 @@ from pathlib import Path
 
 from websockets.asyncio.client import connect
 
-ENDPOINT = 'wss://iiko-bot-khamzatd.mia0.amvera.tech/iiko-connect'
+ENDPOINT = 'wss://iiko-bot-khamzatd.mia0.amvera.dev/iiko-connect'
 TOKEN = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'relay.token').read_text().strip()
 
 
