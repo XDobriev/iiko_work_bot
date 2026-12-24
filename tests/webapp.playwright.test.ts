@@ -1701,9 +1701,11 @@ test('Playwright: a stray tap on the warehouse switch keeps the split and the re
   });
   const badges = async () => (await page.locator('.item-wh-badge').allInnerTexts()).map(text => text.trim());
   const dirty = () => page.evaluate('isDirty');
+  const active = async () => (await page.locator('.wh-option.active').allTextContents()).map(text => text.trim().replace(/\s+/g, ' '));
 
   await page.goto(`${webAppOrigin}/?invoiceId=${mixed}`);
   await page.locator('#item-card-1').waitFor({ timeout: 5000 });
+  assert.deepEqual(await active(), ['🍽 Склад Кухня 1 поз.', '🏠 Хоз склад 1 поз.'], 'the switch shows where the lines go');
   const split = await badges();
   await page.locator('#wh-kitchen').click();
   await page.waitForTimeout(100);
@@ -1727,6 +1729,10 @@ test('Playwright: a stray tap on the warehouse switch keeps the split and the re
   await page.locator('#wh-household').click();
   await page.locator('#item-wh-btn-0.household').waitFor({ timeout: 5000 });
   assert.deepEqual(questions, [], 'one warehouse for all lines needs no question');
+  assert.deepEqual(await active(), ['🏠 Хоз склад']);
+  await page.locator('#item-wh-btn-0').click();
+  await page.locator('#item-wh-btn-1').click();
+  assert.deepEqual(await active(), ['🍽 Склад Кухня'], 'moving every line by hand moves the switch too');
 });
 
 test('Playwright: warehouse switch, add line and reject buttons suit a finger', async t => {

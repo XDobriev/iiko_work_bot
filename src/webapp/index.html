@@ -322,6 +322,8 @@
       transition: all 0.15s ease;
     }
 
+    .wh-option span { display: block; font-variant-numeric: tabular-nums; }
+
     .wh-option.active {
       color: var(--text-color);
     }
@@ -1622,10 +1624,10 @@
         <label class="form-label">Склад поступления</label>
         <div class="warehouse-toggle">
           <button type="button" class="wh-option kitchen active" id="wh-kitchen" onclick="setWarehouse('kitchen')">
-            🍽 Склад Кухня
+            🍽 Склад Кухня<span></span>
           </button>
           <button type="button" class="wh-option household" id="wh-household" onclick="setWarehouse('household')">
-            🏠 Хоз склад
+            🏠 Хоз склад<span></span>
           </button>
         </div>
       </div>
@@ -2831,10 +2833,19 @@
       }
     }
 
+    // iiko takes the warehouse of every line, so the switch shows where the lines really go
     function renderWarehouse() {
       const wh = invoiceData.warehouse || 'kitchen';
-      document.getElementById('wh-kitchen').classList.toggle('active', wh === 'kitchen');
-      document.getElementById('wh-household').classList.toggle('active', wh === 'household');
+      const total = invoiceData.items.length;
+      for (const key of ['kitchen', 'household']) {
+        const count = invoiceData.items.filter(item => (item.warehouse || wh) === key).length;
+        const active = total ? count > 0 : wh === key;
+        const mixed = active && count < total;
+        const button = document.getElementById(`wh-${key}`);
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', mixed ? 'mixed' : String(active));
+        button.querySelector('span').textContent = mixed ? ` ${count} поз.` : '';
+      }
     }
 
     function escapeHtml(str) {
@@ -3194,6 +3205,7 @@
       });
 
       const totalVal = invoiceTotal(invoiceData);
+      renderWarehouse();
       offerGloveRule();
       const issues = document.getElementById('review-links');
       issues.replaceChildren();
