@@ -1,6 +1,6 @@
 import { InvoiceData, InvoiceItem, WarehouseType } from '../types/index.js';
 import { classifyItemWarehouse, isHouseholdItemName, normalizeClassifierText } from './warehouse-classifier.js';
-import { normalizeInvoiceDate } from './invoice-date.js';
+import { completeInvoiceDate, normalizeInvoiceDate } from './invoice-date.js';
 import { roundMoney } from './invoice-rules.js';
 
 export interface ParseEditResult {
@@ -10,9 +10,19 @@ export interface ParseEditResult {
   isDeterministicError?: boolean;
 }
 
-const dateCommand = /^дата\s*[:\-–]\s*(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})$/i;
-/** «2 кг по 300» is how people say «2 кг * 300». */
-const pricePhrase = (text: string) => text.replace(/\s+по\s+(?=\d)/gi, ' * ');
+const dateCommand = /^дата\s*[:\-–]\s*(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}(?:\.(?:\d{4}|\d{2}))?)$/i;
+/** «2 кг по 300 руб/кг» is how people say «2 кг * 300»; the card itself writes «2 кг × 300 ₽». */
+const spokenAmounts = (text: string) => text
+  .replace(/(\d)\s*(?:руб[а-я]*\.?|р\.?|₽)(?:\s*(?:\/|за)\s*[а-я]+\.?)?(?=\s|$|=)/gi, '$1')
+  .replace(/\s+по\s+(?=\d)|\s+×\s+(?=\d)/gi, ' * ')
+  .trim();
+const addCommand = /^(?:\+|добав(?:ить|ь)(?=\s|$))\s*(.*)$/i;
+/** «1: …», «1. …», «1 …» and «1 - …», but not the formula «1-2». */
+const lineNumber = /^(\d+)(?:\s+[-–—]\s+|[\s.:)]+)(.*)$/;
+/** «#2: …», «№2: …» and «строка 2: …» mean line 2. */
+const linePrefix = /^(?:[#№]\s*|строк[аеу]\s+|позици[яию]\s+)(?=\d)/i;
+/** A sentence, not a line of the invoice: the model reads it. */
+const spokenVerb = /^(?:добав|измен|исправ|поменя|замен|удал|убер|убра|сдела|постав|перенес|пусть|нужно|надо|вместо)/i;
 const numberCommand = /^номер(?: накладной| поставщика)?\s*:\s*№?\s*(.*)$/i;
 
 /**
@@ -137,7 +147,7 @@ export function evaluateMath(raw: string): number | null {
  *   "10" -> { qty: 10, unit: undefined }
  */
 export function parseQuantityAndUnit(raw: string): { qty: number; unit?: string } | null {
-  const trimmed = raw.trim().replace(/,/g, '.');
+  const trimmed = raw.trim().replace(/,/g, '.').replace(/(\p{L})\.$/u, '$1');
 
   // Check for grams: e.g. "380г", "380гр", "380g", "4*380г"
   const gramMatch = trimmed.match(/^([\d.+\-*/()]+)\s*(?:г|гр|g)$/i);
@@ -223,9 +233,11 @@ export function formatEditableInvoice(data: InvoiceData): string {
   return lines.join('\n');
 }
 
+const normalizedName = (name: string) => normalizeClassifierText(name);
+
 function updateItemName(item: InvoiceItem, rawName: string): void {
   const { name, warehouse } = extractNameAndWarehouse(rawName);
-  if (name !== item.name) {
+  if (normalizedName(name) !== normalizedName(item.name)) {
     item.name = name;
     delete item.iiko_product_name;
     delete item.iiko_product_id;
@@ -261,7 +273,7 @@ export function splitNameAndQuantity(str: string): { name?: string; qtyStr: stri
 
   // The template uses a colon after the entire name. A dash in a bare formula is subtraction.
   const separated = trimmed.match(/^(.+):\s*([\d(].*)$/)
-    || trimmed.match(/^(.*?\p{L}.*?)\s*[-–]\s*([\d(].*)$/u);
+    || trimmed.match(/^(.*?\p{L}.*?)\s*[-–—]\s*([\d(].*)$/u);
   if (separated) {
     return { name: separated[1].trim(), qtyStr: separated[2].trim() };
   }
@@ -273,6 +285,174 @@ export function splitNameAndQuantity(str: string): { name?: string; qtyStr: stri
   }
 
   return { qtyStr: trimmed };
+}
+
+interface LineAmounts { name?: string; qty: number; unit?: string; price: number; sum: number }
+
+function readLeftSide(left: string, previousUnit: string | undefined, unitRequired: boolean): { name?: string; qty: number; unit?: string } | null {
+  const { name, qtyStr } = splitNameAndQuantity(left);
+  const quantity = parseTemplateQuantity(qtyStr, previousUnit);
+  if (quantity) return { name, ...quantity };
+
+  // The name has digits or signs of its own («Молоко 3.2% 10 л»): the quantity is what stands last.
+  const last = left.trim().match(/^(.+)\s+([\d(][\d.,+\-*/()]*\s*(\p{L}*)\.?)$/u);
+  if (!last || (unitRequired && !last[3])) return null;
+  const longName = last[1].replace(/\s*[:–—-]$/, '').trim();
+  // «12 кг * 600» is a formula, not a name.
+  if (!/\p{L}/u.test(longName) || /[*=]|\s[xх×]$/i.test(longName)) return null;
+  const amount = parseTemplateQuantity(last[2], previousUnit);
+  return amount && { name: longName, ...amount };
+}
+
+/** Reads «[name] quantity * price», «[name] quantity = sum» and, with `spaced`, «[name] quantity price». */
+function readAmounts(text: string, previousUnit: string | undefined, spaced: boolean): LineAmounts | null {
+  const equalIdx = text.lastIndexOf('=');
+  if (equalIdx > 0) {
+    const total = evaluateMath(text.slice(equalIdx + 1));
+    const left = readLeftSide(text.slice(0, equalIdx), previousUnit, true);
+    if (left && total !== null && left.qty > 0) return { ...left, price: total / left.qty, sum: total };
+  }
+
+  const product = equalIdx > 0 ? text.slice(0, equalIdx) : text;
+  const multIdx = Math.max(product.lastIndexOf('*'), product.lastIndexOf('x'), product.lastIndexOf('х'));
+  if (multIdx > 0) {
+    const price = evaluateMath(product.slice(multIdx + 1));
+    const left = price === null ? null : readLeftSide(product.slice(0, multIdx), previousUnit, false);
+    if (left) return { ...left, price: price!, sum: roundMoney(left.qty * price!) };
+  }
+
+  const spaceIdx = text.lastIndexOf(' ');
+  if (spaced && spaceIdx > 0) {
+    const price = evaluateMath(text.slice(spaceIdx + 1));
+    const left = price === null ? null : readLeftSide(text.slice(0, spaceIdx), previousUnit, true);
+    if (left) return { ...left, price: price!, sum: roundMoney(left.qty * price!) };
+  }
+  return null;
+}
+
+/** The text as it is first: a name may contain «по 1» or a sign that only looks like a formula. */
+function parseAmounts(text: string, previousUnit?: string, spaced = true): LineAmounts | null {
+  return readAmounts(text.trim(), previousUnit, spaced) ?? readAmounts(spokenAmounts(text.trim()), previousUnit, spaced);
+}
+
+const warehouseName = (warehouse?: WarehouseType) => warehouse === 'household' ? 'Хоз' : 'Кухня';
+const refuse = (message: string): ParseEditResult => ({ success: false, isDeterministicError: true, message });
+
+/** Adds «Чеснок 2 кг * 300» to `data`. */
+function addLine(data: InvoiceData, text: string): ParseEditResult {
+  const amounts = parseAmounts(text);
+  if (!amounts?.name || amounts.qty <= 0) {
+    return refuse((text ? `Чтобы добавить «${text}», укажите количество и цену.` : 'Для добавления позиции укажите название, количество и цену.')
+      + ' Например: «+ Томаты 5 кг * 180» или «+ Томаты 5 180».');
+  }
+  const { name, warehouse } = extractNameAndWarehouse(amounts.name, data.warehouse || 'kitchen');
+  const { qty, price, sum, unit = 'шт' } = amounts;
+  data.items.push({ name, qty, price, sum, unit, warehouse });
+  return {
+    success: true, data,
+    message: `➕ Добавлена строка #${data.items.length}: «${name}» (${warehouseName(warehouse)}) — ${qty} ${unit} по ${price} ₽ = ${sum} ₽.`
+  };
+}
+
+/** Changes line `index` of `data`: the whole line, only its quantity, price or sum. */
+function editLine(data: InvoiceData, index: number, text: string): ParseEditResult {
+  const item = data.items[index];
+  if (!item) return refuse(`Строка #${index + 1} не найдена. Всего в накладной строк: ${data.items.length}.`);
+  const row = index + 1;
+  const apply = (qty: number, price: number, sum: number, unit = item.unit): ParseEditResult => {
+    Object.assign(item, { qty, price, sum }, unit ? { unit } : {});
+    return {
+      success: true, data,
+      message: `✏️ Строка #${row} обновлена: «${item.name}» — ${qty}${unit ? ` ${unit}` : ''} по ${price} ₽ = ${sum} ₽.`
+    };
+  };
+  const unclear = () => refuse(
+    `Для изменения строки #${row} («${item.name}») укажите количество и цену или одно значение. `
+    + `Например: «${row}: 15 * 600», «${row}: 12 кг» или «${row}: цена 650».`);
+
+  const field = text.match(/^(цена|количество|кол-во|кол|сумма)(?![а-яё])\s*[:=–—-]?\s*(.*)$/i);
+  if (field) {
+    const kind = field[1].toLowerCase();
+    const value = spokenAmounts(field[2]);
+    if (kind.startsWith('кол')) return changeQuantity(value, true);
+    const amount = evaluateMath(value);
+    if (amount === null || amount < 0) return unclear();
+    if (kind === 'цена') return apply(item.qty, amount, roundMoney(item.qty * amount));
+    return item.qty > 0 ? apply(item.qty, amount / item.qty, amount) : unclear();
+  }
+
+  const amounts = parseAmounts(text, item.unit);
+  if (amounts && amounts.qty > 0) {
+    if (amounts.name && amounts.name.length > 1) {
+      const target = normalizedName(extractNameAndWarehouse(amounts.name).name);
+      const other = data.items.findIndex(row => normalizedName(row.name) === target);
+      if (other >= 0 && normalizedName(item.name) !== target) {
+        return refuse(`Строка #${row} — «${item.name}», а «${data.items[other].name}» стоит под номером ${other + 1}. Проверьте номер строки.`);
+      }
+      updateItemName(item, amounts.name);
+    }
+    return apply(amounts.qty, amounts.price, amounts.sum, amounts.unit);
+  }
+  return changeQuantity(spokenAmounts(text), false);
+
+  /** A bare number could be a price, and another unit needs another price: both are asked about. */
+  function changeQuantity(value: string, unitOptional: boolean): ParseEditResult {
+    const quantity = parseTemplateQuantity(value, item.unit);
+    if (!quantity || quantity.qty <= 0 || (!quantity.unit && !unitOptional)
+      || (quantity.unit && item.unit && quantity.unit !== item.unit)) return unclear();
+    return apply(quantity.qty, item.price, roundMoney(quantity.qty * item.price), quantity.unit);
+  }
+}
+
+/** Applies a message that names some lines of the invoice; the other lines stay as they are. */
+function editNamedLines(data: InvoiceData, lines: string[]): ParseEditResult | null {
+  const changed: number[] = [];
+  let added = 0;
+  let last: ParseEditResult | undefined;
+  for (const line of lines) {
+    const addition = line.match(addCommand);
+    if (addition) {
+      last = addLine(data, addition[1]);
+      if (!last.success && !line.startsWith('+')) return null;
+      added++;
+    } else {
+      const numbered = line.match(lineNumber);
+      const amounts = numbered ? undefined : parseAmounts(line, undefined, false);
+      if (!numbered && (!amounts?.name || spokenVerb.test(line))) return null;
+      if (numbered) {
+        const index = Number(numbered[1]) - 1;
+        last = editLine(data, index, numbered[2]);
+        changed.push(index + 1);
+      } else {
+        const name = extractNameAndWarehouse(amounts!.name!).name;
+        const wanted = normalizedName(name);
+        const rows = data.items.flatMap((item, index) => normalizedName(item.name) === wanted ? [index] : []);
+        if (rows.length !== 1) return refuse(unknownLine(data, line, name, rows));
+        last = editLine(data, rows[0], line);
+        changed.push(rows[0] + 1);
+      }
+    }
+    if (!last.success) return last;
+  }
+  if (lines.length === 1) return last!;
+  const parts = [
+    changed.length ? `✏️ Изменены строки: ${changed.join(', ')}.` : '', added ? `➕ Добавлено строк: ${added}.` : ''
+  ].filter(Boolean);
+  return { success: true, data, message: parts.join(' ') };
+}
+
+function unknownLine(data: InvoiceData, line: string, name: string, same: number[]): string {
+  if (same.length) {
+    return `Позиция «${name}» есть в строках ${same.map(index => index + 1).join(', ')}. Укажите номер, например: «${same[0] + 1}: 15 * 600».`;
+  }
+  const wanted = normalizedName(name);
+  const similar = data.items.flatMap((item, index) => {
+    const known = normalizedName(item.name);
+    return wanted && known && (known.includes(wanted) || wanted.includes(known)) ? [`${index + 1} — «${item.name}»`] : [];
+  }).slice(0, 5);
+  return `В накладной нет строки «${name}», поэтому ничего не изменено.`
+    + (similar.length ? `\nПохожие строки: ${similar.join(', ')}. Чтобы исправить строку, начните с её номера.` : '\nЧтобы исправить строку, начните с её номера.')
+    + `\nЧтобы добавить новую: «+ ${line}».`;
 }
 
 /**
@@ -291,7 +471,7 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     items: current.items.map(it => ({ ...it }))
   };
 
-  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const lines = text.split(/\r?\n/).map(l => l.trim().replace(linePrefix, '')).filter(Boolean);
 
   // 1. Single-line command checks
   if (lines.length === 1) {
@@ -332,10 +512,9 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
 
     const dateMatch = single.match(dateCommand);
     if (dateMatch) {
-      if (!normalizeInvoiceDate(dateMatch[1])) {
-        return { success: false, isDeterministicError: true, message: `Проверьте дату «${dateMatch[1]}».` };
-      }
-      updated.date = dateMatch[1].trim();
+      const date = completeInvoiceDate(dateMatch[1]);
+      if (!normalizeInvoiceDate(date)) return refuse(`Проверьте дату «${dateMatch[1]}».`);
+      updated.date = date;
       return { success: true, data: updated, message: `Дата изменена на «${updated.date}».` };
     }
 
@@ -387,202 +566,22 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     }
 
     // 1c. Add command: "+ Томаты 4*6.5кг * 150" or "+ Оливки 1бан = 180" or "добавить Сыр 1.2кг * 500"
-    const addMatch = single.match(/^(?:\+|\bдобавить\b)\s*(.*)$/i);
+    const addMatch = single.match(addCommand);
     if (addMatch) {
-      const rest = pricePhrase(addMatch[1].trim());
-
-      // Case A: "= totalSum"
-      const equalIdx = rest.lastIndexOf('=');
-      if (equalIdx > 0) {
-        const left = rest.slice(0, equalIdx).trim();
-        const totalSum = evaluateMath(rest.slice(equalIdx + 1));
-        const { name: rawName, qtyStr } = splitNameAndQuantity(left);
-        const parsedQty = parseQuantityAndUnit(qtyStr);
-
-        if (rawName && parsedQty && totalSum !== null && parsedQty.qty > 0) {
-          const { name, warehouse: itemWh } = extractNameAndWarehouse(rawName, updated.warehouse || 'kitchen');
-          const price = totalSum / parsedQty.qty;
-          const unit = parsedQty.unit || 'шт';
-          updated.items.push({ name, qty: parsedQty.qty, price, sum: totalSum, unit, warehouse: itemWh });
-          return {
-            success: true,
-            data: updated,
-            message: `➕ Добавлена строка #${updated.items.length}: «${name}» (${itemWh === 'household' ? 'Хоз' : 'Кухня'}) — ${parsedQty.qty} ${unit} по ${price} ₽ = ${totalSum} ₽.`
-          };
-        }
-      }
-
-      // Case B: "* price"
-      const lastMultIdx = Math.max(rest.lastIndexOf('*'), rest.lastIndexOf('x'), rest.lastIndexOf('х'));
-      if (lastMultIdx > 0) {
-        const left = rest.slice(0, lastMultIdx).trim();
-        const price = evaluateMath(rest.slice(lastMultIdx + 1));
-        if (price !== null) {
-          const { name: rawName, qtyStr } = splitNameAndQuantity(left);
-          const parsedQty = parseQuantityAndUnit(qtyStr);
-          if (rawName && parsedQty && parsedQty.qty > 0) {
-            const { name, warehouse: itemWh } = extractNameAndWarehouse(rawName, updated.warehouse || 'kitchen');
-            const sum = roundMoney(parsedQty.qty * price);
-            const unit = parsedQty.unit || 'шт';
-            updated.items.push({ name, qty: parsedQty.qty, price, sum, unit, warehouse: itemWh });
-            return {
-              success: true,
-              data: updated,
-              message: `➕ Добавлена строка #${updated.items.length}: «${name}» (${itemWh === 'household' ? 'Хоз' : 'Кухня'}) — ${parsedQty.qty} ${unit} по ${price} ₽ = ${sum} ₽.`
-            };
-          }
-        }
-      }
-
-      // Case C: space-separated "name qty price"
-      const lastSpaceIdx = rest.lastIndexOf(' ');
-      if (lastSpaceIdx > 0) {
-        const price = evaluateMath(rest.slice(lastSpaceIdx + 1));
-        if (price !== null) {
-          const left = rest.slice(0, lastSpaceIdx).trim();
-          const { name: rawName, qtyStr } = splitNameAndQuantity(left);
-          const parsedQty = parseQuantityAndUnit(qtyStr);
-          if (rawName && parsedQty && parsedQty.qty > 0) {
-            const { name, warehouse: itemWh } = extractNameAndWarehouse(rawName, updated.warehouse || 'kitchen');
-            const sum = roundMoney(parsedQty.qty * price);
-            const unit = parsedQty.unit || 'шт';
-            updated.items.push({ name, qty: parsedQty.qty, price, sum, unit, warehouse: itemWh });
-            return {
-              success: true,
-              data: updated,
-              message: `➕ Добавлена строка #${updated.items.length}: «${name}» (${itemWh === 'household' ? 'Хоз' : 'Кухня'}) — ${parsedQty.qty} ${unit} по ${price} ₽ = ${sum} ₽.`
-            };
-          }
-        }
-      }
-
-      return {
-        success: false,
-        isDeterministicError: true,
-        message: rest
-          ? `Чтобы добавить «${rest}», укажите количество и цену. Например: «+ ${rest} 5 * 180» или «+ ${rest} 5 180».`
-          : 'Для добавления позиции укажите название, количество и цену. Например: «+ Томаты 5 * 180» или «+ Томаты 5 180».'
-      };
+      const result = addLine(updated, addMatch[1]);
+      // «добавь пометку, что накладная срочная» is a sentence for the model; «+ Лук» only lacks its price.
+      return result.success || single.startsWith('+') ? result : unknownFormat();
     }
 
-    // 1d. Edit single item by index: e.g. "1: 15 * 600", "1: 4*6.5кг * 250", "1: 380г = 180", "1: Оливки 1 бан * 180"
-    const lineIdxMatch = single.match(/^(\d+)[\s.:)]+(.*)$/);
-    if (lineIdxMatch) {
-      const idx = parseInt(lineIdxMatch[1], 10) - 1;
-      if (idx < 0 || idx >= updated.items.length) {
-        return {
-          success: false,
-          isDeterministicError: true,
-          message: `Строка #${idx + 1} не найдена. Всего в накладной строк: ${updated.items.length}.`
-        };
-      }
-
-      const rest = pricePhrase(lineIdxMatch[2].trim());
-
-      // Case A: "= totalSum" (e.g. "1: 380г = 180" or "1: 18.5кг = 7400")
-      const equalIdx = rest.lastIndexOf('=');
-      if (equalIdx > 0) {
-        const left = rest.slice(0, equalIdx).trim();
-        const totalSum = evaluateMath(rest.slice(equalIdx + 1));
-        const { name, qtyStr } = splitNameAndQuantity(left);
-        const parsedQty = parseQuantityAndUnit(qtyStr);
-
-        if (parsedQty && totalSum !== null && parsedQty.qty > 0) {
-          if (name && name.length > 1) {
-            updateItemName(updated.items[idx], name);
-          }
-          const price = totalSum / parsedQty.qty;
-          updated.items[idx].qty = parsedQty.qty;
-          updated.items[idx].price = price;
-          updated.items[idx].sum = totalSum;
-          if (parsedQty.unit) {
-            updated.items[idx].unit = parsedQty.unit;
-          }
-
-          const unitDisplay = updated.items[idx].unit ? ` ${updated.items[idx].unit}` : '';
-          return {
-            success: true,
-            data: updated,
-            message: `✏️ Строка #${idx + 1} обновлена: «${updated.items[idx].name}» — ${parsedQty.qty}${unitDisplay} по ${price} ₽ = ${totalSum} ₽.`
-          };
-        }
-      }
-
-      // Case B: "* price" (e.g. "1: 4*6.5кг * 250" or "1: Оливки 1 бан * 180" or "1: 15 * 600")
-      const lastMultIdx = Math.max(rest.lastIndexOf('*'), rest.lastIndexOf('x'), rest.lastIndexOf('х'));
-      if (lastMultIdx > 0) {
-        const left = rest.slice(0, lastMultIdx).trim();
-        const price = evaluateMath(rest.slice(lastMultIdx + 1));
-
-        if (price !== null) {
-          const { name, qtyStr } = splitNameAndQuantity(left);
-          const parsedQty = parseQuantityAndUnit(qtyStr);
-
-          if (parsedQty && parsedQty.qty > 0) {
-            if (name && name.length > 1) {
-              updateItemName(updated.items[idx], name);
-            }
-            updated.items[idx].qty = parsedQty.qty;
-            updated.items[idx].price = price;
-            updated.items[idx].sum = roundMoney(parsedQty.qty * price);
-            if (parsedQty.unit) {
-              updated.items[idx].unit = parsedQty.unit;
-            }
-
-            const unitDisplay = updated.items[idx].unit ? ` ${updated.items[idx].unit}` : '';
-            return {
-              success: true,
-              data: updated,
-              message: `✏️ Строка #${idx + 1} обновлена: «${updated.items[idx].name}» — ${parsedQty.qty}${unitDisplay} по ${price} ₽ = ${updated.items[idx].sum} ₽.`
-            };
-          }
-        }
-      }
-
-      // Case C: space-separated "qty price" (e.g. "1: 15 600" or "1: 1.5кг 400")
-      const lastSpaceIdx = rest.lastIndexOf(' ');
-      if (lastSpaceIdx > 0) {
-        const price = evaluateMath(rest.slice(lastSpaceIdx + 1));
-        if (price !== null) {
-          const left = rest.slice(0, lastSpaceIdx).trim();
-          const { name, qtyStr } = splitNameAndQuantity(left);
-          const parsedQty = parseQuantityAndUnit(qtyStr);
-
-          if (parsedQty && parsedQty.qty > 0) {
-            if (name && name.length > 1) {
-              updateItemName(updated.items[idx], name);
-            }
-            updated.items[idx].qty = parsedQty.qty;
-            updated.items[idx].price = price;
-            updated.items[idx].sum = roundMoney(parsedQty.qty * price);
-            if (parsedQty.unit) {
-              updated.items[idx].unit = parsedQty.unit;
-            }
-
-            const unitDisplay = updated.items[idx].unit ? ` ${updated.items[idx].unit}` : '';
-            return {
-              success: true,
-              data: updated,
-              message: `✏️ Строка #${idx + 1} обновлена: «${updated.items[idx].name}» — ${parsedQty.qty}${unitDisplay} по ${price} ₽ = ${updated.items[idx].sum} ₽.`
-            };
-          }
-        }
-      }
-
-      return {
-        success: false,
-        isDeterministicError: true,
-        message: `Для изменения строки #${idx + 1} («${updated.items[idx].name}») укажите количество и цену (например: «${idx + 1}: 15 * 600» или «${idx + 1} 15 600»).`
-      };
-    }
+    // 1d. Edit single item by index: e.g. "1: 15 * 600", "1: 4*6.5кг * 250", "1: 380г = 180", "1: цена 650"
+    const lineIdxMatch = single.match(lineNumber);
+    if (lineIdxMatch) return editLine(updated, Number(lineIdxMatch[1]) - 1, lineIdxMatch[2]);
   }
 
-  // 2. Full or multi-line text paste
-  const newItems: InvoiceItem[] = [];
-  const unrecognized: string[] = [];
-
+  // 2. A list of lines, with or without the invoice details
+  const itemLines: string[] = [];
+  const details = new Set<'supplier' | 'date' | 'warehouse'>();
   for (const line of lines) {
-    // Check metadata in multi-line paste
     const number = line.match(numberCommand);
     if (number) {
       updated.supplier_invoice_number = number[1].trim() || undefined;
@@ -590,93 +589,59 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
     }
     const sMatch = line.match(/^поставщик\s*[:\-–]\s*(.+)$/i);
     if (sMatch) {
+      details.add('supplier');
       updated.supplier = sMatch[1].trim();
       continue;
     }
     // An invoice without a date is copied out with a placeholder; left as is, the date stays unset
-    if (/^дата\s*[:\-–]\s*(?:дд\.мм\.гггг)?$/i.test(line)) continue;
+    if (/^дата\s*[:\-–]\s*(?:дд\.мм\.гггг)?$/i.test(line)) {
+      details.add('date');
+      continue;
+    }
     const dMatch = line.match(dateCommand);
     if (dMatch) {
-      if (!normalizeInvoiceDate(dMatch[1])) {
-        return { success: false, isDeterministicError: true, message: `Проверьте дату «${dMatch[1]}».` };
-      }
-      updated.date = dMatch[1].trim();
+      const date = completeInvoiceDate(dMatch[1]);
+      if (!normalizeInvoiceDate(date)) return refuse(`Проверьте дату «${dMatch[1]}».`);
+      details.add('date');
+      updated.date = date;
       continue;
     }
     const wMatch = line.match(/^склад\s*[:\-–]\s*(кухня|хоз|хозсклад|kitchen|household)/i);
     if (wMatch) {
+      details.add('warehouse');
       const val = wMatch[1].toLowerCase();
       updated.warehouse = (val.includes('хоз') || val.includes('house')) ? 'household' : 'kitchen';
       continue;
     }
+    itemLines.push(line);
+  }
 
+  // Only the whole template says which lines are gone. Anything shorter changes the lines it names.
+  if (details.size < 3 && current.items.length > 0) {
+    if (details.has('supplier')) delete updated.supplier_guess;
+    if (details.has('warehouse')) for (const item of updated.items) item.warehouse = updated.warehouse;
+    if (itemLines.length) return editNamedLines(updated, itemLines) ?? unknownFormat();
+    return details.size ? { success: true, data: updated, message: 'Реквизиты накладной обновлены.' } : unknownFormat();
+  }
+
+  const newItems: InvoiceItem[] = [];
+  const unrecognized: string[] = [];
+  for (const line of itemLines) {
     // Strip leading index if present (e.g. "1. " or "1) ")
     const numbered = line.match(/^(\d+)[\s.:)]+\s*(.+)$/);
     const original = numbered ? current.items[Number(numbered[1]) - 1] : undefined;
-    const lineWithoutNum = numbered?.[2] || line;
-
-    // Check if line has "= total" syntax: e.g. "Оливки: 1 бан = 180" or "Сыр: 1.2 = 600"
-    const equalIdx = lineWithoutNum.lastIndexOf('=');
-    if (equalIdx > 0) {
-      const left = lineWithoutNum.slice(0, equalIdx).trim();
-      const totalSum = evaluateMath(lineWithoutNum.slice(equalIdx + 1));
-      const { name, qtyStr } = splitNameAndQuantity(left);
-      const parsedQty = parseTemplateQuantity(qtyStr, original?.unit);
-
-      if (name && parsedQty && totalSum !== null && parsedQty.qty > 0) {
-        const { name: cleanName, warehouse: itemWh } = extractNameAndWarehouse(name, updated.warehouse || 'kitchen');
-        const previous = original?.name === cleanName ? original : undefined;
-        const price = totalSum / parsedQty.qty;
-        newItems.push({
-          ...previous,
-          name: cleanName,
-          qty: parsedQty.qty,
-          price,
-          sum: totalSum,
-          unit: parsedQty.unit || 'шт',
-          warehouse: itemWh || 'kitchen'
-        });
-        continue;
-      }
+    const amounts = parseAmounts(numbered?.[2] || line, original?.unit, false);
+    if (!amounts?.name) {
+      unrecognized.push(line);
+      continue;
     }
-
-    // Check if line has "* price" syntax: e.g. "Говядина: 12 кг * 600" or "Оливки 1 бан * 180"
-    const lastMultIdx = Math.max(lineWithoutNum.lastIndexOf('*'), lineWithoutNum.lastIndexOf('x'), lineWithoutNum.lastIndexOf('х'));
-    if (lastMultIdx > 0) {
-      const left = lineWithoutNum.slice(0, lastMultIdx).trim();
-      let right = lineWithoutNum.slice(lastMultIdx + 1).trim();
-      if (right.includes('=')) {
-        right = right.split('=')[0].trim();
-      }
-      const price = evaluateMath(right);
-      if (price !== null) {
-        const { name, qtyStr } = splitNameAndQuantity(left);
-        const parsedQty = parseTemplateQuantity(qtyStr, original?.unit);
-        if (name && parsedQty) {
-          const { name: cleanName, warehouse: itemWh } = extractNameAndWarehouse(name, updated.warehouse || 'kitchen');
-          const previous = original?.name === cleanName ? original : undefined;
-          newItems.push({
-            ...previous,
-            name: cleanName,
-            qty: parsedQty.qty,
-            price,
-            sum: roundMoney(parsedQty.qty * price),
-            unit: parsedQty.unit || 'шт',
-            warehouse: itemWh || 'kitchen'
-          });
-          continue;
-        }
-      }
-    }
-    unrecognized.push(line);
+    const { name, warehouse } = extractNameAndWarehouse(amounts.name, updated.warehouse || 'kitchen');
+    const { qty, price, sum, unit = 'шт' } = amounts;
+    newItems.push({ ...(original?.name === name ? original : undefined), name, qty, price, sum, unit, warehouse: warehouse || 'kitchen' });
   }
 
   if (unrecognized.length && (newItems.length || unrecognized.some(line => /^\d+[.)]\s/.test(line)))) {
-    return {
-      success: false,
-      isDeterministicError: true,
-      message: `Не удалось разобрать строку «${unrecognized[0].slice(0, 120)}». Исправьте её и отправьте весь список снова.`
-    };
+    return refuse(`Не удалось разобрать строку «${unrecognized[0].slice(0, 120)}». Исправьте её и отправьте весь список снова.`);
   }
   if (newItems.length > 0) {
     updated.items = newItems;
@@ -686,14 +651,17 @@ export function parseInvoiceEditText(rawText: string, current: InvoiceData): Par
       message: `✅ Накладная успешно обновлена (${newItems.length} позиций).`
     };
   }
+  return unknownFormat();
+}
 
+function unknownFormat(): ParseEditResult {
   return {
     success: false,
     message:
       'Не удалось распознать формат команды.\n\n' +
       'Примеры команд:\n' +
       '• 1: 15 * 600 — изменить строку 1 (кол-во * цена)\n' +
-      '• 1 15 600 — короткий формат (строка кол-во цена)\n' +
+      '• 1: 12 кг или 1: цена 650 — изменить только одно значение\n' +
       '• 1: 4*6.5кг * 250 — формула веса (4 кор. по 6.5 кг)\n' +
       '• 1: 18.5кг = 7400 — расчет цены из общей суммы\n' +
       '• 1: 380г = 180 — автоматический перевод грамм в кг\n' +

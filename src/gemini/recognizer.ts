@@ -3,6 +3,7 @@ import type { RecognitionCorrection } from '../db/invoices.repo.js';
 import { InvoiceData, InvoiceDataSchema, OCR_INVOICE_FIELDS, OCR_ITEM_FIELDS } from '../types/index.js';
 import { classifyInvoiceItems } from '../workflow/warehouse-classifier.js';
 import { isPdf } from '../workflow/pdf-preview.js';
+import { completeInvoiceDate } from '../workflow/invoice-date.js';
 import { roundMoney } from '../workflow/invoice-rules.js';
 import { GeminiAutopilot } from './model-selection.js';
 import { mergeOcrReview } from './ocr-review.js';
@@ -45,7 +46,7 @@ export const GEMINI_INVOICE_RESPONSE_SCHEMA = {
   properties: {
     date: {
       type: 'STRING',
-      description: 'Дата накладной в формате ДД.ММ.ГГГГ'
+      description: 'Дата накладной в формате ДД.ММ.ГГГГ или ДД.ММ, если год не указан'
     },
     supplier: {
       type: 'STRING',
@@ -433,7 +434,6 @@ export class GeminiInvoiceRecognizer implements InvoiceRecognizer {
   }
 
   static buildRecognitionPrompt(options: RecognizerOptions = {}, isVoice = false): string {
-    const currentYear = new Date().getFullYear();
     let memoryContext = '';
     if (options.knownSuppliers && options.knownSuppliers.length > 0) {
       memoryContext += `\nИзвестные поставщики ресторана: ${options.knownSuppliers.slice(0, 30).join(', ')}.`;
@@ -474,7 +474,7 @@ ${memoryContext ? memoryContext + '\nИспользуй эти известны�
 ${userHintContext}
 
 Правила:
-1. "date": дата накладной в формате "ДД.ММ.ГГГГ" (если год не указан, поставь текущий год ${currentYear}).
+1. "date": дата накладной в формате "ДД.ММ.ГГГГ". Если год не указан, не подставляй его и верни "ДД.ММ".
 2. "supplier": перепиши название поставщика из документа или явно названное в аудио. Если оно отсутствует или неразборчиво, верни "Не указан". История поставщиков может помочь прочитать видимое название, но не заменяет его.
    "supplier_invoice_number": только явно указанный номер самой накладной. Сохрани его как строку без знака №. Не подставляй номер заказа, ИНН, счёт-фактуру или номер из истории. Если номер отсутствует или неразборчив, верни null.
 3. "warehouse": "kitchen" (Склад Кухня — продукты питания, мясо, овощи, бакалея) или "household" (Хоз склад — моющие средства, перчатки, салфетки, уголь, тряпки, упаковка).
@@ -560,6 +560,7 @@ ${userHintContext}
           const validated = validation.data;
           validated.items = classifyInvoiceItems(validated.items, validated.warehouse);
           validated.model_used = model;
+          validated.date = completeInvoiceDate(validated.date);
           console.log(`[Gemini] ✅ Успешно распознано моделью ${model}!`);
           return validated;
         } catch (err: any) {
@@ -645,6 +646,7 @@ ${userHintContext}
           const validated = InvoiceDataSchema.parse(invoicePayload);
           validated.items = classifyInvoiceItems(validated.items, validated.warehouse);
           validated.model_used = model;
+          validated.date = completeInvoiceDate(validated.date);
 
           const summary = typeof parsed.summary === 'string' && parsed.summary.trim()
             ? parsed.summary.trim()

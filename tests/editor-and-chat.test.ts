@@ -115,8 +115,11 @@ test('resolveEditTarget prefers the replied card and limits the edit session to 
   // A direct reply targets the card, even when another session is open.
   workflow.editSessions.save(1, { invoiceId: a, cardMessageId: 5, chatId: -100 });
   assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100, replyTo: { messageId: 777 } }), b);
-  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100 }), a);
-  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -200 }), null);
+  // Without a reply a group message is talk, not an edit; in a private chat it belongs to the open session.
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: -100 }), null);
+  workflow.editSessions.save(1, { invoiceId: a, cardMessageId: 5, chatId: 1 });
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: 1 }), a);
+  assert.equal(workflow.resolveEditTarget({ userId: 1, chatId: 2 }), null);
 });
 
 // --- Sync outcome in chat ----------------------------------------------------

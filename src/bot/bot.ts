@@ -520,7 +520,7 @@ async function handleEditStart(
   }
 
   const promptMsg = await ctx.reply(
-    editPromptText(invoiceId, card.editableText),
+    editPromptText(invoiceId, card.editableText, ctx.chat?.id),
     {
       parse_mode: 'HTML',
       reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
@@ -612,7 +612,7 @@ async function handleEditRefresh(ctx: Context, workflow: InvoiceWorkflow, invoic
 
   try {
     await ctx.editMessageText(
-    editPromptText(invoiceId, card.editableText),
+    editPromptText(invoiceId, card.editableText, ctx.chat?.id),
       {
         parse_mode: 'HTML',
         reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
@@ -1017,8 +1017,9 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
       '• Пришлите фото, PDF от поставщика (одна накладная в файле, до 10 страниц) или наговорите накладную голосом: «Бойня, 10 кг говядины по 600 на кухню». Фото можно слать пачкой, каждое разбирается отдельно.\n' +
       '• Проверьте карточку и нажмите «Создать в iiko». Бот создаёт только черновик, проводит его человек в iikoWeb.\n' +
       '• 🔄 Склад переносит все позиции: Кухня ⇄ Хоз. Склад одной строки меняет правка <code>1: склад хоз</code>. 🖼 Фото показывает оригинал.\n\n' +
-      '<b>Правка текстом или голосом</b> (кнопка «Правка в чате»)\n' +
+      '<b>Правка текстом или голосом</b> (кнопка «Правка в чате», в группе ответьте на карточку)\n' +
       '• <code>1: 10 кг * 45</code> — количество и цена строки 1\n' +
+      '• <code>1: 12 кг</code>, <code>1: цена 50</code> — только одно значение\n' +
       '• <code>удалить 2</code> — убрать строку\n' +
       '• <code>+ Чеснок 2 кг по 300</code> — добавить строку\n' +
       '• <code>поставщик: Ферма</code>, <code>дата: 14.12.2026</code>, <code>склад: хоз</code>\n' +
@@ -1305,7 +1306,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
 
         if (!res.success || !res.editableText) {
           await ctx.reply(
-            `⚠️ <b>Не удалось применить голосовую правку:</b>\n\n${escapeHtml(res.message)}\n\n` +
+            `⚠️ <b>Голосовая правка накладной #${editInvoiceId} не применена.</b>\n\n${escapeHtml(res.message)}\n\n` +
             `<i>Попробуйте наговорить ещё раз или отправьте текстовую команду (например: <code>1: 15 * 600</code>).</i>`,
             {
               parse_mode: 'HTML',
@@ -1362,13 +1363,13 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
 
   const showCatalogEdit = async (ctx: Context, invoiceId: number, result: EditInvoiceResult) => {
     if (!result.success) {
-      await ctx.reply(result.message, {
+      await ctx.reply(`Правка накладной #${invoiceId} не применена. ${result.message}`, {
         reply_markup: createEditKeyboard(invoiceId, workflow.canUndo(invoiceId), privateWebAppUrl(ctx.chat?.id))
       });
       return;
     }
     const cardUpdated = await updateTelegramInvoiceCard(bot, workflow, invoiceId);
-    await ctx.reply(`${escapeHtml(result.message)}\n\n${workflow.getInvoiceSummary(invoiceId)}`, {
+    await ctx.reply(`Накладная #${invoiceId}. ${escapeHtml(result.message)}\n\n${workflow.getInvoiceSummary(invoiceId)}`, {
       parse_mode: 'HTML', reply_markup: editedKeyboard(ctx, workflow, invoiceId, cardUpdated)
     });
   };
@@ -1518,6 +1519,13 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
         /^\+\s+/i.test(text) ||
         /^(поставщик|склад|дата):/i.test(text);
 
+      if (isEditCommand && ctx.chat.type !== 'private') {
+        // Numbers are common in a group talk, so the hint is only for someone who has just opened an edit here.
+        if (workflow.editSessions.get(ctx.from.id)?.chatId === ctx.chat.id) {
+          await ctx.reply('Чтобы исправить накладную, ответьте на её карточку или на сообщение бота с правкой.');
+        }
+        return;
+      }
       if (isEditCommand) {
         await ctx.reply(
           '⚠️ В этом чате не выбрана накладная для редактирования.\n' +
@@ -1605,7 +1613,7 @@ export function createBot(workflowInstance?: InvoiceWorkflow) {
     const res = await workflow.applyHybridEdit(invoiceId, ctx.message.text);
     if (!res.success || !res.editableText) {
       await ctx.reply(
-        `⚠️ <b>Не удалось применить правку:</b>\n\n${escapeHtml(res.message)}`,
+        `⚠️ <b>Правка накладной #${invoiceId} не применена.</b>\n\n${escapeHtml(res.message)}`,
         {
           parse_mode: 'HTML',
           reply_markup: createEditKeyboard(invoiceId, false, privateWebAppUrl(ctx.chat?.id))
