@@ -314,6 +314,34 @@ test('Mini App shows guesses for review and completes the lines after a supplier
     saved.items[0].package_conversion?.guess], ['fillet', 10, true, undefined]);
 });
 
+test('Mini App offers the packages the price could not tell apart', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const iiko = new InMemoryIikoTransport({ products: [{ id: 'cream', name: 'Сметана', unit: 'кг' }] });
+  Object.assign(iiko, { getSuppliers: async () => [{ name: 'Ферма' }] });
+  const workflow = new InvoiceWorkflow({ repo, iiko });
+  const { invoiceId } = repo.saveInvoice({ date: '05.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
+    items: [{ name: 'Сметана', qty: 2, unit: 'ведро', price: 380, sum: 760, iiko_product_id: 'cream', iiko_product_name: 'Сметана',
+      package_options: { supplier: 'Ферма', productId: 'cream', sourceUnit: 'ведро', targetUnit: 'кг', units: [2, 2.5] } }] }, { userId: 123, chatId: 123 });
+  const context = await browser.newContext({ viewport: { width: 360, height: 760 } });
+  t.after(() => context.close());
+  const botToken = 'playwright-package-options';
+  const page = await openLocalPage(context, workflow, { botToken, requireAuth: true, allowedUserIds: [123] });
+  await signInAsTelegramUser(page, botToken);
+  await page.goto(`${webAppOrigin}/?invoiceId=${invoiceId}`);
+  const card = page.locator('#item-card-0');
+  await card.getByRole('button', { name: '1 ведро = 2 кг' }).waitFor({ timeout: 5000 });
+  await card.getByRole('button', { name: '1 ведро = 2,5 кг' }).click();
+  assert.equal(await card.locator('.stepper-input').inputValue(), '5');
+  assert.equal(await card.locator('.sum-input').inputValue(), '760');
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.evaluate(() => (window as any).saveInvoice());
+  const [item] = repo.getInvoiceData(invoiceId)!.items;
+  assert.deepEqual([item.qty, item.unit, item.package_conversion?.unitsPerPackage, item.package_conversion?.manual, item.package_options],
+    [5, 'кг', 2.5, true, undefined]);
+});
+
 async function openLocalPage(context: BrowserContext, workflow: InvoiceWorkflow, options?: WebAppServerOptions) {
   const requestWebApp = webAppFetch(createWebAppRequestHandler(workflow, options));
   const page = await context.newPage();

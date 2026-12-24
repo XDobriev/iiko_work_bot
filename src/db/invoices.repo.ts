@@ -21,7 +21,8 @@ import {
   BlankItems,
   SupplierGuessSchema,
   OcrItemFields,
-  PackageConversionSchema
+  PackageConversionSchema,
+  PackageOptionsSchema
 } from '../types/index.js';
 import { classifyItemWarehouse, partitionItemsByWarehouse } from '../workflow/warehouse-classifier.js';
 import { EditSessionStore } from './edit-sessions.store.js';
@@ -49,6 +50,9 @@ const SNAPSHOT_LIMIT = 10;
 // Use the same evidence for OCR hints, corrections and supplier packaging.
 const CONFIRMED_DELIVERY = `status = 'synced' AND trim(iiko_document_id) <> ''
   AND iiko_document_id NOT LIKE '%MOCK-%' AND iiko_document_id NOT LIKE '% (Хоз склад:%'`;
+
+/** The reset of a product's packages is stored next to the line resets under this name. */
+const productResetItem = (productId: string) => `product:${productId}`;
 
 /** Error texts can quote request addresses, so keys and bot tokens are cut out before storing. */
 function redact(detail: string): string {
@@ -85,7 +89,7 @@ export interface SupplierItemRule extends SupplierItemKey {
   targetUnit?: 'кг' | 'г' | 'л' | 'мл' | 'шт' | 'порц';
 }
 
-export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean };
+export type SupplierRuleChange = { save: SupplierItemRule } | { forget: SupplierItemKey; packageOnly?: boolean; productId?: string; otherProduct?: boolean };
 export type ConfirmedSupplierPhoto = { id: number; date: string; source: string; approved: string };
 
 /** A draft the bot created in iiko for one warehouse of an invoice. */
@@ -287,6 +291,9 @@ export class InvoicesRepository {
         } : {}),
         ...(rawItems[index]?.package_suggestion ? {
           package_suggestion: PackageConversionSchema.parse(rawItems[index].package_suggestion)
+        } : {}),
+        ...(rawItems[index]?.package_options ? {
+          package_options: PackageOptionsSchema.parse(rawItems[index].package_options)
         } : {}),
         ...(rawItems[index]?.ocr_uncertain_fields ? {
           ocr_uncertain_fields: OcrItemFields.parse(rawItems[index].ocr_uncertain_fields)
@@ -1291,21 +1298,41 @@ export class InvoicesRepository {
   deleteSupplierRule(key: SupplierItemKey, packageOnly = false): boolean {
     return this.inTransaction(() => {
       const params = [normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)];
+      const productId = this.findSupplierRule(key)?.productId;
       const res = packageOnly
         ? this.db.prepare('UPDATE supplier_item_rules SET units_per_package = NULL, target_unit = NULL WHERE supplier = ? AND item = ? AND source_unit = ?').run(...params)
         : this.db.prepare('DELETE FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?').run(...params);
-      if (res.changes > 0) {
-        const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
-        this.db.prepare(`
-          INSERT INTO supplier_learning_resets (supplier, item, source_unit, product_through, package_through)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
-            product_through = MAX(product_through, excluded.product_through),
-            package_through = MAX(package_through, excluded.package_through)
-        `).run(...params, packageOnly ? 0 : id, id);
-      }
+      if (res.changes > 0) this.forgetLearned(key, packageOnly, productId);
       return res.changes > 0;
     });
+  }
+
+  /** Earlier invoices stop teaching this line and, for packages, every line of the same product. */
+  private forgetLearned(key: SupplierItemKey, packageOnly = false, productId?: string): void {
+    const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
+    this.resetLearning(key, packageOnly ? 0 : id, id);
+    if (productId) this.forgetPackages(key.supplier, productId);
+  }
+
+  /** Earlier invoices stop teaching the packages of the product, whatever the line is called. */
+  private forgetPackages(supplier: string, productId: string): void {
+    const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
+    this.resetLearning({ supplier, item: productResetItem(productId), sourceUnit: '' }, 0, id);
+  }
+
+  private resetLearning(key: SupplierItemKey, productThrough: number, packageThrough: number): void {
+    this.db.prepare(`
+      INSERT INTO supplier_learning_resets (supplier, item, source_unit, product_through, package_through)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
+        product_through = MAX(product_through, excluded.product_through),
+        package_through = MAX(package_through, excluded.package_through)
+    `).run(normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit), productThrough, packageThrough);
+  }
+
+  /** Invoices up to this id no longer teach the packages of the product. */
+  getPackageReset(supplier: string, productId: string): number {
+    return this.getSupplierLearningReset({ supplier, item: productResetItem(productId), sourceUnit: '' })?.packageThrough ?? 0;
   }
 
   findSupplierRule(key: SupplierItemKey): SupplierItemRule | undefined {
@@ -1322,18 +1349,15 @@ export class InvoicesRepository {
     const key = 'save' in change ? change.save : change.forget;
     const params = [normalizeName(key.supplier), normalizeName(key.item), normalizeName(key.sourceUnit)];
     if ('forget' in change) {
+      if (change.packageOnly && change.otherProduct && change.productId) {
+        this.forgetPackages(key.supplier, change.productId);
+        return;
+      }
       const statement = change.packageOnly
         ? 'UPDATE supplier_item_rules SET units_per_package = NULL, target_unit = NULL WHERE supplier = ? AND item = ? AND source_unit = ?'
         : 'DELETE FROM supplier_item_rules WHERE supplier = ? AND item = ? AND source_unit = ?';
       this.db.prepare(statement).run(...params);
-      const { id } = this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM invoices').get() as { id: number };
-      this.db.prepare(`
-        INSERT INTO supplier_learning_resets (supplier, item, source_unit, product_through, package_through)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(supplier, item, source_unit) DO UPDATE SET
-          product_through = MAX(product_through, excluded.product_through),
-          package_through = MAX(package_through, excluded.package_through)
-      `).run(...params, change.packageOnly ? 0 : id, id);
+      this.forgetLearned(key, change.packageOnly, change.productId);
       return;
     }
     const { productId, unitsPerPackage, targetUnit } = change.save;

@@ -315,8 +315,8 @@ function keepAutofill(current: InvoiceData, next: InvoiceData): InvoiceData {
     items: next.items.map(item => {
       const old = current.items.filter(row => row.name === item.name && row.qty === item.qty && row.unit === item.unit);
       if (old.length !== 1 || item.iiko_product_id) return item;
-      const { iiko_product_id, iiko_product_name, iiko_mapping_scope, package_conversion } = old[0];
-      return { ...item, iiko_product_id, iiko_product_name, iiko_mapping_scope, package_conversion };
+      const { iiko_product_id, iiko_product_name, iiko_mapping_scope, package_conversion, package_options } = old[0];
+      return { ...item, iiko_product_id, iiko_product_name, iiko_mapping_scope, package_conversion, package_options };
     })
   };
 }
