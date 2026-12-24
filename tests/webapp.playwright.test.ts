@@ -1891,6 +1891,31 @@ test('Playwright: an invoice hanging while it opens leaves a way out', async t =
   assert.equal(await page.locator('#load-error').isHidden(), true);
 });
 
+test('Playwright: a slow switch to another invoice says that it is opening', async t => {
+  const db = getDatabase(':memory:');
+  t.after(() => db.close());
+  const repo = new InvoicesRepository(db);
+  const workflow = new InvoiceWorkflow({ repo, iiko: new InMemoryIikoTransport() });
+  const save = (supplier: string) => repo.saveInvoice({ date: '16.11.2026', supplier, warehouse: 'kitchen', total_written: null, items: [] }).invoiceId;
+  const [first, second] = [save('ООО Ферма'), save('Рыбный мир')];
+  const context = await browser.newContext({ viewport: { width: 390, height: 640 } });
+  t.after(() => context.close());
+  const page = await openLocalPage(context, workflow);
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route(`**/api/invoice/${second}?*`, async route => { await held; return route.fallback(); });
+  await page.goto(`${webAppOrigin}/?invoiceId=${first}`);
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('#supplier-input')?.value === 'ООО Ферма');
+  await page.locator('#btn-next-work').click();
+  const note = page.locator('#opening-note.show');
+  await note.waitFor({ timeout: 5000 });
+  assert.match(await note.innerText(), new RegExp(`Накладная #${second} открывается`));
+  release();
+  await page.waitForFunction(() => document.querySelector<HTMLInputElement>('#supplier-input')?.value === 'Рыбный мир');
+  assert.equal(await note.count(), 0);
+  assert.equal(await page.locator('#editor-view.opening').count(), 0);
+});
+
 test('Playwright: deleting a mapping without an answer shows what the server really has', async t => {
   const db = getDatabase(':memory:');
   t.after(() => db.close());

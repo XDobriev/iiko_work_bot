@@ -928,6 +928,11 @@
       max-width: 90%;
     }
 
+    .toast:not(.show) { box-shadow: none; } /* a hidden one must not cast a shadow on the top edge */
+    #opening-note { pointer-events: none; }
+    #editor-view { transition: opacity 0.2s; }
+    #editor-view.opening { opacity: 0.45; }
+
     .toast.show {
       transform: translateX(-50%) translateY(0);
     }
@@ -1721,6 +1726,7 @@
     <span id="toast-text">Сохранено</span>
     <button type="button" id="toast-action" hidden></button>
   </div>
+  <div id="opening-note" class="toast" role="status"></div>
 
   <datalist id="products-list"></datalist>
   <datalist id="recognized-products-list"></datalist>
@@ -5046,6 +5052,17 @@
     }
 
     // Load invoice data
+    // Until the answer comes the screen still shows the previous invoice or an empty form
+    function showOpening(name) {
+      const note = document.getElementById('opening-note');
+      if (name) {
+        hideToast();
+        note.textContent = `⏳ ${name} открывается…`;
+      }
+      note.classList.toggle('show', Boolean(name));
+      document.getElementById('editor-view').classList.toggle('opening', Boolean(name));
+    }
+
     async function loadInvoiceData(id) {
       if (isLoading || isSaving || isSending) return;
       isLoading = true;
@@ -5059,6 +5076,8 @@
       const container = document.querySelector('.container');
       container.inert = true;
       const name = id ? `Накладная #${id}` : 'Накладная';
+      // A fast answer needs no note, and neither does a reload of the same invoice after saving.
+      const openingTimer = !id || id !== invoiceId ? setTimeout(() => showOpening(name), 400) : undefined;
       // Visible only when this is a retry after a failure.
       document.getElementById('load-error-text').textContent = 'Загружаем…';
       document.getElementById('load-retry').hidden = true;
@@ -5117,6 +5136,8 @@
         console.warn('Ошибка загрузки данных накладной:', err);
         fail(`${name} не загрузилась. Проверьте соединение.`, () => loadInvoiceData(id));
       } finally {
+        clearTimeout(openingTimer);
+        showOpening(null);
         isLoading = false;
         container.inert = false;
         renderReview();
