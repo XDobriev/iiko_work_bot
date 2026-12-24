@@ -62,7 +62,7 @@ export function collectSupplierObservations(history: Iterable<ConfirmedSupplierP
       const productId = final?.iiko_product_id;
       if (!original || !final || !productId || isLocalStandInId(productId)) continue;
       if (original.unit != null && typeof original.unit !== 'string') continue;
-      if (original.ocr_uncertain_fields?.includes('name') || recognized.ocr_uncertain_fields?.includes('items')) continue;
+      if (original.ocr_uncertain_fields?.includes('name')) continue;
       const originalSum = roundMoney(original.sum || original.qty * original.price);
       const verifiedSum = roundMoney(final.sum || final.qty * final.price);
       if (!(verifiedSum > 0) || (originalSum > 0 && originalSum !== verifiedSum)) continue;

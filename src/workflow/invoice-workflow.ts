@@ -387,7 +387,7 @@ export class InvoiceWorkflow {
       const context = {
         data, products, edit,
         matcher: new ProductCatalogMatcher(products, this.repo),
-        knowsSupplier: Boolean(isPhoto && supplier && !data.ocr_uncertain_fields?.includes('items')),
+        knowsSupplier: Boolean(isPhoto && supplier),
         observations: undefined as ReturnType<typeof collectSupplierObservations> | undefined
       };
       const unconfirmedSupplier = Boolean(data.supplier_guess) || uncertainSupplier;
@@ -840,7 +840,7 @@ export class InvoiceWorkflow {
     if (typeof body.version !== 'string' || typeof body.iikoVersion !== 'string') {
       return { success: false, stale: true, message: 'Сначала проверьте документ в iiko.' };
     }
-    const result = await this.sentInvoices.update(invoiceId, normalizeInvoiceData(parsed.data, current.data),
+    const result = await this.sentInvoices.update(invoiceId, normalizeInvoiceData({ ...parsed.data, blank_items: current.data.blank_items }, current.data),
       { version: body.version, iikoVersion: body.iikoVersion }, mappings);
     if (!result.success && !result.stale && !result.inProgress) {
       this.repo.recordEvent('update_failed', invoiceId, result.message);
@@ -1104,7 +1104,8 @@ export class InvoiceWorkflow {
       total_written: target.data.total_written != null && source.data.total_written != null
         ? roundMoney(target.data.total_written + source.data.total_written)
         : null,
-      notes: notesParts.join('; ')
+      notes: notesParts.join('; '),
+      blank_items: [...(target.data.blank_items ?? []), ...(source.data.blank_items ?? [])]
     });
 
     const outcome = this.repo.mergePendingInvoices(targetId, sourceId, merged, {

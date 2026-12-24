@@ -347,3 +347,56 @@ test('voice edits use voice models and keep photo review notes', async () => {
   assert.deepEqual(result.data.ocr_uncertain_fields, ['supplier']);
   assert.deepEqual(result.data.items[0].ocr_uncertain_fields, ['price']);
 });
+
+/** Answers in turn; the last one repeats. */
+function answers(t: import('node:test').TestContext, ...replies: object[]) {
+  const prompts: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_input: string, init?: RequestInit) => {
+    prompts.push(JSON.parse(String(init?.body)).contents[0].parts[0].text);
+    const text = JSON.stringify({ date: '20.12.2026', supplier: 'Ферма', warehouse: 'kitchen', ocr_uncertain_fields: [], ...replies[Math.min(prompts.length, replies.length) - 1] });
+    return Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+  });
+  return prompts;
+}
+const paperRow = (row: number, name: string, qty: number | null = 1, price: number | null = 100) =>
+  ({ row, name, qty, price, sum: null, unit: 'кг', ocr_uncertain_fields: [] });
+const readPhoto = () => new GeminiInvoiceRecognizer('fake-key', { photoModels: ['fast-lite'], complexModels: ['deep-pro'] })
+  .recognize(Buffer.from([0xff, 0xd8, 0xff]));
+
+test('a blank paper line is listed separately and needs no second reading', async t => {
+  const prompts = answers(t, { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(2, 'Лук', null, null), paperRow(3, 'Мясо')] });
+  const result = await readPhoto();
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(result.items.map(i => [i.name, i.qty, i.sum]), [['Сыр', 1, 100], ['Мясо', 1, 100]]);
+  assert.deepEqual(result.blank_items, ['Лук']);
+  assert.equal(result.ocr_uncertain_fields, undefined);
+  assert.match(prompts[0], /Не переноси числа из соседних строк/);
+});
+
+test('a lost paper line is read again and the complete reading wins', async t => {
+  const prompts = answers(t, { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(3, 'Мясо')] },
+    { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(2, 'Лук'), paperRow(3, 'Мясо')] });
+  const result = await readPhoto();
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(result.items.map(i => i.name), ['Сыр', 'Лук', 'Мясо']);
+  assert.equal(result.ocr_uncertain_fields, undefined);
+  assert.equal('missing_rows' in result, false);
+});
+
+test('a line lost in both readings is reported for review', async t => {
+  answers(t, { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(2, 'Лук')] });
+  assert.deepEqual((await readPhoto()).ocr_uncertain_fields, ['items']);
+});
+
+test('a photo with only blank lines keeps their names', async t => {
+  answers(t, { rows_total: 2, items: [paperRow(1, 'Лук', null, null), paperRow(2, 'Укроп', null, null)] });
+  const result = await readPhoto();
+  assert.deepEqual([result.items, result.blank_items], [[], ['Лук', 'Укроп']]);
+});
+
+test('a skipped number the second reading explains as a blank line is not a lost line', async t => {
+  answers(t, { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(3, 'Мясо')] },
+    { rows_total: 3, items: [paperRow(1, 'Сыр'), paperRow(2, 'Лук', null, null), paperRow(3, 'Мясо')] });
+  const result = await readPhoto();
+  assert.deepEqual([result.items.length, result.blank_items, result.ocr_uncertain_fields], [2, ['Лук'], undefined]);
+});

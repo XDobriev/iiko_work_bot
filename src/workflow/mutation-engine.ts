@@ -257,7 +257,9 @@ export class InvoiceMutationEngine {
 
     const { ok: _ok, next, message, mappings, supplierRule, ...extra } = decision;
     const photo = this.deps.repo.getRecognitionSource(invoiceId);
-    const normalized = normalizeInvoiceData(removePreviousSupplierRules(next, current.data.supplier), photo ? current.data : undefined);
+    // Editors and the model do not send the blank paper lines back.
+    const complete = { ...removePreviousSupplierRules(next, current.data.supplier), blank_items: current.data.blank_items };
+    const normalized = normalizeInvoiceData(complete, photo ? current.data : undefined);
     if (!Number.isFinite(invoiceTotal(normalized))) {
       return { success: false, message: 'Сумма позиций слишком велика. Проверьте количество и цены.' };
     }

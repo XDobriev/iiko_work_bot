@@ -30,6 +30,12 @@ export function hasUncheckedSupplier(data: InvoiceData): boolean {
   return Boolean(data.supplier_guess && data.supplier_guess.name === data.supplier && data.supplier_guess.source !== 'correction');
 }
 
+/** Paper lines without a quantity that nobody has added to the invoice since. */
+export function openBlankItems(data: InvoiceData): string[] {
+  const added = new Set(data.items.map(item => normalizeIikoName(item.name)));
+  return (data.blank_items ?? []).filter(name => !added.has(normalizeIikoName(name)));
+}
+
 /** Restore document quantities when the draft is switched to a different supplier. A package the user chose stays. */
 export function removePreviousSupplierRules(input: InvoiceData, previousSupplier: string): InvoiceData {
   const { rules_supplier: applied = previousSupplier, ...data } = input;

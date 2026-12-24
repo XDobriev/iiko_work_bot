@@ -49,4 +49,5 @@
 ## Распознавание
 
 - **Распознаватель (Recognizer)** — seam `InvoiceRecognizer`: фото, голос, правка → `InvoiceData`. Adapter — `GeminiInvoiceRecognizer`.
+- **Пустая строка** — название товара без количества и суммы на бумаге. Хранится в `blank_items`, в позиции и в iiko не попадает (`gemini/photo-rows.ts`).
 - **Автопилот / эскалация** — выбор моделей Gemini по ролям `photo | voice | complex | general` и повторное распознавание сильной моделью при расхождениях.

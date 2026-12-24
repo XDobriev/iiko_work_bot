@@ -213,3 +213,18 @@ test('formatInvoiceMessage puts each price change under its own line', () => {
   assert.match(msg, /Помидоры[^\n]*\n\s+↳ 🔺 \+50 ₽ \(\+25%\)/);
   assert.match(msg, /Огурцы[^\n]*\n\s+↳ 🔺 \+30 ₽ \(\+20%\)/);
 });
+
+test('the card lists lines without a quantity and a possibly lost line', () => {
+  const comparison = { isDuplicate: false, priceComparisons: [], totalPriceDelta: 0, mathDiscrepancy: false, discrepancyDiff: 0 };
+  const data = { date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen' as const, total_written: null,
+    items: [{ name: 'Сыр', qty: 1, price: 700, sum: 700, unit: 'кг' }], blank_items: ['Лук', 'Укроп <б>', 'сыр'] };
+  assert.match(formatInvoiceMessage(5, data, comparison), /• Без количества, не добавлены: Лук, Укроп &lt;б&gt;\n/);
+  const added = { ...data, items: [...data.items, { name: 'лук', qty: 2, price: 50, sum: 100, unit: 'кг' }] };
+  assert.match(formatInvoiceMessage(5, added, comparison), /• Без количества, не добавлены: Укроп &lt;б&gt;\n/);
+  const lost = formatInvoiceMessage(5, { ...data, blank_items: undefined, ocr_uncertain_fields: ['items', 'date'] }, comparison);
+  assert.match(lost, /• Возможно, пропущена строка, сверьте список с фото/);
+  assert.match(lost, /• Сверка с фото: дата/);
+  assert.doesNotMatch(lost, /Без количества|полнота списка/);
+  const empty = formatInvoiceMessage(5, { ...data, items: [], blank_items: Array.from({ length: 14 }, (_, i) => `Товар ${i + 1}`) }, comparison);
+  assert.match(empty, /Товар 10 и ещё 4/);
+});

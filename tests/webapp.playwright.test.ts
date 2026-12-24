@@ -351,7 +351,7 @@ test('Playwright: all visible lines must be reviewed again after an edit before 
   const workflow = new InvoiceWorkflow({ repo, iiko });
   const source: InvoiceData = {
     date: '08.12.2026', supplier: 'Ферма', warehouse: 'kitchen', total_written: null,
-    ocr_uncertain_fields: ['supplier'],
+    ocr_uncertain_fields: ['supplier', 'items'], blank_items: ['Укроп', 'Соль'],
     items: [
       { name: 'Лук', qty: 2, price: 90, sum: 180, unit: 'кг', ocr_uncertain_fields: ['qty', 'price'] },
       { name: 'Соль', qty: 1, price: 50, sum: 50, unit: 'кг' }
@@ -370,7 +370,8 @@ test('Playwright: all visible lines must be reviewed again after an edit before 
     const first = page.getByRole('checkbox', { name: 'Позиция 1 сверена' });
     const second = page.getByRole('checkbox', { name: 'Позиция 2 сверена' });
     await first.check();
-    assert.equal(await page.locator('#ocr-invoice-note').innerText(), 'Сверка с фото · поставщик');
+    assert.equal(await page.locator('#ocr-invoice-note').innerText(),
+      'Возможно, пропущена строка, сверьте список с фото\nБез количества, не добавлены: Укроп\nСверка с фото · поставщик');
     assert.equal(await page.locator('#item-card-0 .ocr-review-note').innerText(), 'Сверка с фото · количество, цена');
     assert.equal(await page.locator('#item-card-1 .ocr-review-note').count(), 0);
     assert.equal(await send.isDisabled(), true);
