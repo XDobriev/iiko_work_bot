@@ -579,7 +579,8 @@
     .mapping-save-checkbox-label {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 10px;
+      min-height: 44px; /* the whole line answers a tap */
       font-size: 12px;
       color: var(--hint-color);
       cursor: pointer;
@@ -587,8 +588,10 @@
     }
 
     .mapping-save-checkbox-label input {
-      width: 14px;
-      height: 14px;
+      flex: none;
+      width: 18px;
+      height: 18px;
+      accent-color: #d4a373;
     }
 
     /* Stepper & Inputs */
@@ -1532,7 +1535,7 @@
         <button type="button" class="cabinet-tab" data-filter="rejected" onclick="setCabinetFilter('rejected')">Отклонённые</button>
         <button type="button" class="cabinet-tab" data-filter="mappings" onclick="setCabinetFilter('mappings')">Сопоставления</button>
       </div>
-      <input type="search" id="cabinet-search" placeholder="Поиск по поставщику, № или дате…" autocomplete="off" oninput="onCabinetSearch(this.value)">
+      <input type="search" id="cabinet-search" aria-label="Поиск в кабинете" placeholder="Поиск по поставщику, № или дате…" autocomplete="off" oninput="onCabinetSearch(this.value)">
       <div class="cabinet-actions-bar" id="cabinet-sent-actions" hidden>
         <button type="button" class="btn-back-cabinet" id="btn-check-sent-batch" onclick="checkSentStatusesInCabinet()">🔍 Сверить статусы с iiko</button>
       </div>
@@ -2228,7 +2231,7 @@
         <div id="chips-container-${index}">${chipsHtml}</div>
         <div id="mapping-editor-${index}" class="mapping-editor ${wasOpen ? 'open' : ''}">
           <div class="combobox-wrap">
-            <input type="text" class="mapping-input" autocomplete="off"
+            <input type="text" class="mapping-input" aria-label="Товар в iiko" autocomplete="off"
               placeholder="Начните вводить товар, заготовку или услугу iiko"
               value="${escapeHtml(item.iikoMapping || item.iiko_product_name || '')}"
               onfocus="openMappingAutocomplete(${index})"
@@ -2947,12 +2950,12 @@
           <div class="catalog-unit" id="catalog-unit-${index}"></div>
           <div class="item-card-body">
             <div class="stepper-container">
-              <button type="button" class="stepper-btn" onclick="stepQty(${index}, -1)">−</button>
+              <button type="button" class="stepper-btn" aria-label="Уменьшить количество" onclick="stepQty(${index}, -1)">−</button>
               <input type="number" inputmode="decimal" step="any" min="0" class="stepper-input" aria-label="Количество" value="${qtyVal}"
                 oninput="onItemQtyInput(${index}, this.value)">
-              <button type="button" class="stepper-btn" onclick="stepQty(${index}, 1)">+</button>
+              <button type="button" class="stepper-btn" aria-label="Увеличить количество" onclick="stepQty(${index}, 1)">+</button>
             </div>
-            <select class="unit-select" onchange="onItemUnitChange(${index}, this.value)">
+            <select class="unit-select" aria-label="Единица измерения" onchange="onItemUnitChange(${index}, this.value)">
               ${unitOptions}
             </select>
             <label class="amount-field">Цена за единицу
