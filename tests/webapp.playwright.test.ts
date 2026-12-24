@@ -3904,7 +3904,7 @@ test('Playwright: a hanging draft search releases the screen and can be repeated
   await page.getByRole('button', { name: 'Найти черновик в iiko' }).click();
   await message.filter({ hasText: 'Ответа пока нет' }).waitFor({ timeout: 5000 });
   await unlocked();
-  assert.equal(await badge.textContent(), 'Проверить в iiko');
+  assert.equal(await badge.textContent(), 'Проверьте в iikoWeb');
   hanging = false;
   await page.locator('#draft-find').click();
   await page.getByRole('button', { name: 'Это он, №0961' }).waitFor({ timeout: 5000 });
